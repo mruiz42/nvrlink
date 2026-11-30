@@ -1,0 +1,398 @@
+//! Video pipelines: a source (recorded file replay, or a live NVR channel over the
+//! port-9000 protocol) feeding access units to a decode thread, which publishes the
+//! latest decoded frame for its tile.
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use bc::bc_protocol::{
+    BcCamera, BcCameraOpt, ConnectionProtocol, Credentials, DiscoveryMethods, StreamKind,
+};
+use bc::bcmedia::model::{BcMedia, VideoType};
+use video::{Codec, Decoder, Frame, HwMode, sniff_codec};
+
+/// One encoded access unit (a whole I- or P-frame).
+pub struct Au {
+    pub data: Vec<u8>,
+    pub key: bool,
+    pub codec: Option<Codec>,
+    pub pts_us: Option<i64>,
+}
+
+#[derive(Clone, Default)]
+pub struct TileStatus {
+    pub state: String,
+    pub error: Option<String>,
+    pub codec: Option<&'static str>,
+    /// "VA-API", "VideoToolbox", … or "software", from the last decoded frame.
+    pub backend: Option<&'static str>,
+    pub res: Option<(u32, u32)>,
+    pub fps: f32,
+}
+
+/// State shared between a tile's pipeline threads and the UI.
+pub struct Tile {
+    pub id: u64,
+    pub name: String,
+    latest: Mutex<Option<Arc<Frame>>>,
+    status: Mutex<TileStatus>,
+    stop: AtomicBool,
+    /// Set by the decode thread when it has exited (and released its decoder).
+    decoder_done: AtomicBool,
+}
+
+impl Tile {
+    pub fn new(id: u64, name: String) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            name,
+            latest: Mutex::new(None),
+            status: Mutex::new(TileStatus {
+                state: "starting…".into(),
+                ..Default::default()
+            }),
+            stop: AtomicBool::new(false),
+            decoder_done: AtomicBool::new(false),
+        })
+    }
+    /// Whether the decode thread has finished after [`Tile::stop`].
+    pub fn decoder_done(&self) -> bool {
+        self.decoder_done.load(Ordering::Acquire)
+    }
+    /// The newest frame not yet handed to the renderer, if any.
+    pub fn take_frame(&self) -> Option<Arc<Frame>> {
+        self.latest.lock().unwrap().take()
+    }
+    pub fn status(&self) -> TileStatus {
+        self.status.lock().unwrap().clone()
+    }
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+    fn set_state(&self, state: impl Into<String>) {
+        let mut s = self.status.lock().unwrap();
+        s.state = state.into();
+        s.error = None;
+    }
+    fn set_error(&self, err: impl Into<String>) {
+        self.status.lock().unwrap().error = Some(err.into());
+    }
+}
+
+#[derive(Clone)]
+pub struct LiveOpts {
+    pub host: IpAddr,
+    pub port: u16,
+    pub user: String,
+    pub password: Arc<String>,
+    pub channel: u8,
+    pub stream: StreamKind,
+}
+
+#[derive(Clone)]
+pub enum Source {
+    /// Replay a recording made by nvrlink-probe (`<name>.h264` + `<name>_index.jsonl`).
+    File {
+        es: PathBuf,
+        index: PathBuf,
+        codec: Codec,
+    },
+    Live(LiveOpts),
+}
+
+pub type Repaint = Arc<dyn Fn() + Send + Sync>;
+
+pub fn spawn(
+    tile: Arc<Tile>,
+    source: Source,
+    hw: HwMode,
+    repaint: Repaint,
+    rt: &tokio::runtime::Handle,
+) {
+    // Small queue: live view should show the newest picture, never a backlog.
+    let (tx, rx) = sync_channel::<Au>(8);
+    {
+        let tile = tile.clone();
+        std::thread::Builder::new()
+            .name(format!("decode-{}", tile.id))
+            .spawn(move || {
+                decode_loop(&tile, rx, hw, &repaint);
+                tile.decoder_done.store(true, Ordering::Release);
+            })
+            .expect("spawn decode thread");
+    }
+    match source {
+        Source::File { es, index, codec } => {
+            std::thread::Builder::new()
+                .name(format!("file-{}", tile.id))
+                .spawn(move || {
+                    if let Err(e) = file_loop(&tile, &tx, &es, &index, codec) {
+                        tile.set_error(format!("{e:#}"));
+                    }
+                })
+                .expect("spawn file thread");
+        }
+        Source::Live(opts) => {
+            rt.spawn(live_loop(tile, tx, opts));
+        }
+    }
+}
+
+fn decode_loop(tile: &Tile, rx: Receiver<Au>, hw: HwMode, repaint: &Repaint) {
+    // Create the decoder up front (assuming H.264; swapped if the stream says otherwise):
+    // opening a hardware device can take a second, which must not happen while frames queue.
+    let mut dec: Option<Decoder> = match Decoder::new(Codec::H264, hw) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            log::warn!("tile {}: could not pre-create decoder: {e}", tile.id);
+            None
+        }
+    };
+    let mut seen_key = false;
+    let mut errors = 0u32;
+    let (mut fps_frames, mut fps_t0) = (0u32, Instant::now());
+    while let Ok(au) = rx.recv() {
+        if tile.stopped() {
+            break;
+        }
+        let codec = au.codec.or_else(|| sniff_codec(&au.data));
+        // (Re)create the decoder on the first key frame, or when the codec changes.
+        // Nothing is decodable before the first key frame.
+        if !seen_key && !au.key {
+            continue;
+        }
+        seen_key = true;
+        if dec
+            .as_ref()
+            .is_none_or(|d| codec.is_some_and(|c| c != d.codec()))
+        {
+            if !au.key {
+                continue;
+            }
+            let codec = codec.unwrap_or(Codec::H264);
+            match Decoder::new(codec, hw) {
+                Ok(d) => dec = Some(d),
+                Err(e) => {
+                    tile.set_error(format!("decoder: {e}"));
+                    continue;
+                }
+            }
+        }
+        let d = dec.as_mut().unwrap();
+        tile.status.lock().unwrap().codec = Some(d.codec().name());
+        match d.decode(&au.data, au.pts_us) {
+            Ok(frames) => {
+                errors = 0;
+                for f in frames {
+                    fps_frames += 1;
+                    let el = fps_t0.elapsed();
+                    let mut s = tile.status.lock().unwrap();
+                    if el >= Duration::from_secs(1) {
+                        s.fps = fps_frames as f32 / el.as_secs_f32();
+                        log::debug!("tile {} {}: {:.1} fps", tile.id, tile.name, s.fps);
+                        (fps_frames, fps_t0) = (0, Instant::now());
+                    }
+                    s.res = Some((f.width, f.height));
+                    s.backend = Some(if f.hw {
+                        d.hw_backend().unwrap_or("hardware")
+                    } else {
+                        "software"
+                    });
+                    drop(s);
+                    *tile.latest.lock().unwrap() = Some(Arc::new(f));
+                    repaint();
+                }
+            }
+            Err(e) => {
+                errors += 1;
+                log::debug!("tile {}: decode error: {e}", tile.id);
+                if errors > 30 {
+                    tile.set_error(format!("decoding keeps failing: {e}"));
+                    dec = None; // start over at the next key frame
+                    errors = 0;
+                }
+            }
+        }
+    }
+}
+
+fn file_loop(
+    tile: &Tile,
+    tx: &SyncSender<Au>,
+    es: &PathBuf,
+    index: &PathBuf,
+    codec: Codec,
+) -> Result<()> {
+    let data = std::fs::read(es).with_context(|| format!("reading {}", es.display()))?;
+    let text =
+        std::fs::read_to_string(index).with_context(|| format!("reading {}", index.display()))?;
+    // (is_key, timestamp µs, byte length) for each video frame, in stream order.
+    let mut frames = Vec::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).context("bad index line")?;
+        let key = match v["kind"].as_str() {
+            Some("I") => true,
+            Some("P") => false,
+            _ => continue,
+        };
+        let us = v["us"].as_u64().unwrap_or(0) as u32;
+        let len = v["bytes"].as_u64().context("index line without bytes")? as usize;
+        frames.push((key, us, len));
+    }
+    if frames.iter().map(|f| f.2).sum::<usize>() > data.len() {
+        bail!("index does not match {}", es.display());
+    }
+    tile.set_state(format!(
+        "replaying {}",
+        es.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    loop {
+        let mut off = 0;
+        let mut prev: Option<u32> = None;
+        for &(key, us, len) in &frames {
+            // Pace by the camera's own timestamps (µs, wrapping u32).
+            let delta = prev.map_or(0, |p| us.wrapping_sub(p) as u64);
+            let delta = if delta == 0 || delta > 1_000_000 {
+                100_000
+            } else {
+                delta
+            };
+            if prev.is_some() {
+                std::thread::sleep(Duration::from_micros(delta));
+            }
+            prev = Some(us);
+            let au = Au {
+                data: data[off..off + len].to_vec(),
+                key,
+                codec: Some(codec),
+                pts_us: Some(us as i64),
+            };
+            off += len;
+            if tile.stopped() || tx.send(au).is_err() {
+                return Ok(());
+            }
+        }
+    }
+}
+
+async fn connect(o: &LiveOpts) -> Result<BcCamera> {
+    let opts = BcCameraOpt {
+        name: format!("ch{}", o.channel),
+        channel_id: o.channel,
+        addrs: vec![o.host],
+        uid: None,
+        port: Some(o.port),
+        protocol: ConnectionProtocol::Tcp,
+        discovery: DiscoveryMethods::None,
+        max_discovery_retries: 1,
+        credentials: Credentials {
+            username: o.user.clone(),
+            password: Some(o.password.as_str().to_owned()),
+        },
+        debug: false,
+    };
+    let cam = tokio::time::timeout(Duration::from_secs(15), BcCamera::new(&opts))
+        .await
+        .context("timed out connecting")?
+        .context("could not connect")?;
+    tokio::time::timeout(Duration::from_secs(15), cam.login())
+        .await
+        .context("timed out logging in")?
+        .context("login failed")?;
+    Ok(cam)
+}
+
+async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
+    let mut backoff = Duration::from_secs(1);
+    while !tile.stopped() {
+        tile.set_state("connecting…");
+        match run_live(&tile, &tx, &opts).await {
+            Ok(Ended::DecoderGone) => return,
+            Ok(Ended::Stopped) => return,
+            Ok(Ended::StreamClosed { got_frames }) => {
+                if got_frames {
+                    backoff = Duration::from_secs(1);
+                }
+                tile.set_error("stream ended");
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                // Empty NVR slots answer 400 and end the stream immediately.
+                if msg.contains("400") || msg.contains("End of Stream") {
+                    tile.set_state("no camera on this channel");
+                    backoff = Duration::from_secs(60);
+                } else {
+                    tile.set_error(msg);
+                }
+            }
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+enum Ended {
+    Stopped,
+    DecoderGone,
+    StreamClosed { got_frames: bool },
+}
+
+async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ended> {
+    let cam = connect(o).await?;
+    tile.set_state("starting stream…");
+    let mut stream = cam
+        .start_video(o.stream, 0, false)
+        .await
+        .context("start stream")?;
+    tile.set_state("live");
+    let mut got_frames = false;
+    let mut need_key = false;
+    loop {
+        if tile.stopped() {
+            let _ = stream.shutdown().await;
+            return Ok(Ended::Stopped);
+        }
+        let media = match tokio::time::timeout(Duration::from_secs(10), stream.get_data()).await {
+            Err(_) => bail!("no video for 10 s"),
+            Ok(Err(e)) if got_frames => {
+                log::info!("tile {}: {e}", tile.id);
+                return Ok(Ended::StreamClosed { got_frames });
+            }
+            Ok(r) => r?.context("bad media packet")?,
+        };
+        let (data, key, vt, us) = match media {
+            BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds),
+            BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds),
+            _ => continue, // audio comes in M4
+        };
+        if need_key && !key {
+            continue;
+        }
+        let codec = Some(match vt {
+            VideoType::H264 => Codec::H264,
+            VideoType::H265 => Codec::Hevc,
+        });
+        match tx.try_send(Au {
+            data,
+            key,
+            codec,
+            pts_us: Some(us as i64),
+        }) {
+            Ok(()) => {
+                need_key = false;
+                got_frames = true;
+            }
+            // Decoder is behind: drop until the next key frame so it never sees a broken GOP.
+            Err(TrySendError::Full(_)) => need_key = true,
+            Err(TrySendError::Disconnected(_)) => return Ok(Ended::DecoderGone),
+        }
+    }
+}

@@ -1,0 +1,294 @@
+//! nvrlink: native NVR/camera client.
+
+mod app;
+mod layout;
+mod pipeline;
+mod render;
+
+use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use bc::bc_protocol::StreamKind;
+use eframe::egui;
+use video::{Codec, HwMode};
+
+use app::Channel;
+use layout::Arrangement;
+use pipeline::{LiveOpts, Source};
+
+const HELP: &str = "\
+nvrlink: native camera/NVR viewer
+
+USAGE:
+    nvrlink --host <IP> [--channels 0,1,…] [OPTIONS]     live view
+    nvrlink --file <recording.h264> [--file …]           replay nvrlink-probe recordings
+
+OPTIONS:
+    --host <IP>              NVR or camera address
+    --port <PORT>            [default: 9000]
+    --user <USER>            [default: admin]
+    --channels <LIST>        Channels to offer, e.g. 0,1,2 or 0-6 [default: 0]
+    --stream <sub|main>      [default: sub]
+    --file <PATH>            Replay a probe recording (needs <name>_index.jsonl next to it)
+    --hw <auto|off>          Hardware decoding [default: auto]
+    --layout <PRESET>        Start with this layout: 1, 4, 6, 8, 9, 10, 13, 16 or 25
+    --page <N>               Start on this page (1-based)
+    --fresh                  Ignore the saved arrangement
+    --test-drag <FROM>TO>    Developer aid: script a mouse drag 2.5 s after start
+                             (FROM/TO: slot:N, cam:N or sidebar)
+    --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
+    --screenshot-after <S>   [default: 5]
+
+The password is read from NVRLINK_PASSWORD, or prompted for in the terminal.
+Drag cameras between tiles or from the sidebar; ←/→ change page.
+";
+
+struct Args {
+    host: Option<IpAddr>,
+    port: u16,
+    user: String,
+    channels: Vec<u8>,
+    stream: StreamKind,
+    files: Vec<PathBuf>,
+    hw: HwMode,
+    layout: Option<String>,
+    page: Option<usize>,
+    fresh: bool,
+    test_drag: Option<String>,
+    screenshot: Option<PathBuf>,
+    screenshot_after: f32,
+}
+
+fn parse_channels(s: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            let (a, b): (u8, u8) = (a.parse()?, b.parse()?);
+            out.extend(a..=b);
+        } else {
+            out.push(part.parse()?);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_args() -> Result<Args> {
+    let mut a = Args {
+        host: None,
+        port: 9000,
+        user: "admin".into(),
+        channels: vec![0],
+        stream: StreamKind::Sub,
+        files: vec![],
+        hw: HwMode::Auto,
+        layout: None,
+        page: None,
+        fresh: false,
+        test_drag: None,
+        screenshot: None,
+        screenshot_after: 5.0,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut val = || it.next().with_context(|| format!("{arg} needs a value"));
+        match arg.as_str() {
+            "--host" => a.host = Some(val()?.parse().context("--host must be an IP address")?),
+            "--port" => a.port = val()?.parse()?,
+            "--user" => a.user = val()?,
+            "--channels" => a.channels = parse_channels(&val()?).context("bad --channels")?,
+            "--stream" => {
+                a.stream = match val()?.as_str() {
+                    "sub" => StreamKind::Sub,
+                    "main" => StreamKind::Main,
+                    s => bail!("--stream must be sub or main, got {s}"),
+                }
+            }
+            "--file" => a.files.push(PathBuf::from(val()?)),
+            "--hw" => {
+                a.hw = match val()?.as_str() {
+                    "auto" => HwMode::Auto,
+                    "off" => HwMode::Off,
+                    s => bail!("--hw must be auto or off, got {s}"),
+                }
+            }
+            "--layout" => {
+                let l = val()?;
+                if layout::preset(&l).is_none() {
+                    bail!("unknown --layout {l}; use one of 1, 4, 6, 8, 9, 10, 13, 16, 25");
+                }
+                a.layout = Some(l);
+            }
+            "--page" => a.page = Some(val()?.parse::<usize>()?.max(1) - 1),
+            "--fresh" => a.fresh = true,
+            "--test-drag" => a.test_drag = Some(val()?),
+            "--screenshot" => a.screenshot = Some(PathBuf::from(val()?)),
+            "--screenshot-after" => a.screenshot_after = val()?.parse()?,
+            "-h" | "--help" => {
+                print!("{HELP}");
+                std::process::exit(0);
+            }
+            s => bail!("unknown argument {s} (see --help)"),
+        }
+    }
+    if a.host.is_none() && a.files.is_empty() {
+        bail!("give --host or --file (see --help)");
+    }
+    Ok(a)
+}
+
+fn file_channel(path: &std::path::Path) -> Result<(String, String, Source)> {
+    let stem = path
+        .file_stem()
+        .context("bad file name")?
+        .to_string_lossy()
+        .into_owned();
+    let codec = match path.extension().and_then(|e| e.to_str()) {
+        Some("hevc" | "h265") => Codec::Hevc,
+        _ => Codec::H264,
+    };
+    let index = path.with_file_name(format!("{stem}_index.jsonl"));
+    let key = format!("file:{}", path.display());
+    Ok((
+        key,
+        stem,
+        Source::File {
+            es: path.to_path_buf(),
+            index,
+            codec,
+        },
+    ))
+}
+
+fn main() -> Result<()> {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let args = parse_args()?;
+    let rt = tokio::runtime::Runtime::new()?;
+
+    // (key, display name, source)
+    let mut defs: Vec<(String, String, Source)> = Vec::new();
+    for f in &args.files {
+        defs.push(file_channel(f)?);
+    }
+    if let Some(host) = args.host {
+        let password = match std::env::var("NVRLINK_PASSWORD") {
+            Ok(p) => p,
+            Err(_) => rpassword::prompt_password(format!("Password for {}@{host}: ", args.user))?,
+        };
+        let password = Arc::new(password);
+        for &ch in &args.channels {
+            defs.push((
+                format!("{host}:{}/ch{ch}", args.port),
+                format!("Channel {}", ch + 1),
+                Source::Live(LiveOpts {
+                    host,
+                    port: args.port,
+                    user: args.user.clone(),
+                    password: password.clone(),
+                    channel: ch,
+                    stream: args.stream,
+                }),
+            ));
+        }
+    }
+    let channels: Vec<Channel> = defs
+        .into_iter()
+        .enumerate()
+        .map(|(i, (key, name, source))| Channel {
+            key,
+            name,
+            source,
+            id: i as u64,
+        })
+        .collect();
+    let keys: Vec<String> = channels.iter().map(|c| c.key.clone()).collect();
+    // One saved arrangement per NVR (and one for file replays).
+    let storage_key = match args.host {
+        Some(h) => format!("arrangement:{h}:{}", args.port),
+        None => "arrangement:files".to_owned(),
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("nvrlink")
+            .with_inner_size([1280.0, 800.0]),
+        renderer: eframe::Renderer::Wgpu,
+        multisampling: 0,
+        depth_buffer: 0,
+        ..Default::default()
+    };
+    let test_drag = match &args.test_drag {
+        Some(spec) => Some(
+            app::TestDrag::parse(spec, Instant::now() + Duration::from_millis(2500))
+                .map_err(|e| anyhow::anyhow!("--test-drag: {e}"))?,
+        ),
+        None => None,
+    };
+    let screenshot = args.screenshot.clone().map(|path| app::Screenshot {
+        path,
+        at: Instant::now() + Duration::from_secs_f32(args.screenshot_after),
+        requested: false,
+    });
+
+    eframe::run_native(
+        "nvrlink",
+        options,
+        Box::new(move |cc| {
+            let rs = cc
+                .wgpu_render_state
+                .clone()
+                .context("the wgpu renderer is required")?;
+            render::VideoRenderer::install(&rs);
+            let ctx = cc.egui_ctx.clone();
+            let repaint: pipeline::Repaint = Arc::new(move || ctx.request_repaint());
+
+            let saved = if args.fresh {
+                None
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value::<Arrangement>(s, &storage_key))
+            };
+            let mut arrangement = saved.unwrap_or_else(|| Arrangement::new(&keys));
+            arrangement.reconcile(&keys);
+            if let Some(l) = &args.layout {
+                arrangement.set_preset(l);
+            }
+            if let Some(p) = args.page {
+                arrangement.page = p.min(arrangement.page_count() - 1);
+            }
+            let sidebar = cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, "sidebar"))
+                .unwrap_or(true);
+
+            Ok(Box::new(app::App::new(app::Init {
+                channels,
+                arrangement,
+                storage_key,
+                sidebar,
+                hw: args.hw,
+                repaint,
+                render_state: rs,
+                screenshot,
+                test_drag,
+                rt,
+            })))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_channels;
+
+    #[test]
+    fn channel_lists() {
+        assert_eq!(parse_channels("0").unwrap(), vec![0]);
+        assert_eq!(parse_channels("0,2, 5").unwrap(), vec![0, 2, 5]);
+        assert_eq!(parse_channels("0-3,6").unwrap(), vec![0, 1, 2, 3, 6]);
+        assert!(parse_channels("x").is_err());
+    }
+}

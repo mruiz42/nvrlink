@@ -1,0 +1,25 @@
+[package]
+name = "nvrlink"
+description = "Fast native viewer for Reolink NVRs and cameras (unofficial)"
+readme = "../../README.md"
+keywords = ["nvr", "cctv", "camera", "reolink", "viewer"]
+categories = ["multimedia::video"]
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+bc = { package = "bairelay-neolink-core", path = "../bc" }
+video = { path = "../video" }
+eframe = { version = "=0.37.0", features = ["persistence"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+bytemuck = { version = "=1.25.1", features = ["derive"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+anyhow = "=1.0.104"
+rpassword = "=7.5.4"
+serde_json = "=1.0.154"
+env_logger = "=0.11.11"
+log = "0.4"

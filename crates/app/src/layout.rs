@@ -1,0 +1,461 @@
+//! Live-view layouts: grid presets (including uneven "1 big + N" patterns) and the
+//! arrangement of cameras into slots across pages.
+
+use eframe::egui::{Rect, pos2, vec2};
+use serde::{Deserialize, Serialize};
+
+/// Stable identifier of a camera channel, e.g. `"192.0.2.10:9000/ch3"`.
+pub type ChannelKey = String;
+
+/// A grid pattern. `big` lists square tiles `(x, y, size)` in grid units; every remaining
+/// unit cell becomes a 1×1 tile. Slot order: big tiles first, then the rest row by row.
+pub struct Preset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub cols: u8,
+    pub rows: u8,
+    big: &'static [(u8, u8, u8)],
+}
+
+/// A tile's position in grid units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cell {
+    pub x: u8,
+    pub y: u8,
+    pub w: u8,
+    pub h: u8,
+}
+
+pub const PRESETS: &[Preset] = &[
+    Preset {
+        id: "1",
+        label: "Single",
+        cols: 1,
+        rows: 1,
+        big: &[],
+    },
+    Preset {
+        id: "4",
+        label: "2 × 2",
+        cols: 2,
+        rows: 2,
+        big: &[],
+    },
+    Preset {
+        id: "6",
+        label: "1 large + 5",
+        cols: 3,
+        rows: 3,
+        big: &[(0, 0, 2)],
+    },
+    Preset {
+        id: "8",
+        label: "1 large + 7",
+        cols: 4,
+        rows: 4,
+        big: &[(0, 0, 3)],
+    },
+    Preset {
+        id: "9",
+        label: "3 × 3",
+        cols: 3,
+        rows: 3,
+        big: &[],
+    },
+    Preset {
+        id: "10",
+        label: "2 large + 8",
+        cols: 4,
+        rows: 4,
+        big: &[(0, 0, 2), (2, 0, 2)],
+    },
+    Preset {
+        id: "13",
+        label: "1 large centre + 12",
+        cols: 4,
+        rows: 4,
+        big: &[(1, 1, 2)],
+    },
+    Preset {
+        id: "16",
+        label: "4 × 4",
+        cols: 4,
+        rows: 4,
+        big: &[],
+    },
+    Preset {
+        id: "25",
+        label: "5 × 5",
+        cols: 5,
+        rows: 5,
+        big: &[],
+    },
+];
+
+pub fn preset(id: &str) -> Option<&'static Preset> {
+    PRESETS.iter().find(|p| p.id == id)
+}
+
+/// Smallest sensible preset that fits `n` cameras on one page.
+pub fn default_preset_for(n: usize) -> &'static Preset {
+    let id = match n {
+        0 | 1 => "1",
+        2..=4 => "4",
+        5 | 6 => "6",
+        7..=9 => "9",
+        _ => "16",
+    };
+    preset(id).unwrap()
+}
+
+impl Preset {
+    pub fn cells(&self) -> Vec<Cell> {
+        let mut covered = vec![false; self.cols as usize * self.rows as usize];
+        let mut out = Vec::new();
+        for &(x, y, s) in self.big {
+            for dy in 0..s {
+                for dx in 0..s {
+                    covered[(y + dy) as usize * self.cols as usize + (x + dx) as usize] = true;
+                }
+            }
+            out.push(Cell { x, y, w: s, h: s });
+        }
+        for y in 0..self.rows {
+            for x in 0..self.cols {
+                if !covered[y as usize * self.cols as usize + x as usize] {
+                    out.push(Cell { x, y, w: 1, h: 1 });
+                }
+            }
+        }
+        out
+    }
+
+    /// Number of slots on one page.
+    pub fn len(&self) -> usize {
+        let big_area: usize = self
+            .big
+            .iter()
+            .map(|&(_, _, s)| s as usize * s as usize)
+            .sum();
+        self.cols as usize * self.rows as usize - big_area + self.big.len()
+    }
+
+    /// Screen rects of every slot inside `area`, with `gap` pixels between tiles.
+    pub fn cell_rects(&self, area: Rect, gap: f32) -> Vec<Rect> {
+        let (cols, rows) = (self.cols as f32, self.rows as f32);
+        let uw = (area.width() - gap * (cols - 1.0)) / cols;
+        let uh = (area.height() - gap * (rows - 1.0)) / rows;
+        self.cells()
+            .into_iter()
+            .map(|c| {
+                let min = pos2(
+                    area.min.x + c.x as f32 * (uw + gap),
+                    area.min.y + c.y as f32 * (uh + gap),
+                );
+                let size = vec2(
+                    c.w as f32 * uw + (c.w as f32 - 1.0) * gap,
+                    c.h as f32 * uh + (c.h as f32 - 1.0) * gap,
+                );
+                Rect::from_min_size(min, size)
+            })
+            .collect()
+    }
+}
+
+/// Which camera sits in which slot. One global slot list spans all pages: page `p` shows
+/// `slots[p * per_page .. (p + 1) * per_page]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Arrangement {
+    pub preset: String,
+    pub slots: Vec<Option<ChannelKey>>,
+    pub page: usize,
+}
+
+impl Arrangement {
+    /// Default: the smallest preset that fits everything, cameras in channel order.
+    pub fn new(keys: &[ChannelKey]) -> Self {
+        Self {
+            preset: default_preset_for(keys.len()).id.to_owned(),
+            slots: keys.iter().cloned().map(Some).collect(),
+            page: 0,
+        }
+    }
+
+    pub fn preset(&self) -> &'static Preset {
+        preset(&self.preset).unwrap_or(&PRESETS[1])
+    }
+
+    pub fn per_page(&self) -> usize {
+        self.preset().len()
+    }
+
+    pub fn page_count(&self) -> usize {
+        let used = self
+            .slots
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |i| i + 1);
+        used.div_ceil(self.per_page()).max(1)
+    }
+
+    /// Global slot index of the `i`-th tile on the current page.
+    pub fn slot_index(&self, i: usize) -> usize {
+        self.page * self.per_page() + i
+    }
+
+    pub fn get(&self, slot: usize) -> Option<&ChannelKey> {
+        self.slots.get(slot).and_then(Option::as_ref)
+    }
+
+    /// Cameras on the current page, in slot order (`None` = empty slot).
+    pub fn visible(&self) -> Vec<Option<ChannelKey>> {
+        (0..self.per_page())
+            .map(|i| self.get(self.slot_index(i)).cloned())
+            .collect()
+    }
+
+    pub fn slot_of(&self, key: &str) -> Option<usize> {
+        self.slots.iter().position(|s| s.as_deref() == Some(key))
+    }
+
+    fn ensure_len(&mut self, len: usize) {
+        if self.slots.len() < len {
+            self.slots.resize(len, None);
+        }
+    }
+
+    fn trim(&mut self) {
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
+        }
+        self.page = self.page.min(self.page_count() - 1);
+    }
+
+    pub fn swap(&mut self, a: usize, b: usize) {
+        self.ensure_len(a.max(b) + 1);
+        self.slots.swap(a, b);
+        self.trim();
+    }
+
+    /// Put `key` into `slot`. If it is already in another slot the two swap; otherwise a
+    /// camera displaced from `slot` moves to the first empty slot, so nothing is lost.
+    pub fn place(&mut self, key: &str, slot: usize) {
+        if let Some(from) = self.slot_of(key) {
+            self.swap(from, slot);
+            return;
+        }
+        self.ensure_len(slot + 1);
+        let displaced = self.slots[slot].replace(key.to_owned());
+        if let Some(d) = displaced {
+            match self.slots.iter().position(Option::is_none) {
+                Some(free) => self.slots[free] = Some(d),
+                None => self.slots.push(Some(d)),
+            }
+        }
+        self.trim();
+    }
+
+    pub fn remove(&mut self, slot: usize) {
+        if let Some(s) = self.slots.get_mut(slot) {
+            *s = None;
+        }
+        self.trim();
+    }
+
+    /// Switch preset, keeping the camera order. Stays on the page that contains the first
+    /// camera that was visible before.
+    pub fn set_preset(&mut self, id: &str) {
+        let Some(p) = preset(id) else { return };
+        let first_visible = self.slot_index(0);
+        self.preset = p.id.to_owned();
+        self.page = first_visible / self.per_page();
+        self.trim();
+    }
+
+    pub fn next_page(&mut self) {
+        self.page = (self.page + 1) % self.page_count();
+    }
+
+    pub fn prev_page(&mut self) {
+        let n = self.page_count();
+        self.page = (self.page + n - 1) % n;
+    }
+
+    /// Make the arrangement match the cameras that exist now: unknown or duplicate keys are
+    /// cleared, new cameras fill empty slots (then new pages).
+    pub fn reconcile(&mut self, known: &[ChannelKey]) {
+        let mut seen = std::collections::HashSet::new();
+        for s in &mut self.slots {
+            if let Some(k) = s
+                && (!known.contains(k) || !seen.insert(k.clone()))
+            {
+                *s = None;
+            }
+        }
+        for k in known {
+            if !seen.contains(k) {
+                match self.slots.iter().position(Option::is_none) {
+                    Some(free) => self.slots[free] = Some(k.clone()),
+                    None => self.slots.push(Some(k.clone())),
+                }
+            }
+        }
+        if preset(&self.preset).is_none() {
+            self.preset = default_preset_for(known.len()).id.to_owned();
+        }
+        self.trim();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(n: usize) -> Vec<ChannelKey> {
+        (0..n).map(|i| format!("c{i}")).collect()
+    }
+
+    #[test]
+    fn every_preset_tiles_its_grid_exactly() {
+        for p in PRESETS {
+            let mut hits = vec![0u8; p.cols as usize * p.rows as usize];
+            for c in p.cells() {
+                assert!(
+                    c.x + c.w <= p.cols && c.y + c.h <= p.rows,
+                    "{} out of bounds",
+                    p.id
+                );
+                for y in c.y..c.y + c.h {
+                    for x in c.x..c.x + c.w {
+                        hits[y as usize * p.cols as usize + x as usize] += 1;
+                    }
+                }
+            }
+            assert!(
+                hits.iter().all(|&h| h == 1),
+                "preset {} overlaps or leaves gaps",
+                p.id
+            );
+            assert_eq!(p.cells().len(), p.len(), "preset {}", p.id);
+            assert_eq!(
+                p.id.parse::<usize>().unwrap(),
+                p.len(),
+                "preset id should equal its slot count"
+            );
+        }
+    }
+
+    #[test]
+    fn cell_rects_with_gaps() {
+        let p = preset("6").unwrap();
+        let r = p.cell_rects(Rect::from_min_size(pos2(0.0, 0.0), vec2(302.0, 302.0)), 1.0);
+        // 3 columns of 100 px with 1 px gaps; the big tile spans 2 units + 1 gap.
+        assert_eq!(
+            r[0],
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(201.0, 201.0))
+        );
+        assert_eq!(
+            r[1],
+            Rect::from_min_size(pos2(202.0, 0.0), vec2(100.0, 100.0))
+        );
+        assert_eq!(
+            r[5],
+            Rect::from_min_size(pos2(202.0, 202.0), vec2(100.0, 100.0))
+        );
+    }
+
+    #[test]
+    fn default_and_pages() {
+        let mut a = Arrangement::new(&keys(7));
+        assert_eq!(a.preset, "9");
+        assert_eq!(a.page_count(), 1);
+        a.set_preset("4");
+        assert_eq!(a.page_count(), 2);
+        a.next_page();
+        assert_eq!(
+            a.visible(),
+            vec![
+                Some("c4".into()),
+                Some("c5".into()),
+                Some("c6".into()),
+                None
+            ]
+        );
+        a.next_page();
+        assert_eq!(a.page, 0, "pages wrap around");
+        a.prev_page();
+        assert_eq!(a.page, 1);
+    }
+
+    #[test]
+    fn set_preset_keeps_first_visible_camera_on_screen() {
+        let mut a = Arrangement::new(&keys(7));
+        a.set_preset("1");
+        a.page = 5; // showing c5
+        a.set_preset("4");
+        assert_eq!(a.page, 1);
+        assert!(a.visible().contains(&Some("c5".into())));
+    }
+
+    #[test]
+    fn swap_and_place() {
+        let mut a = Arrangement::new(&keys(3));
+        a.swap(0, 2);
+        assert_eq!(
+            a.slots,
+            vec![Some("c2".into()), Some("c1".into()), Some("c0".into())]
+        );
+        // Placing a camera that is already in the layout swaps it.
+        a.place("c0", 0);
+        assert_eq!(
+            a.slots,
+            vec![Some("c0".into()), Some("c1".into()), Some("c2".into())]
+        );
+        // Into an empty slot further away (another page).
+        a.place("c1", 9);
+        assert_eq!(a.slot_of("c1"), Some(9));
+        assert_eq!(a.slots[1], None);
+        // Placing a new camera onto an occupied slot moves the old one to the first gap.
+        a.place("new", 0);
+        assert_eq!(a.get(0).map(String::as_str), Some("new"));
+        assert_eq!(a.get(1).map(String::as_str), Some("c0"));
+    }
+
+    #[test]
+    fn remove_trims_and_clamps_page() {
+        let mut a = Arrangement::new(&keys(5));
+        a.set_preset("4");
+        a.next_page();
+        a.remove(4);
+        assert_eq!(a.slots.len(), 4);
+        assert_eq!(a.page, 0, "the empty last page disappears");
+    }
+
+    #[test]
+    fn reconcile_drops_unknown_and_adds_new() {
+        let mut a = Arrangement::new(&keys(3));
+        a.slots.push(Some("c0".into())); // duplicate
+        a.reconcile(&["c0".into(), "c2".into(), "c9".into()]);
+        assert_eq!(
+            a.slots,
+            vec![Some("c0".into()), Some("c9".into()), Some("c2".into())]
+        );
+    }
+
+    #[test]
+    fn reconcile_repairs_unknown_preset() {
+        let mut a = Arrangement::new(&keys(2));
+        a.preset = "999".into();
+        a.reconcile(&keys(2));
+        assert_eq!(a.preset, "4");
+    }
+
+    #[test]
+    fn serde_round_trip() {
+        let mut a = Arrangement::new(&keys(7));
+        a.set_preset("6");
+        a.swap(0, 3);
+        let json = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<Arrangement>(&json).unwrap(), a);
+    }
+}

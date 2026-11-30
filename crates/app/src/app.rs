@@ -1,0 +1,710 @@
+//! The window: layout toolbar, camera sidebar and the live-view grid with drag-and-drop.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Id, LayerId, Order, Rect, Sense, Stroke, StrokeKind,
+    pos2, vec2,
+};
+use eframe::egui_wgpu;
+use video::HwMode;
+
+use crate::layout::{Arrangement, ChannelKey, PRESETS, Preset};
+use crate::pipeline::{self, Repaint, Source, Tile, TileStatus};
+use crate::render::{VideoCallback, VideoRenderer};
+
+/// Keep pipelines of cameras that left the screen running this long, so flipping pages
+/// back and forth (or dragging a camera away and back) is instant.
+const HIDDEN_GRACE: Duration = Duration::from_secs(10);
+const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
+
+/// A camera the app knows about.
+pub struct Channel {
+    pub key: ChannelKey,
+    pub name: String,
+    pub source: Source,
+    /// Stable id: keys the GPU textures, so they survive moves between slots.
+    pub id: u64,
+}
+
+struct Running {
+    tile: Arc<Tile>,
+    hidden_since: Option<Instant>,
+}
+
+/// Drag-and-drop payload: a camera, and the slot it was dragged out of (None = sidebar).
+#[derive(Clone)]
+struct DragChannel {
+    key: ChannelKey,
+    from_slot: Option<usize>,
+}
+
+enum Action {
+    Swap(usize, usize),
+    Place(ChannelKey, usize),
+    Remove(usize),
+}
+
+pub struct Screenshot {
+    pub path: PathBuf,
+    pub at: Instant,
+    pub requested: bool,
+}
+
+pub struct Init {
+    pub channels: Vec<Channel>,
+    pub arrangement: Arrangement,
+    pub storage_key: String,
+    pub sidebar: bool,
+    pub hw: HwMode,
+    pub repaint: Repaint,
+    pub render_state: egui_wgpu::RenderState,
+    pub screenshot: Option<Screenshot>,
+    pub test_drag: Option<TestDrag>,
+    pub rt: tokio::runtime::Runtime,
+}
+
+/// Where a scripted test drag starts or ends.
+#[derive(Clone, Copy, Debug)]
+pub enum DragPoint {
+    /// Global slot index (must be on the current page).
+    Slot(usize),
+    /// Row in the camera sidebar.
+    Camera(usize),
+    /// Anywhere on the sidebar (the remove-from-layout drop zone).
+    Sidebar,
+}
+
+/// Developer aid (`--test-drag`): a mouse drag injected through egui's raw input, so the
+/// real drag-and-drop path can be exercised without a human.
+pub struct TestDrag {
+    pub from: DragPoint,
+    pub to: DragPoint,
+    pub at: Instant,
+    step: usize,
+}
+
+impl TestDrag {
+    /// Parse `FROM>TO`, each `slot:N`, `cam:N` or `sidebar`.
+    pub fn parse(spec: &str, at: Instant) -> Result<Self, String> {
+        fn point(s: &str) -> Result<DragPoint, String> {
+            match s.split_once(':') {
+                Some(("slot", n)) => n.parse().map(DragPoint::Slot).map_err(|e| e.to_string()),
+                Some(("cam", n)) => n.parse().map(DragPoint::Camera).map_err(|e| e.to_string()),
+                None if s == "sidebar" => Ok(DragPoint::Sidebar),
+                _ => Err(format!(
+                    "bad drag point {s:?} (use slot:N, cam:N or sidebar)"
+                )),
+            }
+        }
+        let (a, b) = spec.split_once('>').ok_or("expected FROM>TO")?;
+        Ok(Self {
+            from: point(a)?,
+            to: point(b)?,
+            at,
+            step: 0,
+        })
+    }
+}
+
+pub struct App {
+    channels: Vec<Channel>,
+    running: HashMap<ChannelKey, Running>,
+    /// Channel ids whose GPU texture holds a frame.
+    has_video: HashSet<u64>,
+    arrangement: Arrangement,
+    storage_key: String,
+    sidebar: bool,
+    hw: HwMode,
+    repaint: Repaint,
+    render_state: egui_wgpu::RenderState,
+    screenshot: Option<Screenshot>,
+    test_drag: Option<TestDrag>,
+    /// Last frame's on-screen geometry (used by `--test-drag`).
+    slot_rects: Vec<(usize, Rect)>,
+    sidebar_rows: Vec<Rect>,
+    sidebar_rect: Option<Rect>,
+    rt: tokio::runtime::Runtime,
+}
+
+impl App {
+    pub fn new(init: Init) -> Self {
+        Self {
+            channels: init.channels,
+            running: HashMap::new(),
+            has_video: HashSet::new(),
+            arrangement: init.arrangement,
+            storage_key: init.storage_key,
+            sidebar: init.sidebar,
+            hw: init.hw,
+            repaint: init.repaint,
+            render_state: init.render_state,
+            screenshot: init.screenshot,
+            test_drag: init.test_drag,
+            slot_rects: Vec::new(),
+            sidebar_rows: Vec::new(),
+            sidebar_rect: None,
+            rt: init.rt,
+        }
+    }
+
+    fn drag_point(&self, p: DragPoint) -> Option<egui::Pos2> {
+        match p {
+            DragPoint::Slot(n) => self
+                .slot_rects
+                .iter()
+                .find(|(s, _)| *s == n)
+                .map(|(_, r)| r.center()),
+            DragPoint::Camera(i) => self.sidebar_rows.get(i).map(|r| r.center()),
+            DragPoint::Sidebar => self
+                .sidebar_rect
+                .map(|r| r.center_bottom() - vec2(0.0, 60.0)),
+        }
+    }
+
+    fn channel(&self, key: &str) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.key == key)
+    }
+
+    fn status(&self, key: &str) -> Option<TileStatus> {
+        self.running.get(key).map(|r| r.tile.status())
+    }
+
+    /// Start pipelines for visible cameras; stop those hidden for longer than the grace period.
+    fn sync_pipelines(&mut self, visible: &HashSet<ChannelKey>) {
+        let now = Instant::now();
+        for key in visible {
+            if let Some(r) = self.running.get_mut(key) {
+                r.hidden_since = None;
+            } else if let Some(ch) = self.channels.iter().find(|c| &c.key == key) {
+                log::debug!("starting pipeline for {}", ch.key);
+                let tile = Tile::new(ch.id, ch.name.clone());
+                pipeline::spawn(
+                    tile.clone(),
+                    ch.source.clone(),
+                    self.hw,
+                    self.repaint.clone(),
+                    self.rt.handle(),
+                );
+                self.running.insert(
+                    key.clone(),
+                    Running {
+                        tile,
+                        hidden_since: None,
+                    },
+                );
+            }
+        }
+        let mut stopped = false;
+        self.running.retain(|key, r| {
+            if visible.contains(key) {
+                return true;
+            }
+            let since = *r.hidden_since.get_or_insert(now);
+            if now - since < HIDDEN_GRACE {
+                return true;
+            }
+            log::debug!("stopping pipeline for {key}");
+            r.tile.stop();
+            stopped = true;
+            false
+        });
+        if stopped {
+            let alive: HashSet<u64> = self.running.values().map(|r| r.tile.id).collect();
+            self.has_video.retain(|id| alive.contains(id));
+            if let Some(r) = self
+                .render_state
+                .renderer
+                .write()
+                .callback_resources
+                .get_mut::<VideoRenderer>()
+            {
+                r.retain(|id| alive.contains(&id));
+            }
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .selectable_label(self.sidebar, "☰ Cameras")
+                .on_hover_text("Show or hide the camera list")
+                .clicked()
+            {
+                self.sidebar = !self.sidebar;
+            }
+            ui.separator();
+            for p in PRESETS {
+                if preset_button(ui, p, self.arrangement.preset == p.id).clicked() {
+                    self.arrangement.set_preset(p.id);
+                }
+            }
+            let pages = self.arrangement.page_count();
+            if pages > 1 {
+                ui.separator();
+                if ui.button("‹").on_hover_text("Previous page (←)").clicked() {
+                    self.arrangement.prev_page();
+                }
+                ui.label(format!("{} / {pages}", self.arrangement.page + 1));
+                if ui.button("›").on_hover_text("Next page (→)").clicked() {
+                    self.arrangement.next_page();
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let playing = self
+                    .running
+                    .values()
+                    .filter(|r| r.tile.status().res.is_some())
+                    .count();
+                ui.label(format!(
+                    "{playing} playing · {} cameras",
+                    self.channels.len()
+                ));
+            });
+        });
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        self.sidebar_rows.clear();
+        self.sidebar_rect = Some(ui.max_rect());
+        ui.add_space(4.0);
+        ui.strong("Cameras");
+        ui.add_space(4.0);
+        let mut rows = Vec::new();
+        for ch in &self.channels {
+            let st = self.status(&ch.key);
+            let slot = self.arrangement.slot_of(&ch.key);
+            let payload = DragChannel {
+                key: ch.key.clone(),
+                from_slot: None,
+            };
+            let row = ui
+                .dnd_drag_source(Id::unique(("sidebar", &ch.key)), payload, |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 4.0, status_color(st.as_ref()));
+                        ui.label(&ch.name);
+                        let place = match slot {
+                            None => "not shown".to_owned(),
+                            Some(s) if self.arrangement.page_count() > 1 => {
+                                format!("page {}", s / self.arrangement.per_page() + 1)
+                            }
+                            Some(_) => String::new(),
+                        };
+                        if !place.is_empty() {
+                            ui.weak(place);
+                        }
+                    })
+                })
+                .response
+                .on_hover_text(
+                    st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state)),
+                );
+            rows.push(row.rect);
+        }
+        self.sidebar_rows = rows;
+        ui.add_space(8.0);
+        ui.weak("Drag a camera onto a tile.\nDrop a tile here to remove it.");
+
+        // The whole panel is a drop zone for removing a camera from the layout.
+        let zone = ui.interact(ui.max_rect(), Id::unique("sidebar-drop"), Sense::hover());
+        if let Some(p) = zone.dnd_hover_payload::<DragChannel>()
+            && p.from_slot.is_some()
+        {
+            ui.painter().rect_stroke(
+                ui.max_rect().shrink(2.0),
+                4.0,
+                Stroke::new(2.0, ACCENT),
+                StrokeKind::Inside,
+            );
+        }
+        if let Some(p) = zone.dnd_release_payload::<DragChannel>()
+            && let Some(slot) = p.from_slot
+        {
+            actions.push(Action::Remove(slot));
+        }
+    }
+
+    fn grid(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let area = ui.max_rect();
+        let rects = self.arrangement.preset().cell_rects(area, 2.0);
+        let visible = self.arrangement.visible();
+        let dragging = egui::DragAndDrop::payload::<DragChannel>(ui.ctx());
+        self.slot_rects = rects
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (self.arrangement.slot_index(i), *r))
+            .collect();
+        for (i, rect) in rects.iter().copied().enumerate() {
+            let slot = self.arrangement.slot_index(i);
+            let key = visible.get(i).cloned().flatten();
+            let resp = ui.interact(rect, Id::unique(("slot", slot)), Sense::click_and_drag());
+            if let Some(k) = &key {
+                resp.dnd_set_drag_payload(DragChannel {
+                    key: k.clone(),
+                    from_slot: Some(slot),
+                });
+            }
+
+            match key
+                .as_deref()
+                .and_then(|k| self.channel(k))
+                .map(|c| (c.id, c.name.clone(), c.key.clone()))
+            {
+                Some((id, name, k)) => self.draw_tile(ui, rect, id, &name, &k),
+                None => {
+                    let p = ui.painter();
+                    p.rect_filled(rect, 0.0, Color32::from_gray(18));
+                    p.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Drag a camera here",
+                        FontId::proportional(13.0),
+                        Color32::from_gray(90),
+                    );
+                }
+            }
+
+            // Dim the tile that is being dragged away.
+            if dragging.as_ref().is_some_and(|d| d.from_slot == Some(slot)) {
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(160));
+            }
+            if let Some(p) = resp.dnd_hover_payload::<DragChannel>()
+                && p.from_slot != Some(slot)
+            {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.5),
+                    0.0,
+                    Stroke::new(3.0, ACCENT),
+                    StrokeKind::Inside,
+                );
+            }
+            if let Some(p) = resp.dnd_release_payload::<DragChannel>() {
+                match p.from_slot {
+                    Some(from) if from != slot => actions.push(Action::Swap(from, slot)),
+                    None => actions.push(Action::Place(p.key.clone(), slot)),
+                    _ => {}
+                }
+            }
+            if key.is_some() {
+                resp.context_menu(|ui| {
+                    if ui.button("Remove from layout").clicked() {
+                        actions.push(Action::Remove(slot));
+                        ui.close();
+                    }
+                });
+            }
+        }
+    }
+
+    fn draw_tile(&mut self, ui: &egui::Ui, rect: Rect, id: u64, name: &str, key: &str) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, Color32::BLACK);
+        let running = self.running.get(key).map(|r| r.tile.clone());
+        let st = running.as_ref().map(|t| t.status());
+        let new_frame = running.as_ref().and_then(|t| t.take_frame());
+        if new_frame.is_some() {
+            self.has_video.insert(id);
+        }
+        let res = st.as_ref().and_then(|s| s.res);
+        if self.has_video.contains(&id) {
+            let aspect = res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
+            painter.add(egui_wgpu::Callback::new_paint_callback(
+                fit(rect, aspect),
+                VideoCallback {
+                    tile: id,
+                    new_frame,
+                },
+            ));
+        }
+        shadow_text(
+            painter,
+            rect.min + vec2(8.0, 6.0),
+            Align2::LEFT_TOP,
+            name,
+            15.0,
+            Color32::WHITE,
+        );
+        if let (Some(s), Some((w, h))) = (&st, res) {
+            let info = format!(
+                "{} {w}×{h} · {:.0} fps · {}",
+                s.codec.unwrap_or("?"),
+                s.fps,
+                s.backend.unwrap_or("?")
+            );
+            shadow_text(
+                painter,
+                pos2(rect.min.x + 8.0, rect.max.y - 6.0),
+                Align2::LEFT_BOTTOM,
+                &info,
+                12.0,
+                Color32::from_gray(220),
+            );
+        }
+        let error = st.as_ref().and_then(|s| s.error.clone());
+        if !self.has_video.contains(&id) || error.is_some() {
+            let msg = error
+                .clone()
+                .or_else(|| st.map(|s| s.state))
+                .unwrap_or_else(|| "starting…".into());
+            let color = if error.is_some() {
+                Color32::from_rgb(255, 140, 120)
+            } else {
+                Color32::from_gray(180)
+            };
+            let galley =
+                painter.layout(msg, FontId::proportional(14.0), color, rect.width() - 24.0);
+            painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+        }
+    }
+
+    /// Small live preview of the dragged camera under the pointer.
+    fn drag_ghost(&self, ctx: &egui::Context) {
+        let Some(p) = egui::DragAndDrop::payload::<DragChannel>(ctx) else {
+            return;
+        };
+        let Some(pos) = ctx.pointer_interact_pos() else {
+            return;
+        };
+        let Some(ch) = self.channel(&p.key) else {
+            return;
+        };
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+        let res = self.status(&ch.key).and_then(|s| s.res);
+        let aspect = res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
+        let rect = Rect::from_min_size(pos + vec2(12.0, 12.0), vec2(200.0, 200.0 / aspect));
+        let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("drag-ghost")));
+        painter.rect_filled(rect, 3.0, Color32::from_gray(25));
+        if self.has_video.contains(&ch.id) {
+            painter.add(egui_wgpu::Callback::new_paint_callback(
+                rect,
+                VideoCallback {
+                    tile: ch.id,
+                    new_frame: None,
+                },
+            ));
+        }
+        painter.rect_stroke(rect, 3.0, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+        shadow_text(
+            &painter,
+            rect.min + vec2(6.0, 4.0),
+            Align2::LEFT_TOP,
+            &ch.name,
+            13.0,
+            Color32::WHITE,
+        );
+    }
+}
+
+fn status_color(st: Option<&TileStatus>) -> Color32 {
+    match st {
+        None => Color32::from_gray(110),
+        Some(s) if s.error.is_some() => Color32::from_rgb(230, 80, 70),
+        Some(s) if s.res.is_some() => Color32::from_rgb(70, 200, 110),
+        Some(s) if s.state.contains("no camera") => Color32::from_gray(60),
+        Some(_) => Color32::from_rgb(230, 180, 60),
+    }
+}
+
+/// A toolbar button drawn as a miniature of the preset's grid.
+fn preset_button(ui: &mut egui::Ui, p: &Preset, selected: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 20.0), Sense::click());
+    let visuals = ui.style().interact_selectable(&resp, selected);
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        3.0,
+        if selected {
+            ACCENT.gamma_multiply(0.35)
+        } else {
+            visuals.bg_fill
+        },
+    );
+    let color = if selected {
+        ACCENT
+    } else {
+        visuals.fg_stroke.color
+    };
+    for cell in p.cell_rects(rect.shrink(3.0), 1.5) {
+        painter.rect_stroke(cell, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
+    }
+    resp.on_hover_text(p.label)
+}
+
+/// Largest rect with the given aspect ratio centred inside `outer`.
+fn fit(outer: Rect, aspect: f32) -> Rect {
+    let (w, h) = (outer.width(), outer.height());
+    let size = if w / h > aspect {
+        vec2(h * aspect, h)
+    } else {
+        vec2(w, w / aspect)
+    };
+    Rect::from_center_size(outer.center(), size)
+}
+
+fn shadow_text(
+    p: &egui::Painter,
+    pos: egui::Pos2,
+    anchor: Align2,
+    text: &str,
+    size: f32,
+    color: Color32,
+) {
+    let font = FontId::proportional(size);
+    p.text(
+        pos + vec2(1.0, 1.0),
+        anchor,
+        text,
+        font.clone(),
+        Color32::from_black_alpha(200),
+    );
+    p.text(pos, anchor, text, font, color);
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        if !ctx.egui_wants_keyboard_input() {
+            ctx.input(|i| {
+                if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
+                    self.arrangement.next_page();
+                }
+                if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp) {
+                    self.arrangement.prev_page();
+                }
+            });
+        }
+
+        let mut actions = Vec::new();
+        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        if self.sidebar {
+            egui::Panel::left("cameras")
+                .resizable(true)
+                .default_size(200.0)
+                .show(ui, |ui| self.sidebar(ui, &mut actions));
+        }
+        egui::CentralPanel::no_frame()
+            .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))
+            .show(ui, |ui| self.grid(ui, &mut actions));
+        self.drag_ghost(&ctx);
+
+        for a in actions {
+            match a {
+                Action::Swap(a, b) => self.arrangement.swap(a, b),
+                Action::Place(k, s) => self.arrangement.place(&k, s),
+                Action::Remove(s) => self.arrangement.remove(s),
+            }
+        }
+        let visible: HashSet<ChannelKey> =
+            self.arrangement.visible().into_iter().flatten().collect();
+        self.sync_pipelines(&visible);
+
+        if let Some(s) = &mut self.screenshot
+            && !s.requested
+            && Instant::now() >= s.at
+        {
+            s.requested = true;
+            let path = s.path.clone();
+            let c = ctx.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                egui::ScreenshotCallback::new(move |img| {
+                    match save_ppm(&path, &img) {
+                        Ok(()) => eprintln!("screenshot saved to {}", path.display()),
+                        Err(e) => eprintln!("screenshot failed: {e}"),
+                    }
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                }),
+            ));
+        }
+        // Refresh status text and the hidden-pipeline timers even without new frames.
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(t) = &self.test_drag else { return };
+        if Instant::now() < t.at {
+            return;
+        }
+        let (Some(a), Some(b)) = (self.drag_point(t.from), self.drag_point(t.to)) else {
+            return; // geometry not known yet (or the target is not on screen)
+        };
+        let step = t.step;
+        const MOVES: usize = 12;
+        let ev = match step {
+            0 => egui::Event::PointerMoved(a),
+            1 => egui::Event::PointerButton {
+                pos: a,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+            s if s < 2 + MOVES => {
+                egui::Event::PointerMoved(a + (b - a) * ((s - 1) as f32 / MOVES as f32))
+            }
+            s if s == 2 + MOVES => egui::Event::PointerButton {
+                pos: b,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Default::default(),
+            },
+            _ => {
+                eprintln!("test drag done; slots: {:?}", self.arrangement.slots);
+                self.test_drag = None;
+                return;
+            }
+        };
+        raw.events.push(ev);
+        if let Some(t) = &mut self.test_drag {
+            t.step += 1;
+        }
+        ctx.request_repaint();
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, &self.storage_key, &self.arrangement);
+        eframe::set_value(storage, "sidebar", &self.sidebar);
+    }
+
+    /// Stop every pipeline and give the decoders a moment to release the GPU before the
+    /// window (and its graphics device) goes away.
+    fn on_exit(&mut self) {
+        for r in self.running.values() {
+            r.tile.stop();
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !self.running.values().all(|r| r.tile.decoder_done()) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<()> {
+    let [w, h] = img.size;
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    out.reserve(w * h * 3);
+    for px in &img.pixels {
+        out.extend_from_slice(&[px.r(), px.g(), px.b()]);
+    }
+    std::fs::write(path, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_keeps_aspect() {
+        let r = fit(
+            Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 100.0)),
+            4.0 / 3.0,
+        );
+        assert!((r.width() / r.height() - 4.0 / 3.0).abs() < 1e-4);
+        assert_eq!(r.height(), 100.0);
+        assert_eq!(r.center(), pos2(200.0, 50.0));
+    }
+}
