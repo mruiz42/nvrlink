@@ -1,7 +1,9 @@
 //! nvrlink: native NVR/camera client.
 
 mod app;
+mod creds;
 mod layout;
+mod login;
 mod pipeline;
 mod render;
 
@@ -15,22 +17,21 @@ use bc::bc_protocol::StreamKind;
 use eframe::egui;
 use video::{Codec, HwMode};
 
-use app::Channel;
-use layout::Arrangement;
-use pipeline::{LiveOpts, Source};
+use app::{ArrangeOpts, Channel};
+use pipeline::Source;
 
 const HELP: &str = "\
 nvrlink: native camera/NVR viewer
 
 USAGE:
-    nvrlink --host <IP> [--channels 0,1,…] [OPTIONS]     live view
+    nvrlink [--host <IP>] [--channels 0,1,…] [OPTIONS]   live view (sign in in the window)
     nvrlink --file <recording.h264> [--file …]           replay nvrlink-probe recordings
 
 OPTIONS:
     --host <IP>              NVR or camera address
     --port <PORT>            [default: 9000]
     --user <USER>            [default: admin]
-    --channels <LIST>        Channels to offer, e.g. 0,1,2 or 0-6 [default: 0]
+    --channels <LIST>        Channels to offer, e.g. 0,1,2 or 0-6 [default: all]
     --stream <sub|main>      [default: sub]
     --file <PATH>            Replay a probe recording (needs <name>_index.jsonl next to it)
     --hw <auto|off>          Hardware decoding [default: auto]
@@ -42,7 +43,8 @@ OPTIONS:
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
     --screenshot-after <S>   [default: 5]
 
-The password is read from NVRLINK_PASSWORD, or prompted for in the terminal.
+nvrlink asks for the password in its window (and can keep it in the system keychain).
+For scripts, NVRLINK_PASSWORD together with --host signs in directly.
 Drag cameras between tiles or from the sidebar; ←/→ change page.
 ";
 
@@ -50,7 +52,7 @@ struct Args {
     host: Option<IpAddr>,
     port: u16,
     user: String,
-    channels: Vec<u8>,
+    channels: Option<Vec<u8>>,
     stream: StreamKind,
     files: Vec<PathBuf>,
     hw: HwMode,
@@ -80,7 +82,7 @@ fn parse_args() -> Result<Args> {
         host: None,
         port: 9000,
         user: "admin".into(),
-        channels: vec![0],
+        channels: None,
         stream: StreamKind::Sub,
         files: vec![],
         hw: HwMode::Auto,
@@ -98,7 +100,7 @@ fn parse_args() -> Result<Args> {
             "--host" => a.host = Some(val()?.parse().context("--host must be an IP address")?),
             "--port" => a.port = val()?.parse()?,
             "--user" => a.user = val()?,
-            "--channels" => a.channels = parse_channels(&val()?).context("bad --channels")?,
+            "--channels" => a.channels = Some(parse_channels(&val()?).context("bad --channels")?),
             "--stream" => {
                 a.stream = match val()?.as_str() {
                     "sub" => StreamKind::Sub,
@@ -133,9 +135,6 @@ fn parse_args() -> Result<Args> {
             s => bail!("unknown argument {s} (see --help)"),
         }
     }
-    if a.host.is_none() && a.files.is_empty() {
-        bail!("give --host or --file (see --help)");
-    }
     Ok(a)
 }
 
@@ -167,47 +166,41 @@ fn main() -> Result<()> {
     let args = parse_args()?;
     let rt = tokio::runtime::Runtime::new()?;
 
-    // (key, display name, source)
-    let mut defs: Vec<(String, String, Source)> = Vec::new();
-    for f in &args.files {
-        defs.push(file_channel(f)?);
-    }
-    if let Some(host) = args.host {
-        let password = match std::env::var("NVRLINK_PASSWORD") {
-            Ok(p) => p,
-            Err(_) => rpassword::prompt_password(format!("Password for {}@{host}: ", args.user))?,
-        };
-        let password = Arc::new(password);
-        for &ch in &args.channels {
-            defs.push((
-                format!("{host}:{}/ch{ch}", args.port),
-                format!("Channel {}", ch + 1),
-                Source::Live(LiveOpts {
-                    host,
-                    port: args.port,
-                    user: args.user.clone(),
-                    password: password.clone(),
-                    channel: ch,
-                    stream: args.stream,
-                }),
-            ));
-        }
-    }
-    let channels: Vec<Channel> = defs
-        .into_iter()
-        .enumerate()
-        .map(|(i, (key, name, source))| Channel {
+    let mut channels: Vec<Channel> = Vec::new();
+    for (i, f) in args.files.iter().enumerate() {
+        let (key, name, source) = file_channel(f)?;
+        channels.push(Channel {
             key,
             name,
             source,
             id: i as u64,
-        })
-        .collect();
-    let keys: Vec<String> = channels.iter().map(|c| c.key.clone()).collect();
-    // One saved arrangement per NVR (and one for file replays).
-    let storage_key = match args.host {
-        Some(h) => format!("arrangement:{h}:{}", args.port),
+        });
+    }
+    // Scripted sign-in (no window prompt): --host plus NVRLINK_PASSWORD.
+    let env_session = match (args.host, std::env::var("NVRLINK_PASSWORD")) {
+        (Some(host), Ok(pw)) if args.files.is_empty() => Some(login::Session {
+            host,
+            port: args.port,
+            user: args.user.clone(),
+            password: Arc::new(pw),
+            channels: args.channels.clone().unwrap_or_else(|| vec![0]),
+            stream: args.stream,
+        }),
+        _ => None,
+    };
+    let storage_key = match &env_session {
+        Some(s) => {
+            channels = app::session_channels(s, 0);
+            app::session_storage_key(s)
+        }
         None => "arrangement:files".to_owned(),
+    };
+    let show_login = channels.is_empty();
+    let keys: Vec<String> = channels.iter().map(|c| c.key.clone()).collect();
+    let arrange_opts = ArrangeOpts {
+        fresh: args.fresh,
+        layout: args.layout.clone(),
+        page: args.page,
     };
 
     let options = eframe::NativeOptions {
@@ -244,20 +237,29 @@ fn main() -> Result<()> {
             let ctx = cc.egui_ctx.clone();
             let repaint: pipeline::Repaint = Arc::new(move || ctx.request_repaint());
 
-            let saved = if args.fresh {
-                None
-            } else {
-                cc.storage
-                    .and_then(|s| eframe::get_value::<Arrangement>(s, &storage_key))
-            };
-            let mut arrangement = saved.unwrap_or_else(|| Arrangement::new(&keys));
-            arrangement.reconcile(&keys);
-            if let Some(l) = &args.layout {
-                arrangement.set_preset(l);
-            }
-            if let Some(p) = args.page {
-                arrangement.page = p.min(arrangement.page_count() - 1);
-            }
+            let arrangement = app::load_arrangement(cc.storage, &storage_key, &keys, &arrange_opts);
+            let login = show_login.then(|| {
+                // Last connection, overridden by any command-line options.
+                let mut r: login::Remembered = cc
+                    .storage
+                    .and_then(|s| eframe::get_value(s, login::STORAGE_KEY))
+                    .unwrap_or_default();
+                if let Some(h) = args.host {
+                    let h = h.to_string();
+                    if h != r.host {
+                        r.saved_password = false; // a different device: don't auto sign in
+                    }
+                    r.host = h;
+                    r.port = args.port;
+                    if args.user != "admin" {
+                        r.user = args.user.clone();
+                    }
+                }
+                if let Some(c) = &args.channels {
+                    r.channels = c.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+                }
+                login::LoginForm::new(r, args.stream)
+            });
             let sidebar = cc
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, "sidebar"))
@@ -267,6 +269,8 @@ fn main() -> Result<()> {
                 channels,
                 arrangement,
                 storage_key,
+                login,
+                arrange_opts,
                 sidebar,
                 hw: args.hw,
                 repaint,

@@ -265,6 +265,8 @@ pub mod pcap_decode_api {
 	/// per-direction reassembly buffers.
 	pub struct Session {
 		ctx: BcContext,
+		/// nvrlink patch: use this AES key instead of deriving one from the password.
+		key_override: Option<[u8; 16]>,
 		c2d: DirState,
 		d2c: DirState,
 	}
@@ -314,6 +316,7 @@ pub mod pcap_decode_api {
 			ctx.debug_on();
 			Self {
 				ctx,
+				key_override: None,
 				c2d: DirState::new(),
 				d2c: DirState::new(),
 			}
@@ -353,105 +356,162 @@ pub mod pcap_decode_api {
 			match bcudp {
 				BcUdp::Data(data) => {
 					dir_state.feed(data);
-					loop {
-						match Bc::deserialize(&self.ctx, &mut dir_state.bc_buf) {
-							Ok(bc) => {
-								// Mirror the BcCodex login-response
-								// negotiation logic — without this the
-								// follow-on messages don't decrypt.
-								if let Bc {
-									meta:
-										BcMeta {
-											msg_id: 1,
-											response_code,
-											..
-										},
-									body:
-										BcBody::ModernMsg(ModernMsg {
-											payload:
-												Some(BcPayloads::BcXml(BcXml {
-													encryption: Some(Encryption { ref nonce, .. }),
-													..
-												})),
-											..
-										}),
-								} = bc
-								{
-									if response_code >> 8 == 0xdd {
-										let kind = (response_code & 0xff) as u8;
-										let new_proto = match kind {
-											0x00 => EncryptionProtocol::Unencrypted,
-											0x01 => EncryptionProtocol::BCEncrypt,
-											0x02 => EncryptionProtocol::aes(
-												self.ctx.credentials.make_aeskey(nonce),
-											),
-											0x12 => EncryptionProtocol::full_aes(
-												self.ctx.credentials.make_aeskey(nonce),
-											),
-											other => {
-												return Err(Error::UnknownEncryption(
-													other as usize,
-												));
-											}
-										};
-										self.ctx.set_encrypted(new_proto);
-									}
-								}
-
-								// Mirror BcCodex's binary-mode bookkeeping
-								// so streaming msg_nums (3 / 4) don't get
-								// mis-parsed as XML on subsequent packets.
-								if let BcBody::ModernMsg(ModernMsg {
-									extension:
-										Some(crate::bc::xml::Extension {
-											binary_data: Some(on_off),
-											..
-										}),
-									..
-								}) = bc.body
-								{
-									if on_off == 0 {
-										self.ctx.binary_off(bc.meta.msg_num);
-									} else {
-										self.ctx.binary_on(bc.meta.msg_num);
-									}
-								}
-
-								// Compute a "would-be plaintext" view for binary
-								// payloads when the session is in FullAes —
-								// see DecodedMessage's field doc for why.
-								let manually_decrypted_binary =
-									match (&self.ctx.encryption_protocol, &bc.body) {
-										(
-											EncryptionProtocol::FullAes { .. },
-											BcBody::ModernMsg(ModernMsg {
-												payload: Some(BcPayloads::Binary(bytes)),
-												..
-											}),
-										) => {
-											Some(self.ctx.encryption_protocol.decrypt(
-												bc.meta.channel_id as u32,
-												bytes.as_slice(),
-											))
-										}
-										_ => None,
-									};
-								on_msg(DecodedMessage {
-									direction,
-									bc,
-									manually_decrypted_binary,
-								});
-							}
-							Err(Error::NomIncomplete(_)) => break,
-							Err(e) => return Err(e),
-						}
-					}
+					self.drain(direction, &mut on_msg)?;
 				}
 				BcUdp::Discovery(_) | BcUdp::Ack(_) => {
 					// These don't carry Bc messages; ignore for the
 					// reassembled-stream view. (Discovery payloads are
 					// XOR-encrypted XML and worth rendering separately
 					// if needed; today's caller only wants Bc traffic.)
+				}
+			}
+			Ok(())
+		}
+
+		/// Decode with a known session AES key (no password needed).
+		/// nvrlink patch.
+		pub fn with_aes_key(key: [u8; 16]) -> Self {
+			let mut s = Self::new(Credentials {
+				username: String::new(),
+				password: None,
+			});
+			s.key_override = Some(key);
+			s
+		}
+
+		/// Feed bytes from a reassembled TCP stream (in order, one direction).
+		/// nvrlink patch: the upstream tool only decodes BcUdp captures.
+		pub fn feed_tcp<F>(&mut self, direction: Direction, bytes: &[u8], mut on_msg: F) -> Result<(), Error>
+		where
+			F: FnMut(DecodedMessage),
+		{
+			match direction {
+				Direction::ClientToCamera => self.c2d.bc_buf.extend_from_slice(bytes),
+				Direction::CameraToClient => self.d2c.bc_buf.extend_from_slice(bytes),
+			}
+			self.drain(direction, &mut on_msg)
+		}
+
+		/// Decode every complete Bc message buffered for `direction`.
+		fn drain<F>(&mut self, direction: Direction, on_msg: &mut F) -> Result<(), Error>
+		where
+			F: FnMut(DecodedMessage),
+		{
+			loop {
+				let buf = match direction {
+				Direction::ClientToCamera => &mut self.c2d.bc_buf,
+				Direction::CameraToClient => &mut self.d2c.bc_buf,
+			};
+			// Clients always encrypt their login request with BCEncrypt, even once
+			// the session negotiated AES (see BcCodex::encode). Mirror that here.
+			let client_login = direction == Direction::ClientToCamera
+				&& buf.len() >= 8
+				&& u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) == 1
+				&& matches!(
+					self.ctx.encryption_protocol,
+					EncryptionProtocol::Aes { .. } | EncryptionProtocol::FullAes { .. }
+				);
+			let saved = client_login.then(|| {
+				std::mem::replace(&mut self.ctx.encryption_protocol, EncryptionProtocol::BCEncrypt)
+			});
+			let decoded = Bc::deserialize(&self.ctx, buf);
+			if let Some(p) = saved {
+				self.ctx.encryption_protocol = p;
+			}
+			match decoded {
+					Ok(bc) => {
+						// Mirror the BcCodex login-response
+						// negotiation logic — without this the
+						// follow-on messages don't decrypt.
+						if let Bc {
+							meta:
+								BcMeta {
+									msg_id: 1,
+									response_code,
+									..
+								},
+							body:
+								BcBody::ModernMsg(ModernMsg {
+									payload:
+										Some(BcPayloads::BcXml(BcXml {
+											encryption: Some(Encryption { ref nonce, .. }),
+											..
+										})),
+									..
+								}),
+						} = bc
+						{
+							if response_code >> 8 == 0xdd {
+								let kind = (response_code & 0xff) as u8;
+								let new_proto = match kind {
+									0x00 => EncryptionProtocol::Unencrypted,
+									0x01 => EncryptionProtocol::BCEncrypt,
+									0x02 => EncryptionProtocol::aes(
+										self.key_override.unwrap_or_else(|| {
+											self.ctx.credentials.make_aeskey(nonce)
+										}),
+									),
+									0x12 => EncryptionProtocol::full_aes(
+										self.key_override.unwrap_or_else(|| {
+											self.ctx.credentials.make_aeskey(nonce)
+										}),
+									),
+									other => {
+										return Err(Error::UnknownEncryption(
+											other as usize,
+										));
+									}
+								};
+								self.ctx.set_encrypted(new_proto);
+							}
+						}
+
+						// Mirror BcCodex's binary-mode bookkeeping
+						// so streaming msg_nums (3 / 4) don't get
+						// mis-parsed as XML on subsequent packets.
+						if let BcBody::ModernMsg(ModernMsg {
+							extension:
+								Some(crate::bc::xml::Extension {
+									binary_data: Some(on_off),
+									..
+								}),
+							..
+						}) = bc.body
+						{
+							if on_off == 0 {
+								self.ctx.binary_off(bc.meta.msg_num);
+							} else {
+								self.ctx.binary_on(bc.meta.msg_num);
+							}
+						}
+
+						// Compute a "would-be plaintext" view for binary
+						// payloads when the session is in FullAes —
+						// see DecodedMessage's field doc for why.
+						let manually_decrypted_binary =
+							match (&self.ctx.encryption_protocol, &bc.body) {
+								(
+									EncryptionProtocol::FullAes { .. },
+									BcBody::ModernMsg(ModernMsg {
+										payload: Some(BcPayloads::Binary(bytes)),
+										..
+									}),
+								) => {
+									Some(self.ctx.encryption_protocol.decrypt(
+										bc.meta.channel_id as u32,
+										bytes.as_slice(),
+									))
+								}
+								_ => None,
+							};
+						on_msg(DecodedMessage {
+							direction,
+							bc,
+							manually_decrypted_binary,
+						});
+					}
+					Err(Error::NomIncomplete(_)) => break,
+					Err(e) => return Err(e),
 				}
 			}
 			Ok(())

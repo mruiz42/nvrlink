@@ -384,5 +384,8 @@ impl BcHeader {
 
 pub(super) fn has_payload_offset(class: u16) -> bool {
 	// See BcHeader::is_modern() for a description of which packets have the bin offset
-	class == 0x6414 || class == 0x0000
+	// nvrlink patch: NVR playback data (msg 5) carries other values in the class
+	// field (e.g. 0x6b0d) yet still has the payload offset word, so treat every
+	// class except the two known offset-less login classes as having one.
+	!matches!(class, 0x6514 | 0x6614)
 }

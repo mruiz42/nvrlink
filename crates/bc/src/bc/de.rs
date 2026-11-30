@@ -51,9 +51,15 @@ fn bc_body<'a>(context: &BcContext, header: &BcHeader, buf: &'a [u8]) -> IResult
 		let (buf, body) = bc_modern_msg(context, header, buf)?;
 		Ok((buf, BcBody::ModernMsg(body)))
 	} else {
+		// nvrlink patch: honour body_len. The official apps send the initial (nonce
+		// request) login with an empty body; reading a fixed 64 bytes regardless
+		// swallowed the start of the next message.
 		let (buf, body) = match header.msg_id {
-			MSG_ID_LOGIN => bc_legacy_login_msg(buf)?,
-			_ => (buf, LegacyMsg::UnknownMsg),
+			MSG_ID_LOGIN if header.body_len >= 64 => bc_legacy_login_msg(buf)?,
+			_ => {
+				let (buf, _) = take(header.body_len)(buf)?;
+				(buf, LegacyMsg::UnknownMsg)
+			}
 		};
 		Ok((buf, BcBody::LegacyMsg(body)))
 	}

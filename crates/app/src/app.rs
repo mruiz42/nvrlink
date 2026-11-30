@@ -12,7 +12,9 @@ use eframe::egui::{
 use eframe::egui_wgpu;
 use video::HwMode;
 
+use crate::creds;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Preset};
+use crate::login::{self, LoginEvent, LoginForm, Remembered, Session};
 use crate::pipeline::{self, Repaint, Source, Tile, TileStatus};
 use crate::render::{VideoCallback, VideoRenderer};
 
@@ -54,10 +56,62 @@ pub struct Screenshot {
     pub requested: bool,
 }
 
+/// Command-line overrides applied whenever an arrangement is loaded.
+#[derive(Clone, Default)]
+pub struct ArrangeOpts {
+    pub fresh: bool,
+    pub layout: Option<String>,
+    pub page: Option<usize>,
+}
+
+/// The saved arrangement for `storage_key`, reconciled with the cameras that exist now.
+pub fn load_arrangement(
+    storage: Option<&dyn eframe::Storage>,
+    storage_key: &str,
+    keys: &[ChannelKey],
+    o: &ArrangeOpts,
+) -> Arrangement {
+    let saved = if o.fresh {
+        None
+    } else {
+        storage.and_then(|s| eframe::get_value::<Arrangement>(s, storage_key))
+    };
+    let mut a = saved.unwrap_or_else(|| Arrangement::new(keys));
+    a.reconcile(keys);
+    if let Some(l) = &o.layout {
+        a.set_preset(l);
+    }
+    if let Some(p) = o.page {
+        a.page = p.min(a.page_count() - 1);
+    }
+    a
+}
+
+/// Grid channels for a signed-in device.
+pub fn session_channels(s: &Session, first_id: u64) -> Vec<Channel> {
+    s.channels
+        .iter()
+        .enumerate()
+        .map(|(i, &ch)| Channel {
+            key: format!("{}:{}/ch{ch}", s.host, s.port),
+            name: format!("Channel {}", ch + 1),
+            source: Source::Live(s.live_opts(ch)),
+            id: first_id + i as u64,
+        })
+        .collect()
+}
+
+pub fn session_storage_key(s: &Session) -> String {
+    format!("arrangement:{}:{}", s.host, s.port)
+}
+
 pub struct Init {
     pub channels: Vec<Channel>,
     pub arrangement: Arrangement,
     pub storage_key: String,
+    /// Show the sign-in screen first.
+    pub login: Option<LoginForm>,
+    pub arrange_opts: ArrangeOpts,
     pub sidebar: bool,
     pub hw: HwMode,
     pub repaint: Repaint,
@@ -128,11 +182,22 @@ pub struct App {
     sidebar_rows: Vec<Rect>,
     sidebar_rect: Option<Rect>,
     rt: tokio::runtime::Runtime,
+    login: Option<LoginForm>,
+    /// Connection details to remember (no password); set after an in-app sign-in.
+    remembered: Option<Remembered>,
+    arrange_opts: ArrangeOpts,
+    /// Ids keep growing across sessions so GPU textures never collide.
+    next_id: u64,
 }
 
 impl App {
     pub fn new(init: Init) -> Self {
+        let next_id = init.channels.len() as u64;
         Self {
+            login: init.login,
+            remembered: None,
+            arrange_opts: init.arrange_opts,
+            next_id,
             channels: init.channels,
             running: HashMap::new(),
             has_video: HashSet::new(),
@@ -148,6 +213,69 @@ impl App {
             sidebar_rows: Vec::new(),
             sidebar_rect: None,
             rt: init.rt,
+        }
+    }
+
+    fn start_session(&mut self, session: Session, storage: Option<&dyn eframe::Storage>) {
+        self.channels = session_channels(&session, self.next_id);
+        self.next_id += self.channels.len() as u64;
+        self.storage_key = session_storage_key(&session);
+        let keys: Vec<ChannelKey> = self.channels.iter().map(|c| c.key.clone()).collect();
+        self.arrangement = load_arrangement(storage, &self.storage_key, &keys, &self.arrange_opts);
+        self.login = None;
+    }
+
+    /// Stop everything and go back to the sign-in screen.
+    fn sign_out(&mut self) {
+        self.stop_all();
+        self.running.clear();
+        self.has_video.clear();
+        if let Some(r) = self
+            .render_state
+            .renderer
+            .write()
+            .callback_resources
+            .get_mut::<VideoRenderer>()
+        {
+            r.retain(|_| false);
+        }
+        self.channels.clear();
+        // Signing out also forgets the saved password.
+        if let Some(r) = &mut self.remembered {
+            r.forget_password();
+        }
+        let r = self.remembered.clone().unwrap_or_default();
+        self.login = Some(LoginForm::new(r, bc::bc_protocol::StreamKind::Sub));
+    }
+
+    fn stop_all(&mut self) {
+        for r in self.running.values() {
+            r.tile.stop();
+        }
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline && !self.running.values().all(|r| r.tile.decoder_done()) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `--screenshot`: grab the window once the time is up, then close.
+    fn maybe_screenshot(&mut self, ctx: &egui::Context) {
+        if let Some(s) = &mut self.screenshot
+            && !s.requested
+            && Instant::now() >= s.at
+        {
+            s.requested = true;
+            let path = s.path.clone();
+            let c = ctx.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                egui::ScreenshotCallback::new(move |img| {
+                    match save_ppm(&path, &img) {
+                        Ok(()) => eprintln!("screenshot saved to {}", path.display()),
+                        Err(e) => eprintln!("screenshot failed: {e}"),
+                    }
+                    c.send_viewport_cmd(egui::ViewportCommand::Close);
+                }),
+            ));
         }
     }
 
@@ -254,6 +382,18 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self
+                    .channels
+                    .iter()
+                    .any(|c| matches!(c.source, Source::Live(_)))
+                    && ui
+                        .button("Sign out")
+                        .on_hover_text("Disconnect and return to the sign-in screen")
+                        .clicked()
+                {
+                    self.sign_out();
+                    return;
+                }
                 let playing = self
                     .running
                     .values()
@@ -567,8 +707,44 @@ fn shadow_text(
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.login.is_some() {
+            self.maybe_screenshot(&ctx);
+        }
+        if let Some(form) = &mut self.login {
+            let rt = self.rt.handle().clone();
+            let ev = egui::CentralPanel::default()
+                .show(ui, |ui| form.show(ui, &rt, &self.repaint))
+                .inner;
+            if let Some(LoginEvent::SignedIn {
+                session,
+                mut remembered,
+                remember,
+            }) = ev
+            {
+                if remember {
+                    match creds::save(
+                        &remembered.user,
+                        &remembered.host,
+                        remembered.port,
+                        &session.password,
+                    ) {
+                        Ok(()) => remembered.saved_password = true,
+                        Err(e) => log::warn!("could not save the password to the keychain: {e}"),
+                    }
+                } else {
+                    creds::forget(&remembered.user, &remembered.host, remembered.port);
+                }
+                self.remembered = Some(remembered);
+                self.start_session(session, frame.storage());
+                ctx.request_repaint();
+            } else {
+                // Keep password-state changes (expired / rejected) for the next save.
+                self.remembered = self.login.as_ref().map(|f| f.saved().clone());
+            }
+            return;
+        }
         if !ctx.egui_wants_keyboard_input() {
             ctx.input(|i| {
                 if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
@@ -604,23 +780,7 @@ impl eframe::App for App {
             self.arrangement.visible().into_iter().flatten().collect();
         self.sync_pipelines(&visible);
 
-        if let Some(s) = &mut self.screenshot
-            && !s.requested
-            && Instant::now() >= s.at
-        {
-            s.requested = true;
-            let path = s.path.clone();
-            let c = ctx.clone();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
-                egui::ScreenshotCallback::new(move |img| {
-                    match save_ppm(&path, &img) {
-                        Ok(()) => eprintln!("screenshot saved to {}", path.display()),
-                        Err(e) => eprintln!("screenshot failed: {e}"),
-                    }
-                    c.send_viewport_cmd(egui::ViewportCommand::Close);
-                }),
-            ));
-        }
+        self.maybe_screenshot(&ctx);
         // Refresh status text and the hidden-pipeline timers even without new frames.
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -668,18 +828,15 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, &self.storage_key, &self.arrangement);
         eframe::set_value(storage, "sidebar", &self.sidebar);
+        if let Some(r) = &self.remembered {
+            eframe::set_value(storage, login::STORAGE_KEY, r);
+        }
     }
 
     /// Stop every pipeline and give the decoders a moment to release the GPU before the
     /// window (and its graphics device) goes away.
     fn on_exit(&mut self) {
-        for r in self.running.values() {
-            r.tile.stop();
-        }
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline && !self.running.values().all(|r| r.tile.decoder_done()) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        self.stop_all();
     }
 }
 

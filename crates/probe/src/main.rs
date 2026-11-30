@@ -4,6 +4,8 @@
 //! capabilities, then records a few seconds of video (and audio, if present) per channel.
 //! The password is prompted for (or read from NVRLINK_PASSWORD) and is never written to disk.
 
+mod dissect;
+
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::IpAddr;
@@ -274,6 +276,9 @@ async fn record(a: &Args, cam: &BcCamera, channel: u8) -> Result<serde_json::Val
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("dissect") {
+        return dissect::run(dissect::parse(std::env::args().skip(2))?);
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let a = parse_args()?;
     std::fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;

@@ -283,7 +283,7 @@ fn file_loop(
     }
 }
 
-async fn connect(o: &LiveOpts) -> Result<BcCamera> {
+pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     let opts = BcCameraOpt {
         name: format!("ch{}", o.channel),
         channel_id: o.channel,
