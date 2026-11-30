@@ -114,7 +114,8 @@ async fn connect(a: &Args, password: &str, channel: u8) -> Result<BcCamera> {
             username: a.user.clone(),
             password: Some(password.to_owned()),
         },
-        debug: false,
+        // NVRLINK_TRACE_XML=1 + RUST_LOG=bairelay_neolink_core=trace logs decrypted XML.
+        debug: std::env::var_os("NVRLINK_TRACE_XML").is_some(),
     };
     let cam = tokio::time::timeout(Duration::from_secs(15), BcCamera::new(&opts))
         .await

@@ -66,6 +66,12 @@ pub struct BcXml {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub file_info_request: Option<FileInfoRequestList>,
+	/// nvrlink: alarm interval search request / handle
+	#[serde(default, rename = "findAlarmVideo", skip_serializing_if = "Option::is_none")]
+	pub find_alarm_video: Option<FindAlarmVideo>,
+	/// nvrlink: alarm interval search results
+	#[serde(default, rename = "alarmVideoInfo", skip_serializing_if = "Option::is_none")]
+	pub alarm_video_info: Option<AlarmVideoInfo>,
 	/// nvrlink: playback seek
 	#[serde(default, rename = "ReplaySeek", skip_serializing_if = "Option::is_none")]
 	pub replay_seek: Option<ReplaySeek>,
@@ -714,6 +720,81 @@ pub struct FileRecordType {
 	pub items: Vec<String>,
 }
 
+/// findAlarmVideo xml. The start request fills everything but `file_handle`; the
+/// follow-up requests only `channel_id` and `file_handle` (element order as the official app).
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct FindAlarmVideo {
+	/// XML Version
+	#[serde(rename = "@version")]
+	pub version: String,
+	/// Channel (from 0)
+	#[serde(rename = "channelId")]
+	pub channel_id: u8,
+	/// 0 = main stream
+	#[serde(rename = "streamType", skip_serializing_if = "Option::is_none")]
+	pub stream_type: Option<u8>,
+	/// 0
+	#[serde(rename = "notSearchVideo", skip_serializing_if = "Option::is_none")]
+	pub not_search_video: Option<u8>,
+	/// Range start
+	#[serde(rename = "startTime", skip_serializing_if = "Option::is_none")]
+	pub start_time: Option<XmlTime>,
+	/// Range end
+	#[serde(rename = "endTime", skip_serializing_if = "Option::is_none")]
+	pub end_time: Option<XmlTime>,
+	/// "md, pir, …, " (trailing ", ")
+	#[serde(rename = "alarmType", skip_serializing_if = "Option::is_none")]
+	pub alarm_type: Option<String>,
+	/// The same types as a list
+	#[serde(rename = "eventAlarmType", skip_serializing_if = "Option::is_none")]
+	pub event_alarm_type: Option<FileRecordType>,
+	/// Search handle from the start reply
+	#[serde(rename = "fileHandle", skip_serializing_if = "Option::is_none")]
+	pub file_handle: Option<u32>,
+}
+
+/// alarmVideoInfo xml: one batch of alarm intervals.
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct AlarmVideoInfo {
+	/// XML Version
+	#[serde(rename = "@version")]
+	pub version: String,
+	/// Channel (from 0)
+	#[serde(rename = "channelId", default)]
+	pub channel_id: u8,
+	/// Search handle
+	#[serde(rename = "fileHandle", default)]
+	pub file_handle: u32,
+	/// 1 when there are no more batches
+	#[serde(rename = "bFinished", default)]
+	pub finished: u8,
+	/// The intervals
+	#[serde(rename = "alarmVideoList", default)]
+	pub list: AlarmVideoList,
+}
+
+/// List of [AlarmVideo]
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct AlarmVideoList {
+	/// Entries (element name not yet confirmed on a device with events)
+	#[serde(default, rename = "alarmVideo")]
+	pub items: Vec<AlarmVideo>,
+}
+
+/// One alarm interval. Field names are a best guess until seen on a device.
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct AlarmVideo {
+	/// Interval start
+	#[serde(rename = "startTime", default, skip_serializing_if = "Option::is_none")]
+	pub start_time: Option<XmlTime>,
+	/// Interval end
+	#[serde(rename = "endTime", default, skip_serializing_if = "Option::is_none")]
+	pub end_time: Option<XmlTime>,
+	/// What triggered it
+	#[serde(rename = "alarmType", default, skip_serializing_if = "Option::is_none")]
+	pub alarm_type: Option<String>,
+}
+
 /// ReplaySeek xml
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
 pub struct ReplaySeek {
@@ -733,7 +814,7 @@ pub struct ReplaySeek {
 /// Extension xml
 ///
 /// This is used to describe the subsequent payload passed the `payload_offset`
-#[derive(PartialEq, Eq, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Debug, Clone, Deserialize, Serialize)]
 #[serde(default, rename = "Extension")]
 pub struct Extension {
 	/// XML Version

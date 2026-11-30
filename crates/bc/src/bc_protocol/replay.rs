@@ -45,6 +45,36 @@ pub struct Recording {
 const RECORD_TYPE_STRING: &str = "manual, sched, io, md, people, face, vehicle, dog_cat, \
 	visitor, other, package, crossline, intrusion, loitering, legacy, loss, ";
 
+/// The official app's alarm search `alarmType` string.
+const ALARM_TYPE_STRING: &str = "md, pir, other, package, io, people, face, vehicle, dog_cat, \
+	visitor, cry, sound, crossline, intrude, loitering, legacy, loss, ";
+
+/// The official app's alarm search `eventAlarmType` list.
+const ALL_ALARM_TYPES: &[&str] = &[
+	"md",
+	"pir",
+	"other",
+	"io",
+	"people",
+	"face",
+	"vehicle",
+	"dog_cat",
+	"visitor",
+	"cry",
+	"sound",
+	"crossline",
+	"intrude",
+	"loitering",
+	"legacy",
+	"loss",
+	"answer",
+	"unlock",
+	"nonmotorveh",
+	"tamper",
+	"lmsg",
+	"customAi",
+];
+
 /// Every record type the official app asks for.
 const ALL_RECORD_TYPES: &[&str] = &[
 	"manual",
@@ -254,8 +284,91 @@ impl BcCamera {
 		Ok(found)
 	}
 
+	/// Alarm (motion / AI) intervals on this channel between `start` and `end`.
+	pub async fn search_alarms(&self, start: XmlTime, end: XmlTime) -> Result<Vec<AlarmVideo>> {
+		let channel = self.channel_id;
+		let msg_num = self.new_message_num();
+		let ext = Extension {
+			version: xml_ver(),
+			channel_id: Some(channel),
+			..Default::default()
+		};
+		let find = |file_handle: Option<u32>| FindAlarmVideo {
+			version: xml_ver(),
+			channel_id: channel,
+			file_handle,
+			..Default::default()
+		};
+		let start_req = BcXml {
+			find_alarm_video: Some(FindAlarmVideo {
+				stream_type: Some(0),
+				not_search_video: Some(0),
+				start_time: Some(start),
+				end_time: Some(end),
+				alarm_type: Some(ALARM_TYPE_STRING.into()),
+				event_alarm_type: Some(FileRecordType {
+					items: ALL_ALARM_TYPES.iter().map(|t| t.to_string()).collect(),
+				}),
+				..find(None)
+			}),
+			..Default::default()
+		};
+		let send = |msg_id: u32, xml: BcXml| {
+			let ext = ext.clone();
+			async move {
+				let connection = self.get_connection();
+				let mut sub = connection.subscribe(msg_id, msg_num).await?;
+				sub.send(Bc::new_from_ext_xml(self.replay_meta(msg_id, msg_num), ext, xml))
+					.await?;
+				let reply = sub.recv().await?;
+				if reply.meta.response_code != 200 {
+					return Err(Error::CameraServiceUnavailable {
+						id: reply.meta.msg_id,
+						code: reply.meta.response_code,
+					});
+				}
+				Ok(reply)
+			}
+		};
+		let reply = send(MSG_ID_ALARM_SEARCH_START, start_req).await?;
+		let handle = reply_xml(&reply)
+			.and_then(|x| x.find_alarm_video.as_ref())
+			.and_then(|f| f.file_handle)
+			.unwrap_or(0);
+		let handle_req = || BcXml {
+			find_alarm_video: Some(find(Some(handle))),
+			..Default::default()
+		};
+		let mut out = Vec::new();
+		let mut result = Ok(());
+		for _ in 0..64 {
+			match send(MSG_ID_ALARM_SEARCH_NEXT, handle_req()).await {
+				Ok(r) => {
+					let Some(info) = reply_xml(&r).and_then(|x| x.alarm_video_info.clone()) else {
+						break;
+					};
+					let n = info.list.items.len();
+					out.extend(info.list.items);
+					if info.finished == 1 || n == 0 {
+						break;
+					}
+				}
+				Err(Error::CameraServiceUnavailable { .. }) => break,
+				Err(e) => {
+					result = Err(e);
+					break;
+				}
+			}
+		}
+		let _ = send(MSG_ID_ALARM_SEARCH_END, handle_req()).await;
+		result.map(|()| out)
+	}
+
 	/// Play `recording` from `from` at `speed` (1 = normal). Frames arrive through the
 	/// returned [StreamData] like live video; dropping it stops playback.
+	///
+	/// `from` goes in the seek message; the play message carries the recording's start,
+	/// as the official app does.
 	pub async fn start_replay(
 		&self,
 		recording: &Recording,
@@ -300,11 +413,13 @@ impl BcCamera {
 
 		let start = Bc::new_from_xml(
 			self.replay_meta(MSG_ID_REPLAY_START, msg_num),
+			// The official app always plays from the recording's own start time; the
+			// position comes from the preceding REPLAY_SEEK.
 			request(FileInfoRequest::Play {
 				channel_id: channel,
 				support_sub: 0,
 				stream_type: stream.clone(),
-				start_time: from,
+				start_time: recording.start,
 				play_speed: speed,
 			}),
 		);
@@ -722,6 +837,55 @@ mod tests {
 		assert_eq!(find_media_start(b"xx05wb"), Some(2));
 		assert_eq!(find_media_start(b"1001...."), Some(0));
 		assert_eq!(find_media_start(b"nothing here"), None);
+	}
+
+	#[test]
+	fn alarm_search_request_matches_official_app() {
+		let x = BcXml {
+			find_alarm_video: Some(FindAlarmVideo {
+				version: xml_ver(),
+				channel_id: 1,
+				stream_type: Some(0),
+				not_search_video: Some(0),
+				start_time: Some(t(2026, 11, 30, 0, 0, 0)),
+				end_time: Some(t(2026, 11, 30, 23, 59, 59)),
+				alarm_type: Some(ALARM_TYPE_STRING.into()),
+				event_alarm_type: Some(FileRecordType {
+					items: vec!["md".into()],
+				}),
+				file_handle: None,
+			}),
+			..Default::default()
+		};
+		let out = String::from_utf8(x.serialize(vec![]).unwrap()).unwrap();
+		assert!(out.contains(
+			"<findAlarmVideo version=\"1.1\"><channelId>1</channelId><streamType>0</streamType>\
+			 <notSearchVideo>0</notSearchVideo><startTime>"
+		), "{out}");
+		assert!(out.contains("</alarmType><eventAlarmType><i>md</i></eventAlarmType></findAlarmVideo>"));
+		let h = BcXml {
+			find_alarm_video: Some(FindAlarmVideo {
+				version: xml_ver(),
+				channel_id: 1,
+				file_handle: Some(5),
+				..Default::default()
+			}),
+			..Default::default()
+		};
+		let out = String::from_utf8(h.serialize(vec![]).unwrap()).unwrap();
+		assert!(out.contains("<findAlarmVideo version=\"1.1\"><channelId>1</channelId><fileHandle>5</fileHandle></findAlarmVideo>"), "{out}");
+		let reply = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<alarmVideoInfo version="1.1">
+<channelId>1</channelId>
+<fileHandle>5</fileHandle>
+<bFinished>1</bFinished>
+<alarmVideoList />
+</alarmVideoInfo>
+</body>"#;
+		let x = BcXml::try_parse(reply.as_bytes()).unwrap();
+		let info = x.alarm_video_info.unwrap();
+		assert_eq!((info.file_handle, info.finished, info.list.items.len()), (5, 1, 0));
 	}
 
 	#[test]

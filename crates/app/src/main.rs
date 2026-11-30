@@ -1,10 +1,12 @@
 //! nvrlink: native NVR/camera client.
 
 mod app;
+mod clock;
 mod creds;
 mod layout;
 mod login;
 mod pipeline;
+mod playback;
 mod render;
 
 use std::net::IpAddr;
@@ -38,6 +40,7 @@ OPTIONS:
     --layout <PRESET>        Start with this layout: 1, 4, 6, 8, 9, 10, 13, 16 or 25
     --page <N>               Start on this page (1-based)
     --fresh                  Ignore the saved arrangement
+    --playback               Start in playback mode
     --test-drag <FROM>TO>    Developer aid: script a mouse drag 2.5 s after start
                              (FROM/TO: slot:N, cam:N or sidebar)
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
@@ -59,6 +62,7 @@ struct Args {
     layout: Option<String>,
     page: Option<usize>,
     fresh: bool,
+    playback: bool,
     test_drag: Option<String>,
     screenshot: Option<PathBuf>,
     screenshot_after: f32,
@@ -89,6 +93,7 @@ fn parse_args() -> Result<Args> {
         layout: None,
         page: None,
         fresh: false,
+        playback: false,
         test_drag: None,
         screenshot: None,
         screenshot_after: 5.0,
@@ -125,6 +130,7 @@ fn parse_args() -> Result<Args> {
             }
             "--page" => a.page = Some(val()?.parse::<usize>()?.max(1) - 1),
             "--fresh" => a.fresh = true,
+            "--playback" => a.playback = true,
             "--test-drag" => a.test_drag = Some(val()?),
             "--screenshot" => a.screenshot = Some(PathBuf::from(val()?)),
             "--screenshot-after" => a.screenshot_after = val()?.parse()?,
@@ -271,6 +277,7 @@ fn main() -> Result<()> {
                 storage_key,
                 login,
                 arrange_opts,
+                start_playback: args.playback,
                 sidebar,
                 hw: args.hw,
                 repaint,

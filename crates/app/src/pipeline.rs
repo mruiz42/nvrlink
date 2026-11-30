@@ -4,7 +4,7 @@
 
 use std::net::IpAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -33,6 +33,8 @@ pub struct TileStatus {
     pub backend: Option<&'static str>,
     pub res: Option<(u32, u32)>,
     pub fps: f32,
+    /// Playback: device-local time (seconds, see `clock`) of the newest frame.
+    pub pos: Option<i64>,
 }
 
 /// State shared between a tile's pipeline threads and the UI.
@@ -44,6 +46,8 @@ pub struct Tile {
     stop: AtomicBool,
     /// Set by the decode thread when it has exited (and released its decoder).
     decoder_done: AtomicBool,
+    /// Media bytes received from the device (video + audio), for the bandwidth readout.
+    bytes: AtomicU64,
 }
 
 impl Tile {
@@ -58,7 +62,22 @@ impl Tile {
             }),
             stop: AtomicBool::new(false),
             decoder_done: AtomicBool::new(false),
+            bytes: AtomicU64::new(0),
         })
+    }
+    /// Media bytes received so far.
+    pub fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+    fn count(&self, m: &BcMedia) {
+        let n = match m {
+            BcMedia::Iframe(f) => f.data.len(),
+            BcMedia::Pframe(f) => f.data.len(),
+            BcMedia::Aac(a) => a.data.len(),
+            BcMedia::Adpcm(a) => a.data.len(),
+            _ => 0,
+        };
+        self.bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
     /// Whether the decode thread has finished after [`Tile::stop`].
     pub fn decoder_done(&self) -> bool {
@@ -97,6 +116,14 @@ pub struct LiveOpts {
     pub stream: StreamKind,
 }
 
+/// Playback of recordings from `from` (device-local seconds, see `clock`).
+#[derive(Clone)]
+pub struct ReplayOpts {
+    pub live: LiveOpts,
+    pub from: i64,
+    pub speed: u32,
+}
+
 #[derive(Clone)]
 pub enum Source {
     /// Replay a recording made by nvrlink-probe (`<name>.h264` + `<name>_index.jsonl`).
@@ -106,6 +133,7 @@ pub enum Source {
         codec: Codec,
     },
     Live(LiveOpts),
+    Replay(ReplayOpts),
 }
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
@@ -142,6 +170,9 @@ pub fn spawn(
         }
         Source::Live(opts) => {
             rt.spawn(live_loop(tile, tx, opts));
+        }
+        Source::Replay(opts) => {
+            rt.spawn(replay_loop(tile, tx, opts));
         }
     }
 }
@@ -368,6 +399,7 @@ async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ende
             }
             Ok(r) => r?.context("bad media packet")?,
         };
+        tile.count(&media);
         let (data, key, vt, us) = match media {
             BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds),
             BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds),
@@ -395,4 +427,149 @@ async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ende
             Err(TrySendError::Disconnected(_)) => return Ok(Ended::DecoderGone),
         }
     }
+}
+
+async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
+    match run_replay(&tile, &tx, &opts).await {
+        Ok(()) if tile.stopped() => {}
+        Ok(()) => tile.set_state("no more recordings"),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("400") || msg.contains("End of Stream") {
+                tile.set_state("no camera on this channel");
+            } else {
+                tile.set_error(msg);
+            }
+        }
+    }
+}
+
+/// Send an access unit, waiting (rather than dropping) when the decoder is behind: the
+/// device paces playback, and every frame of a recording should be shown.
+async fn send_paced(tile: &Tile, tx: &SyncSender<Au>, mut au: Au) -> bool {
+    loop {
+        match tx.try_send(au) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(back)) => {
+                if tile.stopped() {
+                    return false;
+                }
+                au = back;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(TrySendError::Disconnected(_)) => return false,
+        }
+    }
+}
+
+async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts) -> Result<()> {
+    use crate::clock::{Day, from_xml, to_xml};
+    let cam = connect(&o.live).await?;
+    if tile.stopped() {
+        return Ok(());
+    }
+    // Frames carry Unix times; the NVR's search and play messages use its local time.
+    let offset = cam
+        .get_time()
+        .await
+        .ok()
+        .flatten()
+        .map_or(0, |t| i64::from(t.offset().whole_seconds()));
+    let mut at = o.from;
+    let mut empty_days = 0;
+    while !tile.stopped() {
+        tile.set_state("searching…");
+        let day = Day::from_local(at);
+        let recs = cam
+            .search_recordings(
+                o.live.stream,
+                to_xml(day.start()),
+                to_xml(day.start() + 86_399),
+            )
+            .await
+            .context("searching recordings")?;
+        if tile.stopped() {
+            return Ok(());
+        }
+        let Some(rec) = recs.iter().find(|r| from_xml(&r.end) > at).cloned() else {
+            // Nothing later today: try the next day once, then stop.
+            empty_days += 1;
+            if empty_days > 1 {
+                return Ok(());
+            }
+            at = day.add_days(1).start();
+            continue;
+        };
+        empty_days = 0;
+        let start = at.max(from_xml(&rec.start));
+        let end = from_xml(&rec.end);
+        tile.status.lock().unwrap().pos = Some(start);
+        tile.set_state("loading…");
+        let mut stream = cam
+            .start_replay(&rec, to_xml(start), o.speed, 0)
+            .await
+            .context("starting playback")?;
+        if tile.stopped() {
+            let _ = stream.shutdown().await;
+            return Ok(());
+        }
+        tile.set_state("waiting for video…");
+        let mut got_video = false;
+        // (Unix seconds, µs counter) of the last key frame, to place P-frames in time.
+        let mut base: Option<(i64, u32)> = None;
+        loop {
+            if tile.stopped() {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+            let media = match tokio::time::timeout(Duration::from_secs(15), stream.get_data()).await
+            {
+                Err(_) => break, // the device stopped sending: treat as the end
+                Ok(Err(_)) => break,
+                Ok(Ok(Err(e))) => {
+                    log::debug!("tile {}: playback media error: {e}", tile.id);
+                    continue;
+                }
+                Ok(Ok(Ok(m))) => m,
+            };
+            tile.count(&media);
+            let (data, key, vt, us, time) = match media {
+                BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
+                BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
+                _ => continue,
+            };
+            if let (true, Some(t)) = (key, time) {
+                base = Some((i64::from(t), us));
+            }
+            if let Some((t, us0)) = base {
+                let pos = t + i64::from(us.wrapping_sub(us0) / 1_000_000) + offset;
+                tile.status.lock().unwrap().pos = Some(pos);
+                if pos > end + 2 {
+                    break;
+                }
+            }
+            let codec = Some(match vt {
+                VideoType::H264 => Codec::H264,
+                VideoType::H265 => Codec::Hevc,
+            });
+            let au = Au {
+                data,
+                key,
+                codec,
+                pts_us: Some(i64::from(us)),
+            };
+            if !got_video {
+                got_video = true;
+                tile.set_state("playing");
+            }
+            if !send_paced(tile, tx, au).await {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+        }
+        let _ = stream.shutdown().await;
+        // Continue with whatever comes after this recording.
+        at = end.max(at + 1);
+    }
+    Ok(())
 }

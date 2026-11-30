@@ -1,0 +1,686 @@
+//! Playback of recordings: state, background queries to the NVR, and the calendar,
+//! transport controls and timeline widgets.
+//!
+//! Every camera on screen plays from the same playhead. Seeking, changing speed or
+//! resuming bumps `generation`, which gives every tile a fresh pipeline starting at the
+//! playhead (see `App::sync_pipelines`).
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use bc::bc_protocol::Recording;
+use eframe::egui::{
+    self, Align2, Color32, CursorIcon, FontId, Rect, Sense, Stroke, StrokeKind, pos2, vec2,
+};
+
+use crate::clock::{self, Day, from_xml, hms, to_xml};
+use crate::layout::ChannelKey;
+use crate::pipeline::{self, LiveOpts, Repaint};
+
+/// Tile ids for playback pipelines are the channel id plus this, so their GPU textures
+/// never collide with live ones.
+pub const ID_BASE: u64 = 1 << 32;
+
+pub const SPEEDS: &[u32] = &[1, 2, 4, 8];
+
+/// Recordings shown on the timeline, per camera, for the selected day.
+#[derive(Default)]
+struct Shared {
+    /// Device UTC offset in seconds, once known.
+    offset: Option<i64>,
+    /// Month (first day) → days with footage (union over cameras).
+    month_days: HashMap<Day, BTreeSet<u8>>,
+    /// Day → camera → recordings.
+    recordings: HashMap<Day, HashMap<ChannelKey, Vec<Recording>>>,
+    loading: BTreeSet<String>,
+    /// Days whose search found nothing on any camera.
+    empty_days: BTreeSet<Day>,
+    error: Option<String>,
+}
+
+pub struct Playback {
+    shared: Arc<Mutex<Shared>>,
+    /// Selected day (None until the device's clock is known).
+    pub day: Option<Day>,
+    /// Month shown in the calendar.
+    month: Option<Day>,
+    /// Where playback (re)started, in device-local seconds.
+    pub playhead: i64,
+    /// When the pipelines were (re)started, to extrapolate the playhead.
+    started: Instant,
+    pub speed: u32,
+    pub paused: bool,
+    /// Bumped on every seek / speed change / resume: pipelines are keyed by it.
+    pub generation: u64,
+    /// Visible part of the day on the timeline: (start offset in s, length in s).
+    view: (f32, f32),
+    /// Last known position reported by the tiles.
+    pub last_pos: Option<i64>,
+    /// A seek is loading (since when): further clicks are queued, not started.
+    seeking: Option<Instant>,
+    /// The newest click made while a seek was loading.
+    pending_seek: Option<i64>,
+    /// A day was picked: jump to its first recording once its list has loaded.
+    pending_day: Option<Day>,
+    /// Shown under the controls (e.g. "No recordings on …").
+    pub notice: Option<String>,
+}
+
+/// The camera list the background queries need: key and how to connect.
+pub type Cameras = Vec<(ChannelKey, LiveOpts)>;
+
+impl Playback {
+    pub fn new(cams: &Cameras, rt: &tokio::runtime::Handle, repaint: Repaint) -> Self {
+        let pb = Self {
+            shared: Arc::default(),
+            day: None,
+            month: None,
+            playhead: 0,
+            started: Instant::now(),
+            speed: 1,
+            paused: false,
+            generation: 0,
+            view: (0.0, 86_400.0),
+            last_pos: None,
+            seeking: None,
+            pending_seek: None,
+            pending_day: None,
+            notice: None,
+        };
+        // Learn the device's clock first: it decides what "today" is.
+        if let Some((_, opts)) = cams.first() {
+            let shared = pb.shared.clone();
+            let opts = opts.clone();
+            shared.lock().unwrap().loading.insert("clock".into());
+            rt.spawn(async move {
+                let offset = match pipeline::connect(&opts).await {
+                    Ok(cam) => {
+                        let t = cam.get_time().await.ok().flatten();
+                        let _ = cam.logout().await;
+                        t.map_or(0, |t| i64::from(t.offset().whole_seconds()))
+                    }
+                    Err(e) => {
+                        shared.lock().unwrap().error = Some(format!("{e:#}"));
+                        0
+                    }
+                };
+                let mut s = shared.lock().unwrap();
+                s.offset = Some(offset);
+                s.loading.remove("clock");
+                drop(s);
+                repaint();
+            });
+        }
+        pb
+    }
+
+    pub fn offset(&self) -> Option<i64> {
+        self.shared.lock().unwrap().offset
+    }
+
+    /// Current playback position: what the tiles report, else extrapolated.
+    pub fn position(&self) -> i64 {
+        if let Some(p) = self.last_pos {
+            return p;
+        }
+        if self.paused {
+            self.playhead
+        } else {
+            self.playhead + (self.started.elapsed().as_secs() as i64) * i64::from(self.speed)
+        }
+    }
+
+    /// Seek, unless a previous seek is still loading: then remember `t` and apply it when
+    /// video arrives (see [`Playback::settle`]).
+    pub fn seek(&mut self, t: i64) {
+        if self.is_seeking() {
+            self.pending_seek = Some(t);
+            return;
+        }
+        self.seek_now(t);
+    }
+
+    pub fn is_seeking(&self) -> bool {
+        self.seeking
+            .is_some_and(|s| s.elapsed() < std::time::Duration::from_secs(8))
+    }
+
+    /// Called every frame with whether a camera on screen is showing video from the
+    /// current seek; releases queued clicks.
+    pub fn settle(&mut self, video: bool) {
+        if self.seeking.is_some() && (video || !self.is_seeking()) {
+            self.seeking = None;
+            if let Some(t) = self.pending_seek.take() {
+                self.seek_now(t);
+            }
+        }
+    }
+
+    fn seek_now(&mut self, t: i64) {
+        self.notice = None;
+        if !self.paused {
+            self.seeking = Some(Instant::now());
+        }
+        self.playhead = t;
+        self.started = Instant::now();
+        self.last_pos = None;
+        self.generation += 1;
+        let day = Day::from_local(t);
+        if self.day != Some(day) {
+            self.day = Some(day);
+            self.month = Some(day.first_of_month());
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused {
+            return;
+        }
+        if paused {
+            self.playhead = self.position();
+            self.paused = true;
+        } else {
+            self.paused = false;
+            let p = self.playhead;
+            self.seek_now(p);
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: u32) {
+        if speed != self.speed {
+            self.speed = speed;
+            let p = self.position();
+            self.seek_now(p);
+        }
+    }
+
+    /// Called every frame: pick a starting point once the clock is known, and fetch the
+    /// calendar and recordings that the UI needs.
+    pub fn update(&mut self, cams: &Cameras, rt: &tokio::runtime::Handle, repaint: &Repaint) {
+        let Some(offset) = self.offset() else { return };
+        if self.day.is_none() {
+            // Start five minutes ago, like opening the last bit of footage.
+            self.seek_now(clock::now_local(offset) - 300);
+        }
+        if let Some(day) = self.pending_day {
+            let loaded = {
+                let s = self.shared.lock().unwrap();
+                s.recordings.contains_key(&day) && !s.loading.contains(&format!("day {day:?}"))
+            };
+            if loaded {
+                self.pending_day = None;
+                match self.first_recording(day) {
+                    Some(t) => {
+                        self.seeking = None;
+                        self.pending_seek = None;
+                        self.seek_now(t);
+                    }
+                    None => {
+                        self.notice = Some(format!(
+                            "No recordings on {} {} for these cameras.",
+                            day.day,
+                            &MONTHS[day.month as usize - 1][..3]
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(m) = self.month {
+            self.fetch_month(m, cams, rt, repaint);
+        }
+        if let Some(d) = self.day {
+            self.fetch_day(d, cams, rt, repaint);
+        }
+    }
+
+    fn fetch_month(
+        &self,
+        month: Day,
+        cams: &Cameras,
+        rt: &tokio::runtime::Handle,
+        repaint: &Repaint,
+    ) {
+        let tag = format!("month {month:?}");
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.month_days.contains_key(&month) || s.loading.contains(&tag) {
+                return;
+            }
+            s.loading.insert(tag.clone());
+        }
+        let (shared, cams, repaint) = (self.shared.clone(), cams.clone(), repaint.clone());
+        rt.spawn(async move {
+            let start = to_xml(month.start());
+            let last = month.add_months(1).start() - 1;
+            let mut days = BTreeSet::new();
+            for (_, opts) in &cams {
+                let Ok(cam) = pipeline::connect(opts).await else {
+                    continue;
+                };
+                if let Ok(d) = cam.record_days(start, to_xml(last)).await {
+                    days.extend(d.into_iter().map(|d| d as u8));
+                }
+                let _ = cam.logout().await;
+            }
+            let mut s = shared.lock().unwrap();
+            s.month_days.insert(month, days);
+            s.loading.remove(&tag);
+            drop(s);
+            repaint();
+        });
+    }
+
+    fn fetch_day(&self, day: Day, cams: &Cameras, rt: &tokio::runtime::Handle, repaint: &Repaint) {
+        let tag = format!("day {day:?}");
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.recordings.contains_key(&day) || s.loading.contains(&tag) {
+                return;
+            }
+            s.loading.insert(tag.clone());
+            s.recordings.insert(day, HashMap::new());
+        }
+        let (shared, cams, repaint) = (self.shared.clone(), cams.clone(), repaint.clone());
+        rt.spawn(async move {
+            let (from, to) = (to_xml(day.start()), to_xml(day.start() + 86_399));
+            for (key, opts) in &cams {
+                let Ok(cam) = pipeline::connect(opts).await else {
+                    continue;
+                };
+                if let Ok(recs) = cam.search_recordings(opts.stream, from, to).await {
+                    let mut s = shared.lock().unwrap();
+                    s.recordings
+                        .entry(day)
+                        .or_default()
+                        .insert(key.clone(), recs);
+                    drop(s);
+                    repaint();
+                }
+                let _ = cam.logout().await;
+            }
+            let mut s = shared.lock().unwrap();
+            s.loading.remove(&tag);
+            let none = s
+                .recordings
+                .get(&day)
+                .is_none_or(|m| m.values().all(Vec::is_empty));
+            if none {
+                s.empty_days.insert(day);
+            }
+            drop(s);
+            repaint();
+        });
+    }
+
+    /// Forget cached recordings so they are fetched again (e.g. today keeps growing).
+    pub fn refresh(&mut self) {
+        let mut s = self.shared.lock().unwrap();
+        if let Some(d) = self.day {
+            s.recordings.remove(&d);
+        }
+        if let Some(m) = self.month {
+            s.month_days.remove(&m);
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        !self.shared.lock().unwrap().loading.is_empty()
+    }
+
+    // ---- widgets -------------------------------------------------------------------
+
+    /// Month calendar; days with footage are highlighted. Returns true if a day was picked.
+    pub fn calendar(&mut self, ui: &mut egui::Ui) {
+        let Some(month) = self.month else {
+            ui.weak("Reading the recorder's clock…");
+            return;
+        };
+        let today = self.offset().map(|o| Day::from_local(clock::now_local(o)));
+        let s = self.shared.lock().unwrap();
+        let days = s.month_days.get(&month).cloned();
+        let empty = s.empty_days.clone();
+        let error = s.error.clone();
+        drop(s);
+
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("‹")
+                .on_hover_text("Previous month")
+                .clicked()
+            {
+                self.month = Some(month.add_months(-1));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("›").on_hover_text("Next month").clicked() {
+                    self.month = Some(month.add_months(1));
+                }
+                ui.centered_and_justified(|ui| {
+                    ui.strong(format!(
+                        "{} {}",
+                        MONTHS[month.month as usize - 1],
+                        month.year
+                    ));
+                });
+            });
+        });
+        let cell = ((ui.available_width() - 6.0) / 7.0).clamp(18.0, 34.0);
+        egui::Grid::new("calendar")
+            .spacing([1.0, 1.0])
+            .min_col_width(cell)
+            .show(ui, |ui| {
+                for d in ["M", "T", "W", "T", "F", "S", "S"] {
+                    ui.centered_and_justified(|ui| ui.weak(d));
+                }
+                ui.end_row();
+                let first = month.weekday();
+                for _ in 0..first {
+                    ui.label("");
+                }
+                let n = clock::days_in_month(month.year, month.month);
+                for d in 1..=n {
+                    let day = Day { day: d, ..month };
+                    let has = (days.as_ref().is_some_and(|s| s.contains(&d))
+                        && !empty.contains(&day))
+                        || Some(day) == today;
+                    let selected = self.day == Some(day);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(cell, 20.0), Sense::click());
+                    let p = ui.painter();
+                    if selected {
+                        p.rect_filled(rect, 3.0, ACCENT);
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, 3.0, Color32::from_gray(55));
+                    }
+                    let color = if selected {
+                        Color32::WHITE
+                    } else if has {
+                        Color32::from_gray(230)
+                    } else {
+                        Color32::from_gray(95)
+                    };
+                    p.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        d,
+                        FontId::proportional(12.0),
+                        color,
+                    );
+                    if has && !selected {
+                        p.circle_filled(rect.center_bottom() - vec2(0.0, 2.5), 1.6, ACCENT);
+                    }
+                    if resp.clicked() {
+                        // Show the day now; jump to its first recording once listed.
+                        self.day = Some(day);
+                        self.pending_day = Some(day);
+                        self.notice = None;
+                    }
+                    if (u32::from(first) + u32::from(d)) % 7 == 0 {
+                        ui.end_row();
+                    }
+                }
+            });
+        if days.is_none() {
+            ui.weak("Looking for recordings…");
+        }
+        if let Some(e) = error {
+            ui.colored_label(Color32::from_rgb(255, 140, 120), e);
+        }
+    }
+
+    fn first_recording(&self, day: Day) -> Option<i64> {
+        let s = self.shared.lock().unwrap();
+        s.recordings
+            .get(&day)?
+            .values()
+            .flatten()
+            .map(|r| from_xml(&r.start).max(day.start()))
+            .min()
+    }
+
+    /// Transport controls. Returns nothing; changes state directly.
+    pub fn controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let pos = self.position();
+            if ui
+                .button("⏪ 30 s")
+                .on_hover_text("Back 30 seconds")
+                .clicked()
+            {
+                self.seek(pos - 30);
+            }
+            let play = if self.paused { "▶ Play" } else { "⏸ Pause" };
+            if ui.button(play).clicked() {
+                self.set_paused(!self.paused);
+            }
+            if ui
+                .button("30 s ⏩")
+                .on_hover_text("Forward 30 seconds")
+                .clicked()
+            {
+                self.seek(pos + 30);
+            }
+            ui.separator();
+            for &sp in SPEEDS {
+                if ui
+                    .selectable_label(self.speed == sp, format!("{sp}×"))
+                    .on_hover_text("Playback speed")
+                    .clicked()
+                {
+                    self.set_speed(sp);
+                }
+            }
+            ui.separator();
+            if let Some(d) = self.day {
+                ui.strong(format!(
+                    "{} {} {}  {}",
+                    d.day,
+                    &MONTHS[d.month as usize - 1][..3],
+                    d.year,
+                    hms(pos)
+                ));
+            }
+            if let Some(n) = &self.notice {
+                ui.colored_label(Color32::from_rgb(255, 200, 120), n);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Zoom out").clicked() {
+                    self.zoom(2.0, None);
+                }
+                if ui.button("Zoom in").clicked() {
+                    self.zoom(0.5, Some((pos - self.day_start()) as f32));
+                }
+                if ui
+                    .button("⟳")
+                    .on_hover_text("Reload the recordings list")
+                    .clicked()
+                {
+                    self.refresh();
+                }
+                if self.busy() {
+                    ui.spinner();
+                }
+            });
+        });
+    }
+
+    fn day_start(&self) -> i64 {
+        self.day.map_or(0, Day::start)
+    }
+
+    /// Zoom the timeline by `factor` around `center` (seconds into the day).
+    fn zoom(&mut self, factor: f32, center: Option<f32>) {
+        let (start, len) = self.view;
+        let center = center.unwrap_or(start + len / 2.0);
+        let len = (len * factor).clamp(300.0, 86_400.0);
+        let start = (center - len / 2.0).clamp(0.0, 86_400.0 - len);
+        self.view = (start, len);
+    }
+
+    /// Timeline rows for the given cameras (key, name). Click or drag to seek; the wheel
+    /// zooms around the pointer.
+    pub fn timeline(&mut self, ui: &mut egui::Ui, rows: &[(ChannelKey, String)]) {
+        let Some(day) = self.day else { return };
+        let recs = self
+            .shared
+            .lock()
+            .unwrap()
+            .recordings
+            .get(&day)
+            .cloned()
+            .unwrap_or_default();
+        let label_w = 110.0;
+        let row_h = 16.0;
+        let axis_h = 18.0;
+        let height = axis_h + row_h * rows.len().max(1) as f32 + 4.0;
+        let (outer, resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+        let bar = Rect::from_min_max(pos2(outer.min.x + label_w, outer.min.y), outer.max);
+        let (v0, vlen) = self.view;
+        let x_of = |secs_in_day: f32| bar.min.x + (secs_in_day - v0) / vlen * bar.width();
+        let t_of = |x: f32| v0 + (x - bar.min.x) / bar.width() * vlen;
+        let p = ui.painter_at(outer);
+        p.rect_filled(bar, 2.0, Color32::from_gray(22));
+
+        // Hour ticks, thinned out to fit.
+        let step = [300.0, 900.0, 1800.0, 3600.0, 7200.0, 10_800.0]
+            .into_iter()
+            .find(|s| bar.width() / (vlen / s) >= 46.0)
+            .unwrap_or(21_600.0);
+        let mut t = (v0 / step).ceil() * step;
+        while t <= v0 + vlen {
+            let x = x_of(t);
+            p.line_segment(
+                [pos2(x, bar.min.y + axis_h - 4.0), pos2(x, bar.max.y)],
+                Stroke::new(1.0, Color32::from_gray(40)),
+            );
+            let s = t as i64;
+            p.text(
+                pos2(x + 3.0, bar.min.y + 2.0),
+                Align2::LEFT_TOP,
+                format!("{:02}:{:02}", s / 3600, s / 60 % 60),
+                FontId::proportional(11.0),
+                Color32::from_gray(150),
+            );
+            t += step;
+        }
+
+        for (i, (key, name)) in rows.iter().enumerate() {
+            let y = bar.min.y + axis_h + row_h * i as f32;
+            p.text(
+                pos2(outer.min.x + 4.0, y + row_h / 2.0),
+                Align2::LEFT_CENTER,
+                name,
+                FontId::proportional(12.0),
+                Color32::from_gray(200),
+            );
+            for r in recs.get(key).into_iter().flatten() {
+                let a = (from_xml(&r.start) - day.start()) as f32;
+                let b = (from_xml(&r.end) - day.start()) as f32;
+                if b < v0 || a > v0 + vlen {
+                    continue;
+                }
+                let rect = Rect::from_min_max(
+                    pos2(x_of(a).max(bar.min.x), y + 2.0),
+                    pos2(x_of(b).min(bar.max.x).max(x_of(a) + 1.0), y + row_h - 2.0),
+                );
+                p.rect_filled(rect, 1.0, record_color(&r.record_types));
+            }
+        }
+
+        // Playhead.
+        let pos = (self.position() - day.start()) as f32;
+        if (v0..=v0 + vlen).contains(&pos) {
+            let x = x_of(pos);
+            p.line_segment(
+                [pos2(x, bar.min.y), pos2(x, bar.max.y)],
+                Stroke::new(2.0, Color32::from_rgb(255, 210, 80)),
+            );
+        }
+
+        // Hover readout, click/drag to seek, wheel to zoom.
+        if let Some(hp) = resp.hover_pos()
+            && bar.contains(hp)
+        {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            let t = t_of(hp.x).clamp(0.0, 86_399.0);
+            p.line_segment(
+                [pos2(hp.x, bar.min.y), pos2(hp.x, bar.max.y)],
+                Stroke::new(1.0, Color32::from_white_alpha(70)),
+            );
+            p.text(
+                pos2(hp.x + 4.0, bar.max.y - 2.0),
+                Align2::LEFT_BOTTOM,
+                hms(t as i64),
+                FontId::monospace(11.0),
+                Color32::WHITE,
+            );
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll != 0.0 {
+                self.zoom((-scroll / 200.0).exp(), Some(t));
+            }
+        }
+        if (resp.clicked() || resp.drag_stopped())
+            && let Some(pp) = resp.interact_pointer_pos()
+            && pp.x >= bar.min.x
+        {
+            let t = t_of(pp.x).clamp(0.0, 86_399.0) as i64;
+            self.seek(day.start() + t);
+        }
+        if self.is_seeking() || self.pending_day.is_some() {
+            p.rect_filled(bar, 2.0, Color32::from_black_alpha(120));
+            let text = if self.pending_seek.is_some() {
+                "Loading… (your last click is next)"
+            } else {
+                "Loading…"
+            };
+            p.text(
+                bar.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        p.rect_stroke(
+            bar,
+            2.0,
+            Stroke::new(1.0, Color32::from_gray(50)),
+            StrokeKind::Inside,
+        );
+    }
+}
+
+const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Timeline colour for a recording, by its most interesting trigger.
+fn record_color(types: &[String]) -> Color32 {
+    let has = |t: &str| types.iter().any(|x| x == t);
+    if has("people") || has("face") {
+        Color32::from_rgb(230, 90, 80)
+    } else if has("vehicle") || has("nonmotorveh") {
+        Color32::from_rgb(200, 120, 230)
+    } else if has("dog_cat") || has("package") || has("visitor") {
+        Color32::from_rgb(240, 170, 60)
+    } else if has("md") || has("io") {
+        Color32::from_rgb(240, 200, 70)
+    } else {
+        Color32::from_rgb(70, 140, 220)
+    }
+}

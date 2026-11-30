@@ -101,19 +101,46 @@ pub async fn run(a: &Args, password: &str) -> Result<()> {
             if r.has_audio { "  audio" } else { "" }
         );
     }
+    match cam
+        .search_alarms(at(y, m, d, 0, 0, 0), at(y, m, d, 23, 59, 59))
+        .await
+    {
+        Ok(a) => {
+            println!("✔ {} motion/AI events today", a.len());
+            for e in a.iter().take(5) {
+                println!(
+                    "    {} → {}  {}",
+                    e.start_time.as_ref().map(fmt).unwrap_or_default(),
+                    e.end_time.as_ref().map(fmt).unwrap_or_default(),
+                    e.alarm_type.as_deref().unwrap_or("?")
+                );
+            }
+        }
+        Err(e) => println!("✘ event search (msgs 272/273/274) failed: {e}"),
+    }
+    if std::env::var_os("NVRLINK_EVENTS_ONLY").is_some() {
+        let _ = cam.logout().await;
+        return Ok(());
+    }
     let Some(rec) = recs.last() else {
         println!("nothing to play");
         return Ok(());
     };
 
+    // Start 30 s into the recording (or at its start if it is short), like a seek.
+    let from = if rec.end > plus(rec.start, 60) {
+        plus(rec.start, 30)
+    } else {
+        rec.start
+    };
     println!(
         "… playing {} from {} for {} s",
         rec.name,
-        fmt(&rec.start),
+        fmt(&from),
         a.seconds
     );
     let stream = cam
-        .start_replay(rec, rec.start, 1, 0)
+        .start_replay(rec, from, 1, 0)
         .await
         .context("start playback (msgs 123/13/5) failed")?;
     let play = dump(a, stream, ch, &format!("ch{ch}_replay"), a.seconds).await?;

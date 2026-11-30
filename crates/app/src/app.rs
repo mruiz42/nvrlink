@@ -15,7 +15,8 @@ use video::HwMode;
 use crate::creds;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Preset};
 use crate::login::{self, LoginEvent, LoginForm, Remembered, Session};
-use crate::pipeline::{self, Repaint, Source, Tile, TileStatus};
+use crate::pipeline::{self, Repaint, ReplayOpts, Source, Tile, TileStatus};
+use crate::playback::{self, Playback};
 use crate::render::{VideoCallback, VideoRenderer};
 
 /// Keep pipelines of cameras that left the screen running this long, so flipping pages
@@ -112,6 +113,8 @@ pub struct Init {
     /// Show the sign-in screen first.
     pub login: Option<LoginForm>,
     pub arrange_opts: ArrangeOpts,
+    /// Switch to playback as soon as there are cameras.
+    pub start_playback: bool,
     pub sidebar: bool,
     pub hw: HwMode,
     pub repaint: Repaint,
@@ -188,6 +191,58 @@ pub struct App {
     arrange_opts: ArrangeOpts,
     /// Ids keep growing across sessions so GPU textures never collide.
     next_id: u64,
+    /// Playback state (kept while switching back to live, so its caches survive).
+    playback: Option<Playback>,
+    playback_on: bool,
+    start_playback: bool,
+    bandwidth: Bandwidth,
+}
+
+/// Incoming stream bandwidth, measured once a second from the pipelines' byte counters.
+#[derive(Default)]
+struct Bandwidth {
+    since: Option<Instant>,
+    /// Pipeline key → bytes at the last sample.
+    last: HashMap<String, u64>,
+    /// Pipeline key → bits per second.
+    rates: HashMap<String, f64>,
+    total: f64,
+}
+
+impl Bandwidth {
+    fn sample(&mut self, running: &HashMap<ChannelKey, Running>) {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        let dt = (now - since).as_secs_f64();
+        if dt < 1.0 {
+            return;
+        }
+        self.since = Some(now);
+        let mut rates = HashMap::new();
+        let mut last = HashMap::new();
+        for (key, r) in running {
+            let b = r.tile.bytes();
+            if b == 0 {
+                continue; // file replays, or nothing received yet
+            }
+            if let Some(prev) = self.last.get(key) {
+                rates.insert(key.clone(), b.saturating_sub(*prev) as f64 * 8.0 / dt);
+            }
+            last.insert(key.clone(), b);
+        }
+        self.total = rates.values().sum();
+        self.rates = rates;
+        self.last = last;
+    }
+}
+
+/// "850 kbit/s" / "2.4 Mbit/s"
+fn bitrate(bps: f64) -> String {
+    if bps >= 1_000_000.0 {
+        format!("{:.1} Mbit/s", bps / 1_000_000.0)
+    } else {
+        format!("{:.0} kbit/s", bps / 1000.0)
+    }
 }
 
 impl App {
@@ -198,6 +253,10 @@ impl App {
             remembered: None,
             arrange_opts: init.arrange_opts,
             next_id,
+            playback: None,
+            playback_on: false,
+            start_playback: init.start_playback,
+            bandwidth: Bandwidth::default(),
             channels: init.channels,
             running: HashMap::new(),
             has_video: HashSet::new(),
@@ -240,6 +299,8 @@ impl App {
             r.retain(|_| false);
         }
         self.channels.clear();
+        self.playback = None;
+        self.playback_on = false;
         // Signing out also forgets the saved password.
         if let Some(r) = &mut self.remembered {
             r.forget_password();
@@ -301,18 +362,79 @@ impl App {
         self.running.get(key).map(|r| r.tile.status())
     }
 
-    /// Start pipelines for visible cameras; stop those hidden for longer than the grace period.
+    fn enter_playback(&mut self) {
+        self.playback_on = true;
+        if self.playback.is_none() {
+            let cams = self.cameras();
+            self.playback = Some(Playback::new(&cams, self.rt.handle(), self.repaint.clone()));
+        } else if let Some(pb) = &mut self.playback {
+            // Resume where we left off, with fresh pipelines.
+            let p = pb.position();
+            pb.seek(p);
+        }
+    }
+
+    /// Live cameras, for the playback queries.
+    fn cameras(&self) -> playback::Cameras {
+        self.channels
+            .iter()
+            .filter_map(|c| match &c.source {
+                Source::Live(o) => Some((c.key.clone(), o.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Texture id and pipeline key for a camera in the current mode.
+    fn run_ref(&self, ch: &Channel) -> (u64, String) {
+        match (&self.playback, self.playback_on, &ch.source) {
+            (Some(pb), true, Source::Live(_)) => (
+                ch.id + playback::ID_BASE,
+                format!("{}@{}", ch.key, pb.generation),
+            ),
+            _ => (ch.id, ch.key.clone()),
+        }
+    }
+
+    fn status_of(&self, ch: &Channel) -> Option<TileStatus> {
+        self.status(&self.run_ref(ch).1)
+    }
+
+    /// Start pipelines for visible cameras; stop those hidden for longer than the grace
+    /// period (playback pipelines stop at once: a new one replaces them on every seek).
     fn sync_pipelines(&mut self, visible: &HashSet<ChannelKey>) {
         let now = Instant::now();
-        for key in visible {
+        let paused = self.playback_on && self.playback.as_ref().is_some_and(|p| p.paused);
+        // Pipeline key → (texture id, name, source) for what should be running.
+        let mut wanted: HashMap<String, (u64, String, Source)> = HashMap::new();
+        let mut keep_ids: HashSet<u64> = HashSet::new();
+        for ch in self.channels.iter().filter(|c| visible.contains(&c.key)) {
+            let (id, key) = self.run_ref(ch);
+            keep_ids.insert(id);
+            let source = match (&ch.source, &self.playback, self.playback_on) {
+                (Source::Live(o), Some(pb), true) => {
+                    if paused {
+                        continue; // keep the last picture, run nothing
+                    }
+                    Source::Replay(ReplayOpts {
+                        live: o.clone(),
+                        from: pb.playhead,
+                        speed: pb.speed,
+                    })
+                }
+                (src, _, _) => src.clone(),
+            };
+            wanted.insert(key, (id, ch.name.clone(), source));
+        }
+        for (key, (id, name, source)) in &wanted {
             if let Some(r) = self.running.get_mut(key) {
                 r.hidden_since = None;
-            } else if let Some(ch) = self.channels.iter().find(|c| &c.key == key) {
-                log::debug!("starting pipeline for {}", ch.key);
-                let tile = Tile::new(ch.id, ch.name.clone());
+            } else {
+                log::debug!("starting pipeline {key}");
+                let tile = Tile::new(*id, name.clone());
                 pipeline::spawn(
                     tile.clone(),
-                    ch.source.clone(),
+                    source.clone(),
                     self.hw,
                     self.repaint.clone(),
                     self.rt.handle(),
@@ -328,20 +450,27 @@ impl App {
         }
         let mut stopped = false;
         self.running.retain(|key, r| {
-            if visible.contains(key) {
+            if wanted.contains_key(key) {
                 return true;
             }
             let since = *r.hidden_since.get_or_insert(now);
-            if now - since < HIDDEN_GRACE {
+            if !key.contains('@') && now - since < HIDDEN_GRACE {
                 return true;
             }
-            log::debug!("stopping pipeline for {key}");
+            log::debug!("stopping pipeline {key}");
             r.tile.stop();
             stopped = true;
             false
         });
         if stopped {
-            let alive: HashSet<u64> = self.running.values().map(|r| r.tile.id).collect();
+            // Free textures of cameras that are gone, but keep the ones still on screen
+            // (a paused or restarting playback tile keeps showing its last picture).
+            let alive: HashSet<u64> = self
+                .running
+                .values()
+                .map(|r| r.tile.id)
+                .chain(keep_ids)
+                .collect();
             self.has_video.retain(|id| alive.contains(id));
             if let Some(r) = self
                 .render_state
@@ -365,6 +494,28 @@ impl App {
                 self.sidebar = !self.sidebar;
             }
             ui.separator();
+            if self
+                .channels
+                .iter()
+                .any(|c| matches!(c.source, Source::Live(_)))
+            {
+                if ui
+                    .selectable_label(!self.playback_on, "● Live")
+                    .on_hover_text("Live view")
+                    .clicked()
+                {
+                    self.playback_on = false;
+                }
+                if ui
+                    .selectable_label(self.playback_on, "⟲ Playback")
+                    .on_hover_text("Play back recordings")
+                    .clicked()
+                    && !self.playback_on
+                {
+                    self.enter_playback();
+                }
+                ui.separator();
+            }
             for p in PRESETS {
                 if preset_button(ui, p, self.arrangement.preset == p.id).clicked() {
                     self.arrangement.set_preset(p.id);
@@ -403,6 +554,11 @@ impl App {
                     "{playing} playing · {} cameras",
                     self.channels.len()
                 ));
+                if !self.bandwidth.last.is_empty() {
+                    ui.separator();
+                    ui.monospace(format!("↓ {}", bitrate(self.bandwidth.total)))
+                        .on_hover_text("Incoming video and audio from the recorder, all streams");
+                }
             });
         });
     }
@@ -415,7 +571,7 @@ impl App {
         ui.add_space(4.0);
         let mut rows = Vec::new();
         for ch in &self.channels {
-            let st = self.status(&ch.key);
+            let st = self.status_of(ch);
             let slot = self.arrangement.slot_of(&ch.key);
             let payload = DragChannel {
                 key: ch.key.clone(),
@@ -449,6 +605,15 @@ impl App {
         self.sidebar_rows = rows;
         ui.add_space(8.0);
         ui.weak("Drag a camera onto a tile.\nDrop a tile here to remove it.");
+        if self.playback_on
+            && let Some(pb) = &mut self.playback
+        {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.strong("Recordings");
+            ui.add_space(4.0);
+            pb.calendar(ui);
+        }
 
         // The whole panel is a drop zone for removing a camera from the layout.
         let zone = ui.interact(ui.max_rect(), Id::unique("sidebar-drop"), Sense::hover());
@@ -490,12 +655,11 @@ impl App {
                 });
             }
 
-            match key
-                .as_deref()
-                .and_then(|k| self.channel(k))
-                .map(|c| (c.id, c.name.clone(), c.key.clone()))
-            {
-                Some((id, name, k)) => self.draw_tile(ui, rect, id, &name, &k),
+            match key.as_deref().and_then(|k| self.channel(k)).map(|c| {
+                let (id, run) = self.run_ref(c);
+                (id, c.name.clone(), run)
+            }) {
+                Some((id, name, run)) => self.draw_tile(ui, rect, id, &name, &run),
                 None => {
                     let p = ui.painter();
                     p.rect_filled(rect, 0.0, Color32::from_gray(18));
@@ -571,12 +735,15 @@ impl App {
             Color32::WHITE,
         );
         if let (Some(s), Some((w, h))) = (&st, res) {
-            let info = format!(
+            let mut info = format!(
                 "{} {w}×{h} · {:.0} fps · {}",
                 s.codec.unwrap_or("?"),
                 s.fps,
                 s.backend.unwrap_or("?")
             );
+            if let Some(bps) = self.bandwidth.rates.get(key) {
+                info.push_str(&format!(" · {}", bitrate(*bps)));
+            }
             shadow_text(
                 painter,
                 pos2(rect.min.x + 8.0, rect.max.y - 6.0),
@@ -615,16 +782,17 @@ impl App {
             return;
         };
         ctx.set_cursor_icon(CursorIcon::Grabbing);
-        let res = self.status(&ch.key).and_then(|s| s.res);
+        let (gid, _) = self.run_ref(ch);
+        let res = self.status_of(ch).and_then(|s| s.res);
         let aspect = res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
         let rect = Rect::from_min_size(pos + vec2(12.0, 12.0), vec2(200.0, 200.0 / aspect));
         let painter = ctx.layer_painter(LayerId::new(Order::Tooltip, Id::unique("drag-ghost")));
         painter.rect_filled(rect, 3.0, Color32::from_gray(25));
-        if self.has_video.contains(&ch.id) {
+        if self.has_video.contains(&gid) {
             painter.add(egui_wgpu::Callback::new_paint_callback(
                 rect,
                 VideoCallback {
-                    tile: ch.id,
+                    tile: gid,
                     new_frame: None,
                 },
             ));
@@ -756,8 +924,32 @@ impl eframe::App for App {
             });
         }
 
+        if self.start_playback && !self.cameras().is_empty() {
+            self.start_playback = false;
+            self.enter_playback();
+        }
         let mut actions = Vec::new();
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        if self.playback_on {
+            let cams = self.cameras();
+            let rows: Vec<(ChannelKey, String)> = self
+                .arrangement
+                .visible()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| self.channel(&k).map(|c| (k.clone(), c.name.clone())))
+                .collect();
+            if let Some(pb) = &mut self.playback {
+                pb.update(&cams, self.rt.handle(), &self.repaint);
+                egui::Panel::bottom("timeline").show(ui, |ui| {
+                    ui.add_space(4.0);
+                    pb.controls(ui);
+                    ui.add_space(2.0);
+                    pb.timeline(ui, &rows);
+                    ui.add_space(4.0);
+                });
+            }
+        }
         if self.sidebar {
             egui::Panel::left("cameras")
                 .resizable(true)
@@ -779,6 +971,29 @@ impl eframe::App for App {
         let visible: HashSet<ChannelKey> =
             self.arrangement.visible().into_iter().flatten().collect();
         self.sync_pipelines(&visible);
+        self.bandwidth.sample(&self.running);
+        // The playhead follows the first camera on screen that reports a position.
+        if self.playback_on {
+            let pos = self
+                .arrangement
+                .visible()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| self.channel(&k))
+                .find_map(|c| self.status_of(c).and_then(|s| s.pos));
+            // Video from the current seek is on screen: queued timeline clicks may proceed.
+            let video = self
+                .arrangement
+                .visible()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| self.channel(&k))
+                .any(|c| self.status_of(c).is_some_and(|s| s.state == "playing"));
+            if let Some(pb) = &mut self.playback {
+                pb.last_pos = pos.or(pb.last_pos.filter(|_| pb.paused));
+                pb.settle(video);
+            }
+        }
 
         self.maybe_screenshot(&ctx);
         // Refresh status text and the hidden-pipeline timers even without new frames.

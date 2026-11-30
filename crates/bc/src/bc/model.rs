@@ -141,6 +141,12 @@ pub const MSG_ID_REPLAY_SEEK: u32 = 123;
 pub const MSG_ID_RECORD_DAYS: u32 = 142;
 /// Download a time range cut by the device (reply streams BcMedia)
 pub const MSG_ID_REPLAY_DOWNLOAD: u32 = 143;
+/// Begin a search for alarm (motion / AI) video intervals (returns a handle)
+pub const MSG_ID_ALARM_SEARCH_START: u32 = 272;
+/// Fetch the next batch of alarm intervals
+pub const MSG_ID_ALARM_SEARCH_NEXT: u32 = 273;
+/// End an alarm search
+pub const MSG_ID_ALARM_SEARCH_END: u32 = 274;
 
 /// An empty password in legacy format
 pub const EMPTY_LEGACY_PASSWORD: &str =
