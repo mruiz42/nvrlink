@@ -178,6 +178,8 @@ async fn dump(
             .await
         {
             Err(_) if Instant::now() >= deadline => break,
+            // Downloads just stop sending when done.
+            Err(_) if video_bytes > 0 => break,
             Err(_) => bail!("no media received for 10 s"),
             // Playback and downloads end by themselves.
             Ok(Err(_)) if Instant::now() > start + Duration::from_millis(500) => break,

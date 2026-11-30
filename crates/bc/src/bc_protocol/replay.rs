@@ -17,7 +17,7 @@
 
 use super::{BcCamera, Error, Result, StreamData, StreamKind};
 use crate::bc::{model::*, xml::*};
-use futures::stream::{StreamExt, TryStreamExt};
+use futures::stream::StreamExt;
 use tokio::sync::mpsc::channel;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
@@ -427,14 +427,9 @@ impl BcCamera {
 				_ => None,
 			};
 			{
-				let payloads = futures::stream::iter(first.map(Ok::<Vec<u8>, std::io::Error>))
-					.chain(sub.payload_stream())
-					.into_async_read();
-				let codec = crate::bcmedia::codex::BcMediaCodex::new(false);
-				let mut media = tokio_util::codec::FramedRead::new(
-					tokio_util::compat::FuturesAsyncReadCompatExt::compat(payloads),
-					codec,
-				);
+				let chunks =
+					futures::stream::iter(first.map(Ok::<Vec<u8>, std::io::Error>)).chain(sub.payload_stream());
+				let mut media = Box::pin(media_stream(chunks));
 				tokio::select! {
 					_ = abort_task.cancelled() => {},
 					_ = async {
@@ -465,6 +460,59 @@ impl BcCamera {
 			Err(_) => Err(Error::Other("stream task ended before replying")),
 		}
 	}
+}
+
+/// Parse BcMedia out of a stream of payload chunks. Unlike the live-view codec, which
+/// discards its whole buffer on a parse error, this skips to the next packet magic: downloads
+/// carry a non-media block after the stream info, and the media continues right after it.
+fn media_stream<'a, S>(
+	chunks: S,
+) -> impl futures::Stream<Item = Result<crate::bcmedia::model::BcMedia>> + 'a
+where
+	S: futures::Stream<Item = std::io::Result<Vec<u8>>> + Unpin + Send + 'a,
+{
+	use crate::bcmedia::model::BcMedia;
+	let state = (chunks, bytes::BytesMut::new(), 0usize);
+	futures::stream::unfold(state, |(mut chunks, mut buf, mut skipped)| async move {
+		loop {
+			if !buf.is_empty() {
+				match BcMedia::deserialize(&mut buf) {
+					Ok(m) => {
+						if skipped > 0 {
+							log::debug!("media stream: skipped {skipped} unparseable bytes");
+							skipped = 0;
+						}
+						return Some((Ok(m), (chunks, buf, skipped)));
+					}
+					Err(Error::NomIncomplete(_)) => {}
+					Err(_) => {
+						// Resynchronise on the next packet magic (or keep the last few bytes
+						// in case a magic straddles chunks).
+						let next = find_media_start(&buf[1..]).map(|p| p + 1);
+						let drop = next.unwrap_or(buf.len().saturating_sub(3));
+						skipped += drop;
+						let _ = buf.split_to(drop);
+						if next.is_some() {
+							continue;
+						}
+					}
+				}
+			}
+			match chunks.next().await {
+				Some(Ok(c)) => buf.extend_from_slice(&c),
+				Some(Err(e)) => return Some((Err(Error::from(e)), (chunks, buf, skipped))),
+				None => return None,
+			}
+		}
+	})
+}
+
+/// Offset of the first BcMedia packet magic in `buf`.
+fn find_media_start(buf: &[u8]) -> Option<usize> {
+	buf.windows(4).position(|w| {
+		matches!(w, b"1001" | b"1002" | b"05wb" | b"01wb")
+			|| (w[0].is_ascii_digit() && matches!(w[1], b'0' | b'1') && &w[2..] == b"dc")
+	})
 }
 
 fn reply_xml(reply: &Bc) -> Option<&BcXml> {
@@ -631,6 +679,49 @@ mod tests {
 		};
 		let out = String::from_utf8(seek.serialize(vec![]).unwrap()).unwrap();
 		assert!(out.contains(r#"<ReplaySeek version="1.1"><channelId>0</channelId><seq>7</seq><seekTime>"#));
+	}
+
+	/// Feeds payload chunks saved by `nvrlink-probe dissect --media-out` with
+	/// NVRLINK_DISSECT_RAW=1 (u32 length + bytes, repeated). Captures contain private
+	/// footage, so this only runs on request:
+	/// `NVRLINK_RAW=…/tcp1_msg143.raw cargo test -p bairelay-neolink-core -- --ignored raw_chunks`
+	#[tokio::test]
+	#[ignore]
+	async fn raw_chunks_parse() {
+		let path = std::env::var("NVRLINK_RAW").expect("set NVRLINK_RAW");
+		let d = std::fs::read(path).unwrap();
+		let mut chunks = Vec::new();
+		let mut i = 0;
+		while i + 4 <= d.len() {
+			let n = u32::from_le_bytes(d[i..i + 4].try_into().unwrap()) as usize;
+			chunks.push(Ok(d[i + 4..i + 4 + n].to_vec()));
+			i += 4 + n;
+		}
+		let n_chunks = chunks.len();
+		let mut s = Box::pin(media_stream(futures::stream::iter(chunks)));
+		let (mut ok, mut err) = (0, 0);
+		while let Some(m) = s.next().await {
+			match m {
+				Ok(_) => ok += 1,
+				Err(e) => {
+					err += 1;
+					if err < 3 {
+						eprintln!("error after {ok} packets: {e}");
+					}
+				}
+			}
+		}
+		eprintln!("{n_chunks} chunks → {ok} media packets, {err} errors");
+
+		assert!(ok > 0);
+	}
+
+	#[test]
+	fn finds_media_after_junk() {
+		assert_eq!(find_media_start(b"\xc6\x95junk00dcH265"), Some(6));
+		assert_eq!(find_media_start(b"xx05wb"), Some(2));
+		assert_eq!(find_media_start(b"1001...."), Some(0));
+		assert_eq!(find_media_start(b"nothing here"), None);
 	}
 
 	#[test]

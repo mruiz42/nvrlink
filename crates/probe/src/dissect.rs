@@ -527,6 +527,14 @@ impl MediaOut {
     fn feed(&mut self, data: &[u8]) -> Result<()> {
         use bc::bcmedia::model::{BcMedia, VideoType};
         use std::io::Write as _;
+        if std::env::var_os("NVRLINK_DISSECT_RAW").is_some() {
+            let mut raw = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(self.base.with_extension("raw"))?;
+            raw.write_all(&(data.len() as u32).to_le_bytes())?;
+            raw.write_all(data)?;
+        }
         self.buf.extend_from_slice(data);
         loop {
             match BcMedia::deserialize(&mut self.buf) {
