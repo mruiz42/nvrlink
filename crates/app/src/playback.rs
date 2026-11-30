@@ -148,6 +148,8 @@ pub struct Playback {
     scroll_to_selected: bool,
     /// Where to start once the device clock is known (instead of five minutes ago).
     start_at: Option<i64>,
+    /// A camera whose event was just picked: the app shows it alone (taken each frame).
+    pub focus_request: Option<ChannelKey>,
     /// Opening without a time: waiting (since when) for today's recordings to choose a
     /// start every camera has footage for. No pipelines run meanwhile.
     choosing_start: Option<Instant>,
@@ -230,6 +232,7 @@ impl Playback {
             scroll_to_selected: false,
             start_at: None,
             choosing_start: None,
+            focus_request: None,
         };
         // Learn the device's clock first: it decides what "today" is.
         if let Some((_, opts)) = cams.first() {
@@ -684,6 +687,7 @@ impl Playback {
         self.seek(item.start - 2);
         self.selected = Some((item.key.clone(), item.start));
         self.scroll_to_selected = true;
+        self.focus_request = Some(item.key.clone());
     }
 
     fn is_selected(&self, item: &Item) -> bool {

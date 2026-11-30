@@ -192,6 +192,10 @@ pub struct Arrangement {
     /// While in playback: the live layout to return to.
     #[serde(default)]
     pub live_preset: Option<String>,
+    /// One camera shown alone, full size (after clicking one of its events). Overrides
+    /// the preset and page without changing them; never saved.
+    #[serde(skip)]
+    pub focus: Option<ChannelKey>,
 }
 
 fn default_playback_preset() -> String {
@@ -228,11 +232,41 @@ impl Arrangement {
             pins: HashMap::new(),
             playback_preset: default_playback_preset(),
             live_preset: None,
+            focus: None,
         }
     }
 
+    /// The layout on screen: 1×1 while a camera is focused, else the chosen preset.
     pub fn preset(&self) -> &'static Preset {
+        if self.focused_slot().is_some() {
+            return &PRESETS[0];
+        }
         preset(&self.preset).unwrap_or(&PRESETS[1])
+    }
+
+    /// Slot of the focused camera, if one is focused and still placed.
+    fn focused_slot(&self) -> Option<usize> {
+        self.focus.as_deref().and_then(|k| self.slot_of(k))
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused_slot().is_some()
+    }
+
+    /// Show `key` alone (if it is placed).
+    pub fn focus_on(&mut self, key: &str) {
+        if self.slot_of(key).is_some() {
+            self.focus = Some(key.to_owned());
+        }
+    }
+
+    /// Back to the grid, on the page holding the camera that was focused.
+    pub fn unfocus(&mut self) {
+        let slot = self.focused_slot();
+        self.focus = None;
+        if let Some(s) = slot {
+            self.page = s / self.per_page();
+        }
     }
 
     pub fn per_page(&self) -> usize {
@@ -240,6 +274,9 @@ impl Arrangement {
     }
 
     pub fn page_count(&self) -> usize {
+        if self.is_focused() {
+            return 1;
+        }
         let used = self
             .slots
             .iter()
@@ -250,6 +287,9 @@ impl Arrangement {
 
     /// Global slot index of the `i`-th tile on the current page.
     pub fn slot_index(&self, i: usize) -> usize {
+        if let Some(s) = self.focused_slot() {
+            return s;
+        }
         self.page * self.per_page() + i
     }
 
@@ -277,6 +317,10 @@ impl Arrangement {
     fn trim(&mut self) {
         while self.slots.last().is_some_and(Option::is_none) {
             self.slots.pop();
+        }
+        // A focused camera taken off the layout ends the focus.
+        if self.focus.is_some() && self.focused_slot().is_none() {
+            self.focus = None;
         }
         self.page = self.page.min(self.page_count() - 1);
     }
@@ -316,7 +360,9 @@ impl Arrangement {
     /// camera that was visible before.
     pub fn set_preset(&mut self, id: &str) {
         let Some(p) = preset(id) else { return };
+        // Picking a layout ends any focus, keeping the focused camera on screen.
         let first_visible = self.slot_index(0);
+        self.focus = None;
         self.preset = p.id.to_owned();
         self.page = first_visible / self.per_page();
         self.trim();
@@ -333,24 +379,24 @@ impl Arrangement {
 
     /// Back to the live layout, remembering the playback one.
     pub fn leave_playback(&mut self) {
+        self.unfocus();
         if let Some(live) = self.live_preset.take() {
             self.playback_preset = self.preset.clone();
             self.set_preset(&live);
         }
     }
 
-    /// Show the page holding `key`, if it is placed.
-    pub fn show(&mut self, key: &str) {
-        if let Some(slot) = self.slot_of(key) {
-            self.page = slot / self.per_page();
-        }
-    }
-
     pub fn next_page(&mut self) {
+        if self.is_focused() {
+            return self.unfocus();
+        }
         self.page = (self.page + 1) % self.page_count();
     }
 
     pub fn prev_page(&mut self) {
+        if self.is_focused() {
+            return self.unfocus();
+        }
         let n = self.page_count();
         self.page = (self.page + n - 1) % n;
     }
@@ -404,11 +450,58 @@ mod tests {
     }
 
     #[test]
-    fn show_goes_to_the_cameras_page() {
+    fn focus_shows_one_camera_without_changing_the_layout() {
+        let mut a = Arrangement::new(&keys(7));
+        a.enter_playback(); // 2x2, two pages
+        a.focus_on("c5");
+        assert!(a.is_focused());
+        assert_eq!(a.preset().id, "1");
+        assert_eq!(a.visible(), vec![Some("c5".to_owned())]);
+        assert_eq!(a.page_count(), 1);
+        assert_eq!(a.preset, "4", "the saved layout is untouched");
+        // Back to the grid, on the page that holds the camera.
+        a.unfocus();
+        assert!(!a.is_focused());
+        assert_eq!(a.preset().id, "4");
+        assert_eq!(a.page, 1);
+    }
+
+    #[test]
+    fn focus_ends_with_a_layout_pick_paging_or_leaving_playback() {
         let mut a = Arrangement::new(&keys(7));
         a.enter_playback();
-        a.show("c5");
-        assert_eq!(a.page, 1);
+        a.focus_on("c6");
+        a.set_preset("9");
+        assert!(!a.is_focused());
+        assert!(a.visible().contains(&Some("c6".to_owned())));
+
+        a.focus_on("c2");
+        a.next_page();
+        assert!(!a.is_focused(), "→ returns to the grid");
+
+        a.focus_on("c2");
+        a.leave_playback();
+        assert!(!a.is_focused());
+    }
+
+    #[test]
+    fn focus_ignores_unplaced_cameras_and_ends_when_removed() {
+        let mut a = Arrangement::new(&keys(3));
+        a.focus_on("nope");
+        assert!(!a.is_focused());
+        a.focus_on("c1");
+        let slot = a.slot_of("c1").unwrap();
+        a.remove(slot);
+        assert!(!a.is_focused());
+        assert_eq!(a.focus, None);
+    }
+
+    #[test]
+    fn focus_is_never_saved() {
+        let mut a = Arrangement::new(&keys(2));
+        a.focus_on("c1");
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(!json.contains("focus"));
     }
 
     #[test]

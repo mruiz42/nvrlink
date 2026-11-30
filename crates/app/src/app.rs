@@ -645,9 +645,9 @@ impl App {
 
     /// Watch an alert: show its camera, switch to playback, start just before it.
     fn open_alert(&mut self, a: &alerts::Alert) {
-        // Playback has its own layout: switch first, then find the camera's page.
+        // Playback has its own layout: switch first, then show the camera alone.
         self.enter_playback_at(Some(a.start - 5));
-        self.arrangement.show(&a.key);
+        self.arrangement.focus_on(&a.key);
     }
 
     /// Stop everything and show the sign-in screen, with `error` above it.
@@ -742,6 +742,17 @@ impl App {
             .into_iter()
             .flatten()
             .filter_map(|k| self.channel(&k).map(|c| (k.clone(), c.name.clone())))
+            .collect()
+    }
+
+    /// Every camera in the layout, in slot order: the event list and event stepping cover
+    /// them all, so an event can be picked on a camera that isn't on screen.
+    fn event_rows(&self) -> Vec<(ChannelKey, String)> {
+        self.arrangement
+            .slots
+            .iter()
+            .flatten()
+            .filter_map(|k| self.channel(k).map(|c| (k.clone(), c.name.clone())))
             .collect()
     }
 
@@ -957,8 +968,10 @@ impl App {
             // Layouts and pages act on the grid, so they hide while Settings covers it.
             if !self.settings_open {
                 ui.separator();
+                let focused = self.arrangement.is_focused();
                 for p in PRESETS {
-                    if preset_button(ui, p, self.arrangement.preset == p.id).clicked() {
+                    let on = !focused && self.arrangement.preset == p.id;
+                    if preset_button(ui, p, on).clicked() {
                         self.arrangement.set_preset(p.id);
                     }
                 }
@@ -971,6 +984,16 @@ impl App {
                     ui.label(format!("{} / {pages}", self.arrangement.page + 1));
                     if ui.button("›").on_hover_text("Next page (→)").clicked() {
                         self.arrangement.next_page();
+                    }
+                }
+                if focused {
+                    ui.separator();
+                    if ui
+                        .button("‹ Back to grid")
+                        .on_hover_text("Show all the cameras again (Esc)")
+                        .clicked()
+                    {
+                        self.arrangement.unfocus();
                     }
                 }
             }
@@ -1154,7 +1177,11 @@ impl App {
             let slot = self.arrangement.slot_index(i);
             let key = visible.get(i).cloned().flatten();
             let resp = ui.interact(rect, Id::unique(("slot", slot)), Sense::click_and_drag());
-            if let Some(k) = &key {
+            // A camera shown alone has no grid to rearrange: no dragging or dropping.
+            let focused = self.arrangement.is_focused();
+            if let Some(k) = &key
+                && !focused
+            {
                 resp.dnd_set_drag_payload(DragChannel {
                     key: k.clone(),
                     from_slot: Some(slot),
@@ -1186,6 +1213,7 @@ impl App {
             }
             if let Some(p) = resp.dnd_hover_payload::<DragChannel>()
                 && p.from_slot != Some(slot)
+                && !focused
             {
                 ui.painter().rect_stroke(
                     rect.shrink(1.5),
@@ -1194,7 +1222,9 @@ impl App {
                     StrokeKind::Inside,
                 );
             }
-            if let Some(p) = resp.dnd_release_payload::<DragChannel>() {
+            if let Some(p) = resp.dnd_release_payload::<DragChannel>()
+                && !focused
+            {
                 match p.from_slot {
                     Some(from) if from != slot => actions.push(Action::Swap(from, slot)),
                     None => actions.push(Action::Place(p.key.clone(), slot)),
@@ -1645,9 +1675,12 @@ impl eframe::App for App {
                     i.key_pressed(egui::Key::ArrowDown),
                 )
             });
+            if self.arrangement.is_focused() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.arrangement.unfocus();
+            }
             // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
             if self.playback_on && (up || down) {
-                let rows = self.visible_rows();
+                let rows = self.event_rows();
                 if let Some(pb) = &mut self.playback {
                     pb.step_event(&rows, up);
                 }
@@ -1678,11 +1711,12 @@ impl eframe::App for App {
         if self.playback_on {
             let cams = self.cameras();
             let rows = self.visible_rows();
+            let event_rows = self.event_rows();
             if let Some(pb) = &mut self.playback {
                 pb.update(&cams, self.rt.handle(), &self.repaint);
                 egui::Panel::bottom("timeline").show(ui, |ui| {
                     ui.add_space(4.0);
-                    pb.controls(ui, &rows);
+                    pb.controls(ui, &event_rows);
                     ui.add_space(2.0);
                     pb.timeline(ui, &rows);
                     ui.add_space(4.0);
@@ -1696,7 +1730,7 @@ impl eframe::App for App {
                 .show(ui, |ui| self.sidebar(ui, &mut actions));
         }
         if self.panel_open {
-            let rows = self.visible_rows();
+            let rows = self.event_rows();
             egui::Panel::right("events")
                 .resizable(true)
                 .default_size(260.0)
@@ -1710,6 +1744,15 @@ impl eframe::App for App {
                         }
                     }
                 });
+        }
+        // An event was picked (list, timeline, ↑/↓): show its camera alone.
+        if let Some(k) = self
+            .playback
+            .as_mut()
+            .and_then(|pb| pb.focus_request.take())
+            && self.playback_on
+        {
+            self.arrangement.focus_on(&k);
         }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))
