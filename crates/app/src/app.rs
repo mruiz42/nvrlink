@@ -943,7 +943,7 @@ impl eframe::App for App {
                 pb.update(&cams, self.rt.handle(), &self.repaint);
                 egui::Panel::bottom("timeline").show(ui, |ui| {
                     ui.add_space(4.0);
-                    pb.controls(ui);
+                    pb.controls(ui, &rows);
                     ui.add_space(2.0);
                     pb.timeline(ui, &rows);
                     ui.add_space(4.0);

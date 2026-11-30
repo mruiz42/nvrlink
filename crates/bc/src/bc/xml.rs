@@ -776,21 +776,24 @@ pub struct AlarmVideoInfo {
 /// List of [AlarmVideo]
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
 pub struct AlarmVideoList {
-	/// Entries (element name not yet confirmed on a device with events)
+	/// Entries
 	#[serde(default, rename = "alarmVideo")]
 	pub items: Vec<AlarmVideo>,
 }
 
-/// One alarm interval. Field names are a best guess until seen on a device.
+/// One alarm interval (confirmed on an RLN16-410).
 #[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
 pub struct AlarmVideo {
+	/// Recording that contains it
+	#[serde(rename = "fileName", default, skip_serializing_if = "Option::is_none")]
+	pub file_name: Option<String>,
 	/// Interval start
 	#[serde(rename = "startTime", default, skip_serializing_if = "Option::is_none")]
 	pub start_time: Option<XmlTime>,
 	/// Interval end
 	#[serde(rename = "endTime", default, skip_serializing_if = "Option::is_none")]
 	pub end_time: Option<XmlTime>,
-	/// What triggered it
+	/// What triggered it: md, people, vehicle, dog_cat, …
 	#[serde(rename = "alarmType", default, skip_serializing_if = "Option::is_none")]
 	pub alarm_type: Option<String>,
 }

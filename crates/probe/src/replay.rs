@@ -12,7 +12,14 @@ use crate::{Args, connect, dump};
 
 /// Today's date on this computer (the NVR uses local time too).
 fn today() -> Result<(i32, u8, u8)> {
+    days_ago(0)
+}
+
+/// The date `n` days ago on this computer.
+fn days_ago(n: u32) -> Result<(i32, u8, u8)> {
     let out = std::process::Command::new("date")
+        .arg("-d")
+        .arg(format!("-{n} day"))
         .arg("+%Y %m %d")
         .output()
         .context("running `date`")?;
@@ -101,22 +108,31 @@ pub async fn run(a: &Args, password: &str) -> Result<()> {
             if r.has_audio { "  audio" } else { "" }
         );
     }
-    match cam
-        .search_alarms(at(y, m, d, 0, 0, 0), at(y, m, d, 23, 59, 59))
-        .await
-    {
-        Ok(a) => {
-            println!("✔ {} motion/AI events today", a.len());
-            for e in a.iter().take(5) {
-                println!(
-                    "    {} → {}  {}",
-                    e.start_time.as_ref().map(fmt).unwrap_or_default(),
-                    e.end_time.as_ref().map(fmt).unwrap_or_default(),
-                    e.alarm_type.as_deref().unwrap_or("?")
-                );
+    // NVRLINK_EVENTS_DAYS=N: also search the N-1 days before today.
+    let n_days: u32 = std::env::var("NVRLINK_EVENTS_DAYS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    for back in 0..n_days {
+        let (y, m, d) = days_ago(back)?;
+        match cam
+            .search_alarms(at(y, m, d, 0, 0, 0), at(y, m, d, 23, 59, 59))
+            .await
+        {
+            Ok(a) => {
+                println!("✔ {y}-{m:02}-{d:02}: {} motion/AI events", a.len());
+                for e in a.iter().take(5) {
+                    println!(
+                        "    {} → {}  {}",
+                        e.start_time.as_ref().map(fmt).unwrap_or_default(),
+                        e.end_time.as_ref().map(fmt).unwrap_or_default(),
+                        e.alarm_type.as_deref().unwrap_or("?")
+                    );
+                }
             }
+            Err(e) => println!("✘ {y}-{m:02}-{d:02}: event search (msgs 272/273/274) failed: {e}"),
         }
-        Err(e) => println!("✘ event search (msgs 272/273/274) failed: {e}"),
     }
     if std::env::var_os("NVRLINK_EVENTS_ONLY").is_some() {
         let _ = cam.logout().await;

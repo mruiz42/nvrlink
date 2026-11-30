@@ -24,6 +24,55 @@ pub const ID_BASE: u64 = 1 << 32;
 
 pub const SPEEDS: &[u32] = &[1, 2, 4, 8];
 
+/// Event kinds shown on the timeline (and filter toggles).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Motion,
+    Animal,
+    Vehicle,
+    Person,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Motion, Kind::Person, Kind::Vehicle, Kind::Animal];
+
+    fn of(alarm_type: &str) -> Self {
+        match alarm_type {
+            "people" | "face" => Kind::Person,
+            "vehicle" | "nonmotorveh" => Kind::Vehicle,
+            "dog_cat" => Kind::Animal,
+            _ => Kind::Motion,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Motion => "Motion",
+            Kind::Person => "Person",
+            Kind::Vehicle => "Vehicle",
+            Kind::Animal => "Animal",
+        }
+    }
+    fn color(self) -> Color32 {
+        match self {
+            Kind::Person => Color32::from_rgb(235, 85, 75),
+            Kind::Vehicle => Color32::from_rgb(185, 115, 235),
+            Kind::Animal => Color32::from_rgb(245, 160, 60),
+            Kind::Motion => Color32::from_rgb(235, 205, 70),
+        }
+    }
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A motion / AI event: local start and end seconds.
+#[derive(Clone, Debug)]
+pub struct Event {
+    pub start: i64,
+    pub end: i64,
+    pub kind: Kind,
+}
+
 /// Recordings shown on the timeline, per camera, for the selected day.
 #[derive(Default)]
 struct Shared {
@@ -33,6 +82,8 @@ struct Shared {
     month_days: HashMap<Day, BTreeSet<u8>>,
     /// Day → camera → recordings.
     recordings: HashMap<Day, HashMap<ChannelKey, Vec<Recording>>>,
+    /// Day → camera → motion / AI events.
+    events: HashMap<Day, HashMap<ChannelKey, Vec<Event>>>,
     loading: BTreeSet<String>,
     /// Days whose search found nothing on any camera.
     empty_days: BTreeSet<Day>,
@@ -65,6 +116,8 @@ pub struct Playback {
     pending_day: Option<Day>,
     /// Shown under the controls (e.g. "No recordings on …").
     pub notice: Option<String>,
+    /// Which event kinds are shown (indexed by `Kind as usize`).
+    show: [bool; 4],
 }
 
 /// The camera list the background queries need: key and how to connect.
@@ -87,6 +140,7 @@ impl Playback {
             pending_seek: None,
             pending_day: None,
             notice: None,
+            show: [true; 4],
         };
         // Learn the device's clock first: it decides what "today" is.
         if let Some((_, opts)) = cams.first() {
@@ -297,6 +351,26 @@ impl Playback {
                     drop(s);
                     repaint();
                 }
+                if let Ok(alarms) = cam.search_alarms(from, to).await {
+                    let events: Vec<Event> = alarms
+                        .into_iter()
+                        .filter_map(|a| {
+                            Some(Event {
+                                start: from_xml(a.start_time.as_ref()?),
+                                end: from_xml(a.end_time.as_ref()?),
+                                kind: Kind::of(a.alarm_type.as_deref().unwrap_or("")),
+                            })
+                        })
+                        .collect();
+                    shared
+                        .lock()
+                        .unwrap()
+                        .events
+                        .entry(day)
+                        .or_default()
+                        .insert(key.clone(), events);
+                    repaint();
+                }
                 let _ = cam.logout().await;
             }
             let mut s = shared.lock().unwrap();
@@ -318,6 +392,7 @@ impl Playback {
         let mut s = self.shared.lock().unwrap();
         if let Some(d) = self.day {
             s.recordings.remove(&d);
+            s.events.remove(&d);
         }
         if let Some(m) = self.month {
             s.month_days.remove(&m);
@@ -438,7 +513,26 @@ impl Playback {
     }
 
     /// Transport controls. Returns nothing; changes state directly.
-    pub fn controls(&mut self, ui: &mut egui::Ui) {
+    /// Start of the nearest shown event before / after `pos` on these cameras (two
+    /// seconds early, so the event is seen from its beginning).
+    fn adjacent_event(&self, rows: &[(ChannelKey, String)], pos: i64, next: bool) -> Option<i64> {
+        let day = self.day?;
+        let s = self.shared.lock().unwrap();
+        let events = s.events.get(&day)?;
+        let starts = rows
+            .iter()
+            .filter_map(|(k, _)| events.get(k))
+            .flatten()
+            .filter(|e| self.show[e.kind.index()])
+            .map(|e| e.start - 2);
+        if next {
+            starts.filter(|&t| t > pos + 1).min()
+        } else {
+            starts.filter(|&t| t < pos - 3).max()
+        }
+    }
+
+    pub fn controls(&mut self, ui: &mut egui::Ui, rows: &[(ChannelKey, String)]) {
         ui.horizontal(|ui| {
             let pos = self.position();
             if ui
@@ -478,6 +572,38 @@ impl Playback {
                     d.year,
                     hms(pos)
                 ));
+            }
+            ui.separator();
+            for k in Kind::ALL {
+                let on = self.show[k.index()];
+                let text = egui::RichText::new(format!("■ {}", k.label())).color(if on {
+                    k.color()
+                } else {
+                    Color32::from_gray(90)
+                });
+                if ui
+                    .selectable_label(on, text)
+                    .on_hover_text("Show or hide these events")
+                    .clicked()
+                {
+                    self.show[k.index()] = !on;
+                }
+            }
+            if ui
+                .button("◀ Event")
+                .on_hover_text("Previous event on the cameras shown")
+                .clicked()
+                && let Some(t) = self.adjacent_event(rows, pos, false)
+            {
+                self.seek(t);
+            }
+            if ui
+                .button("Event ▶")
+                .on_hover_text("Next event on the cameras shown")
+                .clicked()
+                && let Some(t) = self.adjacent_event(rows, pos, true)
+            {
+                self.seek(t);
             }
             if let Some(n) = &self.notice {
                 ui.colored_label(Color32::from_rgb(255, 200, 120), n);
@@ -520,14 +646,13 @@ impl Playback {
     /// zooms around the pointer.
     pub fn timeline(&mut self, ui: &mut egui::Ui, rows: &[(ChannelKey, String)]) {
         let Some(day) = self.day else { return };
-        let recs = self
-            .shared
-            .lock()
-            .unwrap()
-            .recordings
-            .get(&day)
-            .cloned()
-            .unwrap_or_default();
+        let (recs, events) = {
+            let s = self.shared.lock().unwrap();
+            (
+                s.recordings.get(&day).cloned().unwrap_or_default(),
+                s.events.get(&day).cloned().unwrap_or_default(),
+            )
+        };
         let label_w = 110.0;
         let row_h = 16.0;
         let axis_h = 18.0;
@@ -583,7 +708,36 @@ impl Playback {
                     pos2(x_of(a).max(bar.min.x), y + 2.0),
                     pos2(x_of(b).min(bar.max.x).max(x_of(a) + 1.0), y + row_h - 2.0),
                 );
-                p.rect_filled(rect, 1.0, record_color(&r.record_types));
+                // Continuous recording is the background; events stand out on top.
+                p.rect_filled(
+                    rect,
+                    1.0,
+                    record_color(&r.record_types).gamma_multiply(0.45),
+                );
+            }
+            for k in Kind::ALL.iter().rev() {
+                if !self.show[k.index()] {
+                    continue;
+                }
+                for e in events
+                    .get(key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|e| e.kind == *k)
+                {
+                    let a = (e.start - day.start()) as f32;
+                    let b = (e.end - day.start()) as f32;
+                    if b < v0 || a > v0 + vlen {
+                        continue;
+                    }
+                    let x0 = x_of(a).max(bar.min.x);
+                    let x1 = x_of(b).min(bar.max.x).max(x0 + 2.0);
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(x0, y + 1.0), pos2(x1, y + row_h - 1.0)),
+                        1.0,
+                        k.color(),
+                    );
+                }
             }
         }
 

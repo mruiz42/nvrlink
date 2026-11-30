@@ -886,6 +886,31 @@ mod tests {
 		let x = BcXml::try_parse(reply.as_bytes()).unwrap();
 		let info = x.alarm_video_info.unwrap();
 		assert_eq!((info.file_handle, info.finished, info.list.items.len()), (5, 1, 0));
+
+		// Shape seen on an RLN16-410 with events.
+		let reply = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<alarmVideoInfo version="1.1">
+<channelId>1</channelId>
+<fileHandle>18</fileHandle>
+<bFinished>0</bFinished>
+<alarmVideoList>
+<alarmVideo>
+<fileName>0220261129125958</fileName>
+<alarmType>people</alarmType>
+<fileId></fileId>
+<startTime><year>2026</year><month>11</month><day>29</day><hour>13</hour><minute>30</minute><second>56</second></startTime>
+<endTime><year>2026</year><month>11</month><day>29</day><hour>13</hour><minute>31</minute><second>8</second></endTime>
+</alarmVideo>
+</alarmVideoList>
+</alarmVideoInfo>
+</body>"#;
+		let info = BcXml::try_parse(reply.as_bytes()).unwrap().alarm_video_info.unwrap();
+		assert_eq!(info.finished, 0);
+		let e = &info.list.items[0];
+		assert_eq!(e.alarm_type.as_deref(), Some("people"));
+		assert_eq!(e.start_time, Some(t(2026, 11, 29, 13, 30, 56)));
+		assert_eq!(e.file_name.as_deref(), Some("0220261129125958"));
 	}
 
 	#[test]
