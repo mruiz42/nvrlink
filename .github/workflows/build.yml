@@ -17,6 +17,18 @@ env:
   WIN_FFMPEG_DIR: ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0
 
 jobs:
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      # Fails on known vulnerabilities in Cargo.lock (unmaintained-crate notices only warn).
+      - name: Audit
+        run: cargo audit
+
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -116,16 +128,26 @@ jobs:
   release:
     name: draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [audit, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      # Signed build provenance: `gh attestation verify <file> --repo mruiz42/nvrlink`.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -123,10 +123,12 @@ impl UdpXml {
 		// ))?;
 		writer
 			.create_element("P2P")
-			.write_inner_content::<_, quick_xml::de::DeError>(|writer| {
-				writer.write_serializable("", &self)?;
-				Ok(())
-			})?;
+			.write_inner_content(|writer| {
+				writer
+					.write_serializable("", &self)
+					.map_err(std::io::Error::other)
+			})
+			.map_err(crate::bc::xml::xml_err)?;
 
 		Ok(w)
 	}

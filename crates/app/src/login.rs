@@ -58,6 +58,14 @@ impl Remembered {
     }
 }
 
+/// How to connect, from the command line: stream quality and whether to accept devices
+/// that won't encrypt.
+#[derive(Clone, Copy)]
+pub struct ConnectOpts {
+    pub stream: StreamKind,
+    pub allow_weak: bool,
+}
+
 /// A signed-in NVR or camera.
 #[derive(Clone)]
 pub struct Session {
@@ -67,6 +75,8 @@ pub struct Session {
     pub password: Arc<String>,
     pub channels: Vec<u8>,
     pub stream: StreamKind,
+    /// Shared by all of this session's connections (see `LoginGuard`).
+    pub guard: Arc<pipeline::LoginGuard>,
 }
 
 impl Session {
@@ -78,6 +88,7 @@ impl Session {
             password: self.password.clone(),
             channel,
             stream: self.stream,
+            guard: self.guard.clone(),
         }
     }
 
@@ -100,7 +111,7 @@ pub struct LoginForm {
     password: String,
     /// Empty = every channel the device reports.
     channels: String,
-    stream: StreamKind,
+    opts: ConnectOpts,
     remember: bool,
     error: Option<String>,
     notice: Option<String>,
@@ -126,7 +137,7 @@ pub enum LoginEvent {
 impl LoginForm {
     /// `r`: the last connection. If its saved password is still valid, the form signs in
     /// with it straight away; if it has expired, it is deleted.
-    pub fn new(mut r: Remembered, stream: StreamKind) -> Self {
+    pub fn new(mut r: Remembered, opts: ConnectOpts) -> Self {
         let mut notice = None;
         if r.saved_password && creds::expired(r.last_sign_in, creds::now_secs()) {
             r.forget_password();
@@ -140,7 +151,7 @@ impl LoginForm {
             user: r.user.clone(),
             password: String::new(),
             channels: r.channels.clone(),
-            stream,
+            opts,
             remember: r.saved_password || r.last_sign_in == 0,
             error: None,
             notice,
@@ -150,6 +161,13 @@ impl LoginForm {
             using_saved: false,
             auto,
         }
+    }
+
+    /// Show an error above the form (e.g. why the previous session ended).
+    pub fn with_error(mut self, e: impl Into<String>) -> Self {
+        self.error = Some(e.into());
+        self.auto = false;
+        self
     }
 
     /// The saved connection, with any password-state changes made by this form.
@@ -220,7 +238,7 @@ impl LoginForm {
         };
         let password = Arc::new(password);
         let user = self.user.trim().to_owned();
-        let stream = self.stream;
+        let opts = self.opts;
         let (tx, rx) = channel();
         self.pending = Some(rx);
         self.error = None;
@@ -231,7 +249,8 @@ impl LoginForm {
                 user,
                 password,
                 channels: channels.clone().unwrap_or_default(),
-                stream,
+                stream: opts.stream,
+                guard: pipeline::LoginGuard::new(opts.allow_weak),
             };
             let res = match pipeline::connect(&session.live_opts(0)).await {
                 Ok(cam) => {
@@ -395,7 +414,8 @@ impl LoginForm {
                 }
                 ui.add_space(12.0);
                 ui.weak(if self.remember {
-                    "The password is stored only in your system keychain."
+                    "The password is stored only in your system keychain, and deleted on \
+                     sign-out or after 14 days without a sign-in."
                 } else {
                     "The password is kept in memory only and never saved."
                 });
@@ -420,7 +440,15 @@ fn friendly_error(e: &anyhow::Error) -> (String, bool) {
                 .into(),
             false,
         )
-    } else if lower.contains("login failed") {
+    } else if e.downcast_ref::<pipeline::Unencrypted>().is_some() {
+        (
+            "This device didn't agree to an encrypted connection, so nvrlink stopped before \
+             sending your password. Old cameras on a trusted network can be allowed with \
+             --allow-unencrypted."
+                .into(),
+            false,
+        )
+    } else if e.downcast_ref::<pipeline::Rejected>().is_some() {
         (
             "Sign-in failed: wrong user or password. (Reolink devices lock the account for a \
              while after several wrong attempts.)"
@@ -429,5 +457,24 @@ fn friendly_error(e: &anyhow::Error) -> (String, bool) {
         )
     } else {
         (msg, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_real_rejection_forgets_the_password() {
+        let rejected = anyhow::Error::new(bc::Error::CameraLoginFail).context(pipeline::Rejected);
+        assert!(friendly_error(&rejected).1);
+        let dropped =
+            anyhow::Error::new(bc::Error::DroppedConnection).context("sign-in did not complete");
+        assert!(!friendly_error(&dropped).1);
+        let weak = anyhow::Error::new(bc::Error::WeakEncryption(bc::bc_protocol::Encryption::None))
+            .context(pipeline::Unencrypted);
+        let (msg, forget) = friendly_error(&weak);
+        assert!(!forget);
+        assert!(msg.contains("encrypted"));
     }
 }

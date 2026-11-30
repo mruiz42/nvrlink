@@ -8,7 +8,9 @@ use crate::bc_protocol::connection::mock::{reply_200_empty, MockConnection};
 impl BcCamera {
 	/// Logout from the camera
 	pub async fn logout(&self) -> Result<()> {
-		if self.logged_in.load(Ordering::Relaxed) {
+		// nvrlink patch: the logout message carries the plain password, so only send it
+		// inside an AES session. Otherwise just drop the connection.
+		if self.logged_in.load(Ordering::Relaxed) && self.encryption().is_strong() {
 			let credentials = self.get_credentials();
 			let connection = self.get_connection();
 			let msg_num = self.new_message_num();
@@ -76,6 +78,17 @@ mod tests {
 		let mock = MockConnection::new().build().await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		cam.logged_in.store(false, Ordering::Relaxed);
+		cam.logout().await.expect("logout should succeed");
+		assert!(!cam.logged_in.load(Ordering::Relaxed));
+	}
+
+	#[tokio::test]
+	async fn logout_skips_plaintext_password_without_aes() {
+		// nvrlink patch: with XOR "encryption" the password in the logout XML would be
+		// readable on the wire, so nothing is sent (the mock expects no message).
+		let mock = MockConnection::new().build().await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.encryption.store(0x01, Ordering::Relaxed);
 		cam.logout().await.expect("logout should succeed");
 		assert!(!cam.logged_in.load(Ordering::Relaxed));
 	}

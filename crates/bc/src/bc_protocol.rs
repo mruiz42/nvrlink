@@ -66,6 +66,41 @@ pub use stream::{StreamData, StreamKind, VideoStream};
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+/// The encryption a device agreed to at login (nvrlink patch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encryption {
+	/// Not logged in yet, or an unrecognised value.
+	Unknown,
+	/// Plain text.
+	None,
+	/// XOR with a fixed, public key: no real protection.
+	BcEncrypt,
+	/// AES on message bodies.
+	Aes,
+	/// AES on message bodies and media.
+	FullAes,
+}
+
+impl Encryption {
+	const UNKNOWN: u8 = 0xff;
+
+	/// From the low byte of the login reply's response code.
+	pub fn from_byte(b: u8) -> Self {
+		match b {
+			0x00 => Self::None,
+			0x01 => Self::BcEncrypt,
+			0x02 => Self::Aes,
+			0x12 => Self::FullAes,
+			_ => Self::Unknown,
+		}
+	}
+
+	/// AES of some kind: the password-derived key protects the session.
+	pub fn is_strong(self) -> bool {
+		matches!(self, Self::Aes | Self::FullAes)
+	}
+}
+
 #[derive(Clone, Copy)]
 enum ReadKind {
 	ReadOnly,
@@ -80,6 +115,9 @@ pub struct BcCamera {
 	channel_id: u8,
 	connection: Arc<BcConnection>,
 	logged_in: AtomicBool,
+	/// Encryption byte the device chose at login (0x00 none, 0x01 BCEncrypt, 0x02 AES,
+	/// 0x12 full AES); 0xff until a login has happened. nvrlink patch.
+	encryption: std::sync::atomic::AtomicU8,
 	message_num: AtomicU16,
 	// Reolink protocol requires plaintext credentials in the logout
 	// payload (see `logout.rs`). The Baichuan session encrypts the
@@ -444,6 +482,7 @@ impl BcCamera {
 			message_num: AtomicU16::new(rand::random::<u16>()),
 			channel_id: options.channel_id,
 			logged_in: AtomicBool::new(false),
+			encryption: std::sync::atomic::AtomicU8::new(Encryption::UNKNOWN),
 			credentials: Credentials::new(username, passwd),
 			abilities: Default::default(),
 		};
@@ -469,6 +508,11 @@ impl BcCamera {
 	// Certains commands like logout need the username and password
 	// this command will return
 	// This will only work after login
+	/// The encryption the device agreed to at the last login (nvrlink patch).
+	pub fn encryption(&self) -> Encryption {
+		Encryption::from_byte(self.encryption.load(std::sync::atomic::Ordering::Relaxed))
+	}
+
 	fn get_credentials(&self) -> &Credentials {
 		&self.credentials
 	}
@@ -555,6 +599,7 @@ impl BcCamera {
 			message_num: AtomicU16::new(0),
 			channel_id: 0,
 			logged_in: AtomicBool::new(true),
+			encryption: std::sync::atomic::AtomicU8::new(0x12),
 			credentials,
 			abilities: Default::default(),
 		}

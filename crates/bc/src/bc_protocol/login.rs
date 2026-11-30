@@ -51,6 +51,16 @@ impl BcCamera {
 	///
 	/// This should be called before most other commands
 	pub async fn login_with_maxenc(&self, max_encryption: MaxEncryption) -> Result<DeviceInfo> {
+		self.login_impl(max_encryption, false).await
+	}
+
+	/// Login, but give up with [`Error::WeakEncryption`] before sending the password hash
+	/// when the device does not agree to AES (nvrlink patch).
+	pub async fn login_require_aes(&self) -> Result<DeviceInfo> {
+		self.login_impl(MaxEncryption::Aes, true).await
+	}
+
+	async fn login_impl(&self, max_encryption: MaxEncryption, require_aes: bool) -> Result<DeviceInfo> {
 		let device_info;
 		// This { is here due to the connection and set_credentials both requiring a mutable borrow
 		{
@@ -120,6 +130,15 @@ impl BcCamera {
 			sub_login.send(legacy_login).await?;
 
 			let legacy_reply = sub_login.recv().await?;
+			if legacy_reply.meta.response_code >> 8 == 0xdd {
+				self.encryption.store(
+					(legacy_reply.meta.response_code & 0xff) as u8,
+					Ordering::Relaxed,
+				);
+			}
+			if require_aes && !self.encryption().is_strong() {
+				return Err(Error::WeakEncryption(self.encryption()));
+			}
 
 			let nonce;
 			match &legacy_reply.body {
@@ -289,6 +308,49 @@ mod tests {
 			let err = cam.login_with_maxenc(max_enc).await.expect_err("err");
 			assert!(matches!(err, Error::UnintelligibleReply { .. }));
 		}
+	}
+
+	/// nvrlink patch: a legacy reply choosing encryption byte `enc`.
+	fn reply_with_enc(req: &Bc, enc: u16) -> Bc {
+		let mut r = reply_200_xml(req, encryption_reply("abc123"));
+		r.meta.response_code = 0xdd00 | enc;
+		r
+	}
+
+	#[tokio::test]
+	async fn login_require_aes_refuses_weak_encryption_before_sending_hash() {
+		use crate::bc_protocol::{Credentials, Encryption};
+		for (byte, want) in [(0x00, Encryption::None), (0x01, Encryption::BcEncrypt)] {
+			// Only one LOGIN is expected: the modern login (with the hash) must not be sent.
+			let mock = MockConnection::new()
+				.expect_msg(MSG_ID_LOGIN)
+				.reply_with(move |req| reply_with_enc(req, byte))
+				.build()
+				.await;
+			let creds = Credentials::new("admin", Some("hunter2"));
+			let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
+			let err = cam.login_require_aes().await.expect_err("err");
+			assert!(matches!(err, Error::WeakEncryption(e) if e == want), "{err:?}");
+			assert_eq!(cam.encryption(), want);
+		}
+	}
+
+	#[tokio::test]
+	async fn login_records_aes_and_continues() {
+		use crate::bc_protocol::{connection::mock::reply_err_code, Credentials, Encryption};
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_with(|req| reply_with_enc(req, 0x12))
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_with(|req| reply_err_code(req, 401))
+			.build()
+			.await;
+		let creds = Credentials::new("admin", Some("hunter2"));
+		let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
+		// Got past the encryption check to the (rejected) password step.
+		let err = cam.login_require_aes().await.expect_err("err");
+		assert!(matches!(err, Error::CameraLoginFail), "{err:?}");
+		assert_eq!(cam.encryption(), Encryption::FullAes);
 	}
 
 	#[tokio::test]

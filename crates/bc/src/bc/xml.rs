@@ -276,10 +276,15 @@ impl BcXml {
 			.write_event(quick_xml::events::Event::Decl(
 				quick_xml::events::BytesDecl::new("1.0", Some("UTF-8"), None),
 			))
-			.map_err(quick_xml::de::DeError::from)?;
-		writer.write_serializable("body", &self)?;
+			.map_err(xml_err)?;
+		writer.write_serializable("body", &self).map_err(xml_err)?;
 		Ok(w)
 	}
+}
+
+/// nvrlink patch (quick-xml 0.42): writer and serializer errors are no longer `DeError`s.
+pub(crate) fn xml_err(e: impl std::fmt::Display) -> quick_xml::de::DeError {
+	quick_xml::de::DeError::Custom(e.to_string())
 }
 
 impl Extension {
@@ -295,8 +300,10 @@ impl Extension {
 			.write_event(quick_xml::events::Event::Decl(
 				quick_xml::events::BytesDecl::new("1.0", Some("UTF-8"), None),
 			))
-			.map_err(quick_xml::de::DeError::from)?;
-		writer.write_serializable("Extension", &self)?;
+			.map_err(xml_err)?;
+		writer
+			.write_serializable("Extension", &self)
+			.map_err(xml_err)?;
 		Ok(w)
 	}
 }
@@ -2769,8 +2776,10 @@ fn test_binary_deser() {
 #[test]
 fn test_enc3_extension() {
 	let _ = env_logger::builder().is_test(true).try_init();
+	// nvrlink: the upstream sample had a stray `\` in the version (`"1.0\"`), which
+	// quick-xml >= 0.41 rejects as an unknown XML version; devices send "1.0".
 	let sample = indoc!(
-		r#"<?xml version="1.0\" encoding="UTF-8" ?>
+		r#"<?xml version="1.0" encoding="UTF-8" ?>
         <Extension version="1.1">
         <encryptLen>1024</encryptLen>
         <binaryData>1</binaryData>

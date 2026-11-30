@@ -14,7 +14,7 @@ use video::HwMode;
 
 use crate::creds;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Preset};
-use crate::login::{self, LoginEvent, LoginForm, Remembered, Session};
+use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session};
 use crate::pipeline::{self, Repaint, ReplayOpts, Source, Tile, TileStatus};
 use crate::playback::{self, Playback};
 use crate::render::{VideoCallback, VideoRenderer};
@@ -113,6 +113,7 @@ pub struct Init {
     /// Show the sign-in screen first.
     pub login: Option<LoginForm>,
     pub arrange_opts: ArrangeOpts,
+    pub connect_opts: ConnectOpts,
     /// Switch to playback as soon as there are cameras.
     pub start_playback: bool,
     pub sidebar: bool,
@@ -189,6 +190,11 @@ pub struct App {
     /// Connection details to remember (no password); set after an in-app sign-in.
     remembered: Option<Remembered>,
     arrange_opts: ArrangeOpts,
+    connect_opts: ConnectOpts,
+    /// The guard of the signed-in session: tells when the device rejected the password.
+    guard: Option<Arc<crate::pipeline::LoginGuard>>,
+    /// Couldn't save the password to the keychain (shown in the toolbar until dismissed).
+    keychain_error: Option<String>,
     /// Ids keep growing across sessions so GPU textures never collide.
     next_id: u64,
     /// Playback state (kept while switching back to live, so its caches survive).
@@ -252,6 +258,13 @@ impl App {
             login: init.login,
             remembered: None,
             arrange_opts: init.arrange_opts,
+            connect_opts: init.connect_opts,
+            // Signed in from the command line: the channels carry the session's guard.
+            guard: init.channels.iter().find_map(|c| match &c.source {
+                Source::Live(o) => Some(o.guard.clone()),
+                _ => None,
+            }),
+            keychain_error: None,
             next_id,
             playback: None,
             playback_on: false,
@@ -279,6 +292,7 @@ impl App {
         self.channels = session_channels(&session, self.next_id);
         self.next_id += self.channels.len() as u64;
         self.storage_key = session_storage_key(&session);
+        self.guard = Some(session.guard.clone());
         let keys: Vec<ChannelKey> = self.channels.iter().map(|c| c.key.clone()).collect();
         self.arrangement = load_arrangement(storage, &self.storage_key, &keys, &self.arrange_opts);
         self.login = None;
@@ -286,6 +300,12 @@ impl App {
 
     /// Stop everything and go back to the sign-in screen.
     fn sign_out(&mut self) {
+        self.end_session(None);
+    }
+
+    /// Stop everything and show the sign-in screen, with `error` above it.
+    fn end_session(&mut self, error: Option<&str>) {
+        self.guard = None;
         self.stop_all();
         self.running.clear();
         self.has_video.clear();
@@ -306,7 +326,11 @@ impl App {
             r.forget_password();
         }
         let r = self.remembered.clone().unwrap_or_default();
-        self.login = Some(LoginForm::new(r, bc::bc_protocol::StreamKind::Sub));
+        let form = LoginForm::new(r, self.connect_opts);
+        self.login = Some(match error {
+            Some(e) => form.with_error(e),
+            None => form,
+        });
     }
 
     fn stop_all(&mut self) {
@@ -559,6 +583,15 @@ impl App {
                     ui.monospace(format!("↓ {}", bitrate(self.bandwidth.total)))
                         .on_hover_text("Incoming video and audio from the recorder, all streams");
                 }
+                if let Some(e) = &self.keychain_error {
+                    ui.separator();
+                    if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                        self.keychain_error = None;
+                    } else {
+                        ui.colored_label(Color32::from_rgb(255, 200, 120), "⚠ Password not saved")
+                            .on_hover_text(e);
+                    }
+                }
             });
         });
     }
@@ -744,6 +777,11 @@ impl App {
             if let Some(bps) = self.bandwidth.rates.get(key) {
                 info.push_str(&format!(" · {}", bitrate(*bps)));
             }
+            match s.encryption {
+                Some(e) if e.is_strong() => info.push_str(" · 🔒 AES"),
+                Some(_) => info.push_str(" · ⚠ NOT ENCRYPTED"),
+                None => {}
+            }
             shadow_text(
                 painter,
                 pos2(rect.min.x + 8.0, rect.max.y - 6.0),
@@ -899,7 +937,13 @@ impl eframe::App for App {
                         &session.password,
                     ) {
                         Ok(()) => remembered.saved_password = true,
-                        Err(e) => log::warn!("could not save the password to the keychain: {e}"),
+                        Err(e) => {
+                            log::warn!("could not save the password to the keychain: {e}");
+                            self.keychain_error = Some(format!(
+                                "Couldn't save the password to the system keychain ({e}); \
+                                 you'll be asked for it next time."
+                            ));
+                        }
                     }
                 } else {
                     creds::forget(&remembered.user, &remembered.host, remembered.port);
@@ -911,6 +955,14 @@ impl eframe::App for App {
                 // Keep password-state changes (expired / rejected) for the next save.
                 self.remembered = self.login.as_ref().map(|f| f.saved().clone());
             }
+            return;
+        }
+        // The device rejected the password (changed while signed in?): every connection has
+        // stopped trying, so go back to the sign-in screen.
+        if self.guard.as_ref().is_some_and(|g| g.rejected()) {
+            self.end_session(Some(
+                "The device rejected the password (was it changed?). Please sign in again.",
+            ));
             return;
         }
         if !ctx.egui_wants_keyboard_input() {

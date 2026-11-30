@@ -30,6 +30,13 @@ where
 // PAD_SIZE: Media packets use 8 byte padding
 const PAD_SIZE: u32 = 8;
 
+/// nvrlink patch: largest frame payload accepted. Sizes come from the device; without a
+/// cap a bad or hostile one could make the reader buffer up to 4 GiB waiting for a frame.
+/// A 4K I-frame is a few MB.
+pub const MAX_FRAME_PAYLOAD: u32 = 16 << 20;
+/// Largest extra header after the fixed frame header (seen: 0 or 8 bytes).
+const MAX_EXTRA_HEADER: u32 = 4096;
+
 impl BcMedia {
 	/// Parse a single [`BcMedia`] variant from the front of `buf`.
 	///
@@ -238,8 +245,14 @@ fn bcmedia_iframe(buf: &[u8]) -> IResult<&[u8], BcMediaIframe> {
 		"Video Type is unrecognised in IFrame",
 		verify(take4, |x| matches!(x, "H264" | "H265")),
 	)(buf)?;
-	let (buf, payload_size) = le_u32(buf)?;
-	let (buf, additional_header_size) = le_u32(buf)?;
+	let (buf, payload_size) = context(
+		"BcMedia frame payload too large",
+		verify(le_u32, |x| *x <= MAX_FRAME_PAYLOAD),
+	)(buf)?;
+	let (buf, additional_header_size) = context(
+		"BcMedia frame extra header too large",
+		verify(le_u32, |x| *x <= MAX_EXTRA_HEADER),
+	)(buf)?;
 	let (buf, microseconds) = le_u32(buf)?;
 	let (buf, _unknown_b) = le_u32(buf)?;
 	let (buf, time) = if additional_header_size >= 4 {
@@ -297,8 +310,14 @@ fn bcmedia_pframe(buf: &[u8]) -> IResult<&[u8], BcMediaPframe> {
 		"Video Type is unrecognised in PFrame",
 		verify(take4, |x| matches!(x, "H264" | "H265")),
 	)(buf)?;
-	let (buf, payload_size) = le_u32(buf)?;
-	let (buf, additional_header_size) = le_u32(buf)?;
+	let (buf, payload_size) = context(
+		"BcMedia frame payload too large",
+		verify(le_u32, |x| *x <= MAX_FRAME_PAYLOAD),
+	)(buf)?;
+	let (buf, additional_header_size) = context(
+		"BcMedia frame extra header too large",
+		verify(le_u32, |x| *x <= MAX_EXTRA_HEADER),
+	)(buf)?;
 	let (buf, microseconds) = le_u32(buf)?;
 	let (buf, _unknown_b) = le_u32(buf)?;
 	let (buf, _additional_header) = take(additional_header_size)(buf)?;
@@ -408,6 +427,33 @@ mod tests {
 		let _ = env_logger::Builder::from_env(Env::default().default_filter_or("info"))
 			.is_test(true)
 			.try_init();
+	}
+
+	#[test]
+	fn oversized_frame_is_rejected_not_buffered() {
+		// nvrlink patch: an I-frame header claiming a ~4 GiB payload must fail at once,
+		// not ask for more bytes forever.
+		let mut raw = Vec::new();
+		raw.extend_from_slice(&MAGIC_HEADER_BCMEDIA_IFRAME.to_le_bytes());
+		raw.extend_from_slice(b"H264");
+		raw.extend_from_slice(&0xffff_fff0u32.to_le_bytes()); // payload size
+		raw.extend_from_slice(&0u32.to_le_bytes()); // extra header
+		raw.extend_from_slice(&0u32.to_le_bytes()); // microseconds
+		raw.extend_from_slice(&0u32.to_le_bytes()); // unknown
+		let mut buf = BytesMut::from(&raw[..]);
+		let r = BcMedia::deserialize(&mut buf);
+		assert!(
+			!matches!(r, Ok(_) | Err(Error::NomIncomplete(_))),
+			"{r:?}"
+		);
+
+		// The same header with a sane size just waits for the payload.
+		raw[8..12].copy_from_slice(&1000u32.to_le_bytes());
+		let mut buf = BytesMut::from(&raw[..]);
+		assert!(matches!(
+			BcMedia::deserialize(&mut buf),
+			Err(Error::NomIncomplete(_))
+		));
 	}
 
 	#[test]

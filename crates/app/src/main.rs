@@ -41,6 +41,8 @@ OPTIONS:
     --page <N>               Start on this page (1-based)
     --fresh                  Ignore the saved arrangement
     --playback               Start in playback mode
+    --allow-unencrypted      Accept devices that refuse AES encryption (old firmware);
+                             video and commands then cross the network readable
     --test-drag <FROM>TO>    Developer aid: script a mouse drag 2.5 s after start
                              (FROM/TO: slot:N, cam:N or sidebar)
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
@@ -63,6 +65,7 @@ struct Args {
     page: Option<usize>,
     fresh: bool,
     playback: bool,
+    allow_unencrypted: bool,
     test_drag: Option<String>,
     screenshot: Option<PathBuf>,
     screenshot_after: f32,
@@ -94,6 +97,7 @@ fn parse_args() -> Result<Args> {
         page: None,
         fresh: false,
         playback: false,
+        allow_unencrypted: false,
         test_drag: None,
         screenshot: None,
         screenshot_after: 5.0,
@@ -131,6 +135,7 @@ fn parse_args() -> Result<Args> {
             "--page" => a.page = Some(val()?.parse::<usize>()?.max(1) - 1),
             "--fresh" => a.fresh = true,
             "--playback" => a.playback = true,
+            "--allow-unencrypted" => a.allow_unencrypted = true,
             "--test-drag" => a.test_drag = Some(val()?),
             "--screenshot" => a.screenshot = Some(PathBuf::from(val()?)),
             "--screenshot-after" => a.screenshot_after = val()?.parse()?,
@@ -191,6 +196,7 @@ fn main() -> Result<()> {
             password: Arc::new(pw),
             channels: args.channels.clone().unwrap_or_else(|| vec![0]),
             stream: args.stream,
+            guard: pipeline::LoginGuard::new(args.allow_unencrypted),
         }),
         _ => None,
     };
@@ -202,6 +208,10 @@ fn main() -> Result<()> {
         None => "arrangement:files".to_owned(),
     };
     let show_login = channels.is_empty();
+    let connect_opts = login::ConnectOpts {
+        stream: args.stream,
+        allow_weak: args.allow_unencrypted,
+    };
     let keys: Vec<String> = channels.iter().map(|c| c.key.clone()).collect();
     let arrange_opts = ArrangeOpts {
         fresh: args.fresh,
@@ -264,7 +274,7 @@ fn main() -> Result<()> {
                 if let Some(c) = &args.channels {
                     r.channels = c.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
                 }
-                login::LoginForm::new(r, args.stream)
+                login::LoginForm::new(r, connect_opts)
             });
             let sidebar = cc
                 .storage
@@ -277,6 +287,7 @@ fn main() -> Result<()> {
                 storage_key,
                 login,
                 arrange_opts,
+                connect_opts,
                 start_playback: args.playback,
                 sidebar,
                 hw: args.hw,

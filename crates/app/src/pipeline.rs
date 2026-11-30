@@ -35,6 +35,8 @@ pub struct TileStatus {
     pub fps: f32,
     /// Playback: device-local time (seconds, see `clock`) of the newest frame.
     pub pos: Option<i64>,
+    /// What the device agreed to at login.
+    pub encryption: Option<bc::bc_protocol::Encryption>,
 }
 
 /// State shared between a tile's pipeline threads and the UI.
@@ -101,6 +103,9 @@ impl Tile {
         s.state = state.into();
         s.error = None;
     }
+    fn set_encryption(&self, e: bc::bc_protocol::Encryption) {
+        self.status.lock().unwrap().encryption = Some(e);
+    }
     fn set_error(&self, err: impl Into<String>) {
         self.status.lock().unwrap().error = Some(err.into());
     }
@@ -114,6 +119,66 @@ pub struct LiveOpts {
     pub password: Arc<String>,
     pub channel: u8,
     pub stream: StreamKind,
+    /// Shared by every connection of one signed-in session.
+    pub guard: Arc<LoginGuard>,
+}
+
+/// Coordinates the logins of one session's many connections (one per tile and query).
+///
+/// Logins take turns, and once the device has rejected the password no connection tries
+/// again: Reolink devices lock the account after a few wrong attempts, and a dozen tiles
+/// reconnecting with a changed password would trigger that at once.
+pub struct LoginGuard {
+    turn: tokio::sync::Mutex<()>,
+    rejected: AtomicBool,
+    /// Accept devices that don't agree to AES (`--allow-unencrypted`).
+    pub allow_weak: bool,
+}
+
+impl LoginGuard {
+    pub fn new(allow_weak: bool) -> Arc<Self> {
+        Arc::new(Self {
+            turn: tokio::sync::Mutex::new(()),
+            rejected: AtomicBool::new(false),
+            allow_weak,
+        })
+    }
+    /// The device rejected the user name or password: sign in again.
+    pub fn rejected(&self) -> bool {
+        self.rejected.load(Ordering::Relaxed)
+    }
+}
+
+/// Error marker: the device rejected the user name or password.
+#[derive(Debug)]
+pub struct Rejected;
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the device rejected the user name or password")
+    }
+}
+
+impl std::error::Error for Rejected {}
+
+/// Error marker: the device would not use AES, so the session was abandoned.
+#[derive(Debug)]
+pub struct Unencrypted;
+
+impl std::fmt::Display for Unencrypted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "the device did not agree to an encrypted connection \
+             (use --allow-unencrypted for old cameras on a trusted network)",
+        )
+    }
+}
+
+impl std::error::Error for Unencrypted {}
+
+/// Whether `e` means "stop trying": the password was rejected or encryption refused.
+pub fn is_fatal(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<Rejected>().is_some() || e.downcast_ref::<Unencrypted>().is_some()
 }
 
 /// Playback of recordings from `from` (device-local seconds, see `clock`).
@@ -315,6 +380,9 @@ fn file_loop(
 }
 
 pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
+    if o.guard.rejected() {
+        return Err(Rejected.into());
+    }
     let opts = BcCameraOpt {
         name: format!("ch{}", o.channel),
         channel_id: o.channel,
@@ -334,11 +402,29 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
         .await
         .context("timed out connecting")?
         .context("could not connect")?;
-    tokio::time::timeout(Duration::from_secs(15), cam.login())
-        .await
-        .context("timed out logging in")?
-        .context("login failed")?;
-    Ok(cam)
+    // One login at a time, and none after a rejection (see `LoginGuard`).
+    let _turn = o.guard.turn.lock().await;
+    if o.guard.rejected() {
+        return Err(Rejected.into());
+    }
+    let login = tokio::time::timeout(Duration::from_secs(15), async {
+        if o.guard.allow_weak {
+            cam.login().await
+        } else {
+            cam.login_require_aes().await
+        }
+    })
+    .await
+    .context("timed out logging in")?;
+    match login {
+        Ok(_) => Ok(cam),
+        Err(e @ (bc::Error::AuthFailed | bc::Error::CameraLoginFail)) => {
+            o.guard.rejected.store(true, Ordering::Relaxed);
+            Err(anyhow::Error::new(e).context(Rejected))
+        }
+        Err(e @ bc::Error::WeakEncryption(_)) => Err(anyhow::Error::new(e).context(Unencrypted)),
+        Err(e) => Err(anyhow::Error::new(e).context("sign-in did not complete")),
+    }
 }
 
 async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
@@ -353,6 +439,10 @@ async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
                     backoff = Duration::from_secs(1);
                 }
                 tile.set_error("stream ended");
+            }
+            Err(e) if is_fatal(&e) => {
+                tile.set_error(format!("{e}"));
+                return;
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -378,6 +468,7 @@ enum Ended {
 
 async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ended> {
     let cam = connect(o).await?;
+    tile.set_encryption(cam.encryption());
     tile.set_state("starting stream…");
     let mut stream = cam
         .start_video(o.stream, 0, false)
@@ -433,6 +524,7 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
     match run_replay(&tile, &tx, &opts).await {
         Ok(()) if tile.stopped() => {}
         Ok(()) => tile.set_state("no more recordings"),
+        Err(e) if is_fatal(&e) => tile.set_error(format!("{e}")),
         Err(e) => {
             let msg = format!("{e:#}");
             if msg.contains("400") || msg.contains("End of Stream") {
@@ -465,6 +557,7 @@ async fn send_paced(tile: &Tile, tx: &SyncSender<Au>, mut au: Au) -> bool {
 async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts) -> Result<()> {
     use crate::clock::{Day, from_xml, to_xml};
     let cam = connect(&o.live).await?;
+    tile.set_encryption(cam.encryption());
     if tile.stopped() {
         return Ok(());
     }
@@ -572,4 +665,62 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts) -> Result<
         at = end.max(at + 1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts(guard: Arc<LoginGuard>) -> LiveOpts {
+        LiveOpts {
+            // TEST-NET-1: nothing answers here.
+            host: "192.0.2.1".parse().unwrap(),
+            port: 9,
+            user: "admin".into(),
+            password: Arc::new("not-a-real-password".into()),
+            channel: 0,
+            stream: StreamKind::Sub,
+            guard,
+        }
+    }
+
+    #[tokio::test]
+    async fn no_connection_after_a_rejection() {
+        let guard = LoginGuard::new(false);
+        guard.rejected.store(true, Ordering::Relaxed);
+        let e = tokio::time::timeout(Duration::from_secs(1), connect(&opts(guard)))
+            .await
+            .expect("must not try the network")
+            .err()
+            .expect("must fail");
+        assert!(e.downcast_ref::<Rejected>().is_some());
+        assert!(is_fatal(&e));
+    }
+
+    #[tokio::test]
+    async fn live_tile_gives_up_after_a_rejection() {
+        let guard = LoginGuard::new(false);
+        guard.rejected.store(true, Ordering::Relaxed);
+        let tile = Tile::new(1, "test".into());
+        let (tx, _rx) = sync_channel(1);
+        // Returns at once instead of retrying with backoff.
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            live_loop(tile.clone(), tx, opts(guard)),
+        )
+        .await
+        .expect("live_loop must stop after a rejection");
+        assert!(tile.status().error.unwrap().contains("rejected"));
+    }
+
+    #[test]
+    fn fatal_errors() {
+        let weak = anyhow::Error::new(bc::Error::WeakEncryption(
+            bc::bc_protocol::Encryption::BcEncrypt,
+        ))
+        .context(Unencrypted);
+        assert!(is_fatal(&weak));
+        let other = anyhow::anyhow!("connection reset").context("sign-in did not complete");
+        assert!(!is_fatal(&other));
+    }
 }

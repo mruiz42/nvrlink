@@ -128,6 +128,11 @@ pub enum Error {
 	#[error("Credential error")]
 	AuthFailed,
 
+	/// nvrlink patch: the device chose an encryption weaker than AES and the caller
+	/// required AES. Login was abandoned before the password hash was sent.
+	#[error("the device did not agree to encryption ({0:?})")]
+	WeakEncryption(super::Encryption),
+
 	/// Raised when the given camera url could not be resolved
 	#[error("Failed to translate camera address")]
 	AddrResolutionError,

@@ -12,8 +12,9 @@ little CPU.
 > by Reolink. "Reolink" is a trademark of its owner and is used only to describe
 > compatibility.
 
-## Features (v0.1.0)
+## Features (v0.2.0)
 
+- **Sign in from the window.** Optionally remember the password in your system keychain.
 - **Live grid** of every channel on an NVR (or a single camera).
 - **Hardware decoding:** VA-API on Linux, VideoToolbox on macOS, D3D11VA on Windows, with
   automatic software fallback. Each tile shows which one it's using.
@@ -25,8 +26,14 @@ little CPU.
 - **Only what's on screen streams**, so flipping pages doesn't overload the recorder.
 - **Remembers your layout** for each NVR.
 - **Reconnects automatically**, and recognises empty NVR channels.
+- **Playback of recordings:** a calendar, a timeline per camera, every camera playing in
+  sync, speeds up to 8×.
+- **Motion and AI events** (person, vehicle, animal, motion) on the timeline, with
+  filters and next / previous event.
+- **Incoming bandwidth** for the whole recorder and for each camera.
+- **Encrypted connections only** by default (🔒 on every tile).
 
-Not there yet: PTZ, audio, playback of recordings, and device settings. See
+Not there yet: audio, PTZ, clip export, alerts and a settings page. See
 [Roadmap](#roadmap).
 
 ## Install
@@ -38,9 +45,9 @@ Download the archive for your system from the
 ### Linux (x86-64)
 
 ```bash
-tar xzf nvrlink-0.1.0-linux-x86_64.tar.gz
-cd nvrlink-0.1.0-linux-x86_64
-./nvrlink --help
+tar xzf nvrlink-0.2.0-linux-x86_64.tar.gz
+cd nvrlink-0.2.0-linux-x86_64
+./nvrlink
 ```
 
 The FFmpeg libraries it needs are bundled in `lib/`. For hardware decoding you need
@@ -53,63 +60,104 @@ Without them nvrlink falls back to software decoding.
 
 ### macOS (Apple Silicon)
 
-Unzip `nvrlink-0.1.0-macos-arm64.zip`. The app isn't notarised, so clear the download
-quarantine once, then start it from Terminal (v0.1.0 is configured by command-line options):
+Unzip `nvrlink-0.2.0-macos-arm64.zip`. The app isn't notarised, so clear the download
+quarantine once, then open it as usual:
 
 ```bash
 xattr -dr com.apple.quarantine nvrlink.app
-./nvrlink.app/Contents/MacOS/nvrlink --help
+open nvrlink.app
 ```
 
 ### Windows (x86-64)
 
-Unzip `nvrlink-0.1.0-windows-x86_64.zip`, keep the DLLs next to `nvrlink.exe`, and run it
-from a terminal:
+Unzip `nvrlink-0.2.0-windows-x86_64.zip`, keep the DLLs next to `nvrlink.exe`, and
+double-click `nvrlink.exe`. Windows SmartScreen may warn about an unsigned app the first
+time.
 
-```powershell
-.\nvrlink.exe --help
+### Checking a download
+
+Each archive has a `.sha256` file and signed build provenance from GitHub Actions:
+
+```bash
+gh attestation verify nvrlink-0.2.0-linux-x86_64.tar.gz --repo mruiz42/nvrlink
 ```
 
 ## Usage
 
+Start `nvrlink` and sign in with your NVR's (or camera's) address, user and password. Leave
+**Channels** empty to show every channel. Tick **Remember password** to skip this next
+time.
+
+**Live view:**
+- Pick a layout from the toolbar.
+- Drag tiles to rearrange them, or drag a camera from the sidebar onto a tile.
+- Drop a tile on the sidebar, or right-click it, to remove it from the grid.
+- **←** / **→** change page.
+
+**Playback:** press **⟲ Playback** in the toolbar.
+- Pick a day in the calendar (days with footage are marked). Every camera on screen
+  plays that day in sync.
+- Click or drag on the timeline to jump; scroll over it to zoom.
+- ⏪ / ⏩ skip 30 s; 1× to 8× set the speed.
+- Coloured marks are events: red for a person, purple for a vehicle, orange for an animal,
+  yellow for motion. The ■ buttons show or hide each kind, and ◀ Event / Event ▶ jump to
+  the previous or next one.
+- **● Live** goes back to live view.
+
+### Command-line options
+
+All optional. They fill in the sign-in form, or set how nvrlink starts.
+
 ```bash
-# All channels 1–8 of an NVR (channels are numbered from 0)
 nvrlink --host 192.0.2.10 --user admin --channels 0-7
-
-# A single camera, full-resolution main stream
-nvrlink --host 192.0.2.20 --user admin --stream main
+nvrlink --host 192.0.2.20 --stream main --playback
 ```
-
-nvrlink asks for the password when it starts. You can also set it in the `NVRLINK_PASSWORD`
-environment variable.
 
 | Option | Meaning |
 |---|---|
 | `--host <IP>` | NVR or camera address |
 | `--port <PORT>` | Native port (default `9000`) |
 | `--user <USER>` | Username (default `admin`) |
-| `--channels <LIST>` | Channels to offer, e.g. `0,2,5` or `0-7` (default `0`) |
+| `--channels <LIST>` | Channels to offer, e.g. `0,2,5` or `0-7` (default: all) |
 | `--stream sub\|main` | Stream quality for the grid (default `sub`) |
+| `--playback` | Start in playback |
 | `--layout <PRESET>` | Start with a layout: `1 4 6 8 9 10 13 16 25` |
 | `--page <N>` | Start on page N |
 | `--fresh` | Ignore the saved layout |
 | `--hw auto\|off` | Hardware decoding on or off (default `auto`) |
+| `--allow-unencrypted` | Accept devices that won't use AES (old firmware; see below) |
 
-**In the window:**
-- Pick a layout from the toolbar.
-- Drag tiles to rearrange them, or drag a camera from the sidebar onto a tile.
-- Drop a tile on the sidebar, or right-click it, to remove it from the grid.
-- **←** / **→** change page.
+For scripts, `NVRLINK_PASSWORD` together with `--host` signs in without the window
+prompt.
 
 ## Privacy and security
 
-- Your password is kept only in memory while nvrlink runs. It's never written to disk or
-  logged.
-- nvrlink connects only to the address you give it. It has no telemetry and makes no
+- **Your password:**
+  - It's never logged or written to nvrlink's own files.
+  - If you tick **Remember password**, it's stored in your operating system's keychain
+    (Keychain on macOS, Credential Manager on Windows, Secret Service on Linux), and
+    nowhere else.
+  - The keychain entry is deleted when you sign out, when the device rejects it, or the
+    next time nvrlink starts after 14 days without a sign-in.
+- **Wrong passwords:** if the device rejects the password, nvrlink stops every connection
+  and asks again, instead of retrying. Reolink devices lock the account after a few wrong
+  attempts.
+- **Encryption:** nvrlink only uses connections the device encrypts with AES. If a device
+  won't, nvrlink stops before sending anything derived from your password.
+  `--allow-unencrypted` lifts that for old cameras. Use it only on a network you trust,
+  because video and commands then travel readable.
+- **Use a strong, unique password.** The protocol's login can be brute-forced offline by
+  someone who records it on your network. Keep port 9000 off the internet: use a trusted
+  LAN or a VPN.
+- **Saved settings:** nvrlink keeps the address, user name, channel list and layout in
+  your OS's app-data folder.
+- **No telemetry:** nvrlink connects only to the address you give it and makes no
   internet connections.
-- The saved layout (camera addresses and their order) lives in your OS's app-data folder.
-- The native protocol isn't fully encrypted on every firmware version. Use nvrlink on a
-  trusted network, or over a VPN, rather than exposing port 9000 to the internet.
+- **Logs:**
+  - `RUST_LOG=trace` logs contain protocol data, including login hashes, so don't post
+    them publicly.
+  - `NVRLINK_PASSWORD` is visible to other programs running as your user, so prefer the
+    sign-in window.
 
 ## Building from source
 
@@ -129,11 +177,16 @@ lists the channels and records a few seconds from each, which helps with bug rep
 
 ## Roadmap
 
-- Single-camera view with PTZ, digital zoom and snapshots
-- Live audio and two-way talk
-- Motion and AI event list
-- Adding devices in the app, with passwords in the OS keychain
-- Playback of recordings
+- **0.3.0:**
+  - alerts
+  - an event list you can click through
+  - a settings page (stream quality, tile info, sign out)
+  - a cleaner interface
+- **Later:**
+  - live and playback audio
+  - single-camera view with PTZ, digital zoom and snapshots
+  - clip export
+  - two-way talk
 
 ## License
 
