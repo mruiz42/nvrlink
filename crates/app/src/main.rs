@@ -295,6 +295,10 @@ fn main() -> Result<()> {
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, "sidebar"))
                 .unwrap_or(true);
+            let panel_open = cc
+                .storage
+                .and_then(|s| eframe::get_value::<bool>(s, "panel"))
+                .unwrap_or(true);
             let settings: settings::Settings = cc
                 .storage
                 .and_then(|s| eframe::get_value(s, settings::STORAGE_KEY))
@@ -309,6 +313,7 @@ fn main() -> Result<()> {
                 connect_opts,
                 start_playback: args.playback,
                 sidebar,
+                panel_open,
                 settings,
                 open_settings: args.open_settings,
                 stream_override: args.stream,

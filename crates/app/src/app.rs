@@ -128,6 +128,7 @@ pub struct Init {
     /// Switch to playback as soon as there are cameras.
     pub start_playback: bool,
     pub sidebar: bool,
+    pub panel_open: bool,
     pub settings: Settings,
     /// `--open-settings`: start on this Settings section.
     pub open_settings: Option<settings_ui::Section>,
@@ -193,6 +194,8 @@ pub struct App {
     arrangement: Arrangement,
     storage_key: String,
     sidebar: bool,
+    /// The right-hand panel: alerts in live view, the event list in playback.
+    panel_open: bool,
     /// Camera names and models arriving from the device (channel → name, model).
     names: Option<NamesInbox>,
     settings: Settings,
@@ -301,6 +304,7 @@ impl App {
             storage_key: init.storage_key,
             sidebar: init.sidebar,
             names: None,
+            panel_open: init.panel_open,
             settings: init.settings,
             settings_open: init.open_settings.is_some(),
             settings_section: init.open_settings.unwrap_or_default(),
@@ -518,6 +522,16 @@ impl App {
 
     fn channel(&self, key: &str) -> Option<&Channel> {
         self.channels.iter().find(|c| c.key == key)
+    }
+
+    /// Cameras on the current page, as (key, name).
+    fn visible_rows(&self) -> Vec<(ChannelKey, String)> {
+        self.arrangement
+            .visible()
+            .into_iter()
+            .flatten()
+            .filter_map(|k| self.channel(&k).map(|c| (k.clone(), c.name.clone())))
+            .collect()
     }
 
     fn status(&self, key: &str) -> Option<TileStatus> {
@@ -756,6 +770,17 @@ impl App {
                     .clicked()
                 {
                     self.settings_open = !self.settings_open;
+                }
+                if ui
+                    .selectable_label(self.panel_open, egui::RichText::new("🔔").size(15.0))
+                    .on_hover_text(if self.playback_on {
+                        "Event list"
+                    } else {
+                        "Alerts"
+                    })
+                    .clicked()
+                {
+                    self.panel_open = !self.panel_open;
                 }
                 let playing = self
                     .running
@@ -1190,14 +1215,25 @@ impl eframe::App for App {
             return;
         }
         if !ctx.egui_wants_keyboard_input() {
-            ctx.input(|i| {
+            let (up, down) = ctx.input(|i| {
                 if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
                     self.arrangement.next_page();
                 }
                 if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp) {
                     self.arrangement.prev_page();
                 }
+                (
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::ArrowDown),
+                )
             });
+            // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
+            if self.playback_on && (up || down) {
+                let rows = self.visible_rows();
+                if let Some(pb) = &mut self.playback {
+                    pb.step_event(&rows, up);
+                }
+            }
         }
 
         if self.start_playback && !self.cameras().is_empty() {
@@ -1218,13 +1254,7 @@ impl eframe::App for App {
         }
         if self.playback_on {
             let cams = self.cameras();
-            let rows: Vec<(ChannelKey, String)> = self
-                .arrangement
-                .visible()
-                .into_iter()
-                .flatten()
-                .filter_map(|k| self.channel(&k).map(|c| (k.clone(), c.name.clone())))
-                .collect();
+            let rows = self.visible_rows();
             if let Some(pb) = &mut self.playback {
                 pb.update(&cams, self.rt.handle(), &self.repaint);
                 egui::Panel::bottom("timeline").show(ui, |ui| {
@@ -1241,6 +1271,21 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(200.0)
                 .show(ui, |ui| self.sidebar(ui, &mut actions));
+        }
+        if self.panel_open {
+            let rows = self.visible_rows();
+            egui::Panel::right("events")
+                .resizable(true)
+                .default_size(260.0)
+                .show(ui, |ui| match (&mut self.playback, self.playback_on) {
+                    (Some(pb), true) => pb.event_list(ui, &rows),
+                    _ => {
+                        ui.add_space(6.0);
+                        ui.strong("Alerts");
+                        ui.add_space(4.0);
+                        ui.weak("Nothing detected since nvrlink started.");
+                    }
+                });
         }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))
@@ -1335,6 +1380,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, &self.storage_key, &self.arrangement);
         eframe::set_value(storage, "sidebar", &self.sidebar);
+        eframe::set_value(storage, "panel", &self.panel_open);
         eframe::set_value(storage, crate::settings::STORAGE_KEY, &self.settings);
         if let Some(r) = &self.remembered {
             eframe::set_value(storage, login::STORAGE_KEY, r);

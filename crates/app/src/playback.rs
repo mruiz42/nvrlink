@@ -44,7 +44,7 @@ impl Kind {
             _ => Kind::Motion,
         }
     }
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Kind::Motion => "Motion",
             Kind::Person => "Person",
@@ -52,7 +52,7 @@ impl Kind {
             Kind::Animal => "Animal",
         }
     }
-    fn color(self) -> Color32 {
+    pub fn color(self) -> Color32 {
         match self {
             Kind::Person => Color32::from_rgb(235, 85, 75),
             Kind::Vehicle => Color32::from_rgb(185, 115, 235),
@@ -118,6 +118,62 @@ pub struct Playback {
     pub notice: Option<String>,
     /// Which event kinds are shown (indexed by `Kind as usize`).
     show: [bool; 4],
+    /// The event picked in the list or on the timeline: (camera, start).
+    selected: Option<(ChannelKey, i64)>,
+    /// Scroll the event list to the selection on the next frame.
+    scroll_to_selected: bool,
+}
+
+/// One row of the event list: an event on a camera (overlapping events of the same kind
+/// on the same camera merged).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub key: ChannelKey,
+    pub camera: String,
+    pub start: i64,
+    pub end: i64,
+    pub kind: Kind,
+}
+
+/// Events of the shown kinds on the given cameras (key, name), newest first. Events of the
+/// same kind on the same camera that overlap or are at most `MERGE_GAP` seconds apart
+/// become one item.
+pub fn list_items(
+    rows: &[(ChannelKey, String)],
+    events: &HashMap<ChannelKey, Vec<Event>>,
+    show: &[bool; 4],
+) -> Vec<Item> {
+    const MERGE_GAP: i64 = 2;
+    let mut out = Vec::new();
+    for (key, camera) in rows {
+        let Some(evs) = events.get(key) else { continue };
+        for kind in Kind::ALL {
+            if !show[kind.index()] {
+                continue;
+            }
+            let mut these: Vec<&Event> = evs.iter().filter(|e| e.kind == kind).collect();
+            these.sort_by_key(|e| e.start);
+            let mut cur: Option<Item> = None;
+            for e in these {
+                match &mut cur {
+                    Some(c) if e.start <= c.end + MERGE_GAP => c.end = c.end.max(e.end),
+                    _ => {
+                        out.extend(cur.take());
+                        cur = Some(Item {
+                            key: key.clone(),
+                            camera: camera.clone(),
+                            start: e.start,
+                            end: e.end.max(e.start),
+                            kind,
+                        });
+                    }
+                }
+            }
+            out.extend(cur);
+        }
+    }
+    out.sort_by(|a, b| b.start.cmp(&a.start).then_with(|| a.camera.cmp(&b.camera)));
+    out
 }
 
 /// The camera list the background queries need: key and how to connect.
@@ -141,6 +197,8 @@ impl Playback {
             pending_day: None,
             notice: None,
             show: [true; 4],
+            selected: None,
+            scroll_to_selected: false,
         };
         // Learn the device's clock first: it decides what "today" is.
         if let Some((_, opts)) = cams.first() {
@@ -512,23 +570,160 @@ impl Playback {
             .min()
     }
 
-    /// Transport controls. Returns nothing; changes state directly.
-    /// Start of the nearest shown event before / after `pos` on these cameras (two
-    /// seconds early, so the event is seen from its beginning).
-    fn adjacent_event(&self, rows: &[(ChannelKey, String)], pos: i64, next: bool) -> Option<i64> {
-        let day = self.day?;
+    /// The event list for these cameras on the selected day (see [`list_items`]).
+    pub fn items(&self, rows: &[(ChannelKey, String)]) -> Vec<Item> {
+        let Some(day) = self.day else {
+            return vec![];
+        };
         let s = self.shared.lock().unwrap();
-        let events = s.events.get(&day)?;
-        let starts = rows
+        s.events
+            .get(&day)
+            .map(|ev| list_items(rows, ev, &self.show))
+            .unwrap_or_default()
+    }
+
+    /// Play `item` from just before it starts, and mark it selected.
+    pub fn select(&mut self, item: &Item) {
+        self.selected = Some((item.key.clone(), item.start));
+        self.scroll_to_selected = true;
+        self.seek(item.start - 2);
+    }
+
+    fn is_selected(&self, item: &Item) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|(k, t)| *k == item.key && *t == item.start)
+    }
+
+    /// Step to the next event in time (`later`) or the previous one: from the selected
+    /// event if there is one, otherwise from the playhead.
+    pub fn step_event(&mut self, rows: &[(ChannelKey, String)], later: bool) {
+        let items = self.items(rows); // newest first
+        if items.is_empty() {
+            self.notice = Some("No events on the cameras shown".into());
+            return;
+        }
+        let target = match items.iter().position(|i| self.is_selected(i)) {
+            // Newest first: later in time is up the list.
+            Some(i) if later => i.checked_sub(1),
+            Some(i) => (i + 1 < items.len()).then_some(i + 1),
+            None => {
+                let pos = self.position();
+                if later {
+                    items.iter().rposition(|i| i.start - 2 > pos + 1)
+                } else {
+                    items.iter().position(|i| i.start - 2 < pos - 3)
+                }
+            }
+        };
+        match target {
+            Some(t) => {
+                let item = items[t].clone();
+                self.select(&item);
+            }
+            None => {
+                self.notice = Some(if later {
+                    "No later events".into()
+                } else {
+                    "No earlier events".into()
+                });
+            }
+        }
+    }
+
+    /// The right-hand event list: filters, then one row per event, newest first. Click a
+    /// row to play it; the selected row (or the one playing) is highlighted.
+    pub fn event_list(&mut self, ui: &mut egui::Ui, rows: &[(ChannelKey, String)]) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.strong("Events");
+            if let Some(d) = self.day {
+                ui.weak(format!("{} {}", d.day, &MONTHS[d.month as usize - 1][..3]));
+            }
+            if self.busy() {
+                ui.spinner();
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for k in [Kind::Person, Kind::Vehicle, Kind::Animal, Kind::Motion] {
+                let on = self.show[k.index()];
+                let text = egui::RichText::new(format!("■ {}", k.label())).color(if on {
+                    k.color()
+                } else {
+                    Color32::from_gray(90)
+                });
+                if ui
+                    .selectable_label(on, text)
+                    .on_hover_text("Show or hide these events")
+                    .clicked()
+                {
+                    self.show[k.index()] = !on;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        let items = self.items(rows);
+        ui.weak(match items.len() {
+            0 if self.busy() => "Loading events…".to_owned(),
+            0 => "No events on the cameras shown".to_owned(),
+            1 => "1 event · ↑/↓ to step".to_owned(),
+            n => format!("{n} events · ↑/↓ to step"),
+        });
+        ui.separator();
+        let pos = self.position();
+        let playing = items
             .iter()
-            .filter_map(|(k, _)| events.get(k))
-            .flatten()
-            .filter(|e| self.show[e.kind.index()])
-            .map(|e| e.start - 2);
-        if next {
-            starts.filter(|&t| t > pos + 1).min()
-        } else {
-            starts.filter(|&t| t < pos - 3).max()
+            .position(|i| (i.start - 2..=i.end.max(i.start + 3)).contains(&pos));
+        let current = items.iter().position(|i| self.is_selected(i)).or(playing);
+        let scroll = std::mem::take(&mut self.scroll_to_selected);
+        let row_h = 36.0;
+        let mut clicked = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, items.len(), |ui, range| {
+                for i in range {
+                    let it = &items[i];
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                    let p = ui.painter();
+                    let selected = current == Some(i);
+                    if selected {
+                        p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.35));
+                    } else if resp.hovered() {
+                        p.rect_filled(rect, 4.0, Color32::from_white_alpha(12));
+                    }
+                    p.rect_filled(
+                        Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(4.0, row_h - 12.0)),
+                        2.0,
+                        it.kind.color(),
+                    );
+                    p.text(
+                        rect.min + vec2(16.0, 4.0),
+                        Align2::LEFT_TOP,
+                        format!("{}  {}", hms(it.start), it.kind.label()),
+                        FontId::proportional(13.0),
+                        Color32::from_gray(225),
+                    );
+                    let dur = (it.end - it.start).max(1);
+                    p.text(
+                        rect.min + vec2(16.0, 20.0),
+                        Align2::LEFT_TOP,
+                        format!("{} · {}", it.camera, duration(dur)),
+                        FontId::proportional(11.5),
+                        Color32::from_gray(150),
+                    );
+                    if resp.clicked() {
+                        clicked = Some(it.clone());
+                    }
+                    if selected && scroll {
+                        resp.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    resp.on_hover_cursor(CursorIcon::PointingHand);
+                }
+            });
+        if let Some(it) = clicked {
+            self.select(&it);
         }
     }
 
@@ -574,36 +769,19 @@ impl Playback {
                 ));
             }
             ui.separator();
-            for k in Kind::ALL {
-                let on = self.show[k.index()];
-                let text = egui::RichText::new(format!("■ {}", k.label())).color(if on {
-                    k.color()
-                } else {
-                    Color32::from_gray(90)
-                });
-                if ui
-                    .selectable_label(on, text)
-                    .on_hover_text("Show or hide these events")
-                    .clicked()
-                {
-                    self.show[k.index()] = !on;
-                }
-            }
             if ui
                 .button("◀ Event")
-                .on_hover_text("Previous event on the cameras shown")
+                .on_hover_text("Previous event on the cameras shown (↓)")
                 .clicked()
-                && let Some(t) = self.adjacent_event(rows, pos, false)
             {
-                self.seek(t);
+                self.step_event(rows, false);
             }
             if ui
                 .button("Event ▶")
-                .on_hover_text("Next event on the cameras shown")
+                .on_hover_text("Next event on the cameras shown (↑)")
                 .clicked()
-                && let Some(t) = self.adjacent_event(rows, pos, true)
             {
-                self.seek(t);
+                self.step_event(rows, true);
             }
             if let Some(n) = &self.notice {
                 ui.colored_label(Color32::from_rgb(255, 200, 120), n);
@@ -715,31 +893,55 @@ impl Playback {
                     record_color(&r.record_types).gamma_multiply(0.45),
                 );
             }
-            for k in Kind::ALL.iter().rev() {
-                if !self.show[k.index()] {
-                    continue;
-                }
-                for e in events
-                    .get(key)
-                    .into_iter()
-                    .flatten()
-                    .filter(|e| e.kind == *k)
-                {
-                    let a = (e.start - day.start()) as f32;
-                    let b = (e.end - day.start()) as f32;
-                    if b < v0 || a > v0 + vlen {
-                        continue;
-                    }
-                    let x0 = x_of(a).max(bar.min.x);
-                    let x1 = x_of(b).min(bar.max.x).max(x0 + 2.0);
-                    p.rect_filled(
-                        Rect::from_min_max(pos2(x0, y + 1.0), pos2(x1, y + row_h - 1.0)),
-                        1.0,
-                        k.color(),
-                    );
-                }
-            }
         }
+
+        // Events (merged as in the list), most important kinds drawn last (on top).
+        let items = list_items(rows, &events, &self.show);
+        let mut hits: Vec<(Rect, &Item)> = Vec::new();
+        let order = |k: Kind| match k {
+            Kind::Motion => 0,
+            Kind::Animal => 1,
+            Kind::Vehicle => 2,
+            Kind::Person => 3,
+        };
+        let mut drawn: Vec<&Item> = items.iter().collect();
+        drawn.sort_by_key(|i| order(i.kind));
+        for it in drawn {
+            let Some(row) = rows.iter().position(|(k, _)| *k == it.key) else {
+                continue;
+            };
+            let y = bar.min.y + axis_h + row_h * row as f32;
+            let a = (it.start - day.start()) as f32;
+            let b = (it.end - day.start()) as f32;
+            if b < v0 || a > v0 + vlen {
+                continue;
+            }
+            let x0 = x_of(a).max(bar.min.x);
+            let x1 = x_of(b).min(bar.max.x).max(x0 + 2.0);
+            let r = Rect::from_min_max(pos2(x0, y + 1.0), pos2(x1, y + row_h - 1.0));
+            p.rect_filled(r, 1.0, it.kind.color());
+            if self.is_selected(it) {
+                p.rect_stroke(
+                    r.expand(1.5),
+                    2.0,
+                    Stroke::new(1.5, Color32::WHITE),
+                    StrokeKind::Outside,
+                );
+            }
+            hits.push((r, it));
+        }
+        // The event under the pointer (a few pixels of slack for thin marks).
+        let hit_at = |pt: egui::Pos2| {
+            hits.iter()
+                .rev()
+                .find(|(r, _)| r.expand2(vec2(3.0, 0.0)).contains(pt))
+                .map(|(_, it)| (*it).clone())
+        };
+        let hovered_event = resp.hover_pos().and_then(hit_at);
+        let clicked_event = resp
+            .clicked()
+            .then(|| resp.interact_pointer_pos().and_then(hit_at))
+            .flatten();
 
         // Playhead.
         let pos = (self.position() - day.start()) as f32;
@@ -773,10 +975,23 @@ impl Playback {
                 self.zoom((-scroll / 200.0).exp(), Some(t));
             }
         }
-        if (resp.clicked() || resp.drag_stopped())
+        if let Some(it) = &hovered_event {
+            resp.clone().on_hover_text_at_pointer(format!(
+                "{} · {} · {}–{}\nClick to play from the start",
+                it.kind.label(),
+                it.camera,
+                hms(it.start),
+                hms(it.end)
+            ));
+        }
+        if let Some(it) = clicked_event {
+            // Clicking an event plays it from its start.
+            self.select(&it);
+        } else if (resp.clicked() || resp.drag_stopped())
             && let Some(pp) = resp.interact_pointer_pos()
             && pp.x >= bar.min.x
         {
+            self.selected = None;
             let t = t_of(pp.x).clamp(0.0, 86_399.0) as i64;
             self.seek(day.start() + t);
         }
@@ -823,6 +1038,18 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
+/// "12 s", "3 min 5 s", "1 h 2 min"
+fn duration(secs: i64) -> String {
+    match secs {
+        s if s < 60 => format!("{s} s"),
+        s if s < 3600 => match s % 60 {
+            0 => format!("{} min", s / 60),
+            r => format!("{} min {r} s", s / 60),
+        },
+        s => format!("{} h {} min", s / 3600, s / 60 % 60),
+    }
+}
+
 /// Timeline colour for a recording, by its most interesting trigger.
 fn record_color(types: &[String]) -> Color32 {
     let has = |t: &str| types.iter().any(|x| x == t);
@@ -836,5 +1063,71 @@ fn record_color(types: &[String]) -> Color32 {
         Color32::from_rgb(240, 200, 70)
     } else {
         Color32::from_rgb(70, 140, 220)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(start: i64, end: i64, kind: Kind) -> Event {
+        Event { start, end, kind }
+    }
+
+    fn rows() -> Vec<(ChannelKey, String)> {
+        vec![("a".into(), "Cam A".into()), ("b".into(), "Cam B".into())]
+    }
+
+    #[test]
+    fn newest_first_and_merged() {
+        let mut events = HashMap::new();
+        events.insert(
+            "a".to_string(),
+            vec![
+                ev(100, 110, Kind::Person),
+                ev(111, 120, Kind::Person),  // touches → merged
+                ev(130, 140, Kind::Person),  // 10 s gap → separate
+                ev(105, 108, Kind::Vehicle), // other kind → separate
+            ],
+        );
+        events.insert("b".to_string(), vec![ev(115, 116, Kind::Person)]);
+        let items = list_items(&rows(), &events, &[true; 4]);
+        let summary: Vec<_> = items
+            .iter()
+            .map(|i| (i.key.as_str(), i.start, i.end, i.kind))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("a", 130, 140, Kind::Person),
+                ("b", 115, 116, Kind::Person),
+                ("a", 105, 108, Kind::Vehicle),
+                ("a", 100, 120, Kind::Person),
+            ]
+        );
+        assert_eq!(items[1].camera, "Cam B");
+    }
+
+    #[test]
+    fn filters_and_cameras_on_screen() {
+        let mut events = HashMap::new();
+        events.insert(
+            "a".to_string(),
+            vec![ev(10, 20, Kind::Motion), ev(30, 40, Kind::Animal)],
+        );
+        events.insert("off-screen".to_string(), vec![ev(50, 60, Kind::Person)]);
+        let mut show = [true; 4];
+        show[Kind::Motion.index()] = false;
+        let items = list_items(&rows(), &events, &show);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, Kind::Animal);
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(duration(5), "5 s");
+        assert_eq!(duration(120), "2 min");
+        assert_eq!(duration(185), "3 min 5 s");
+        assert_eq!(duration(3720), "1 h 2 min");
     }
 }
