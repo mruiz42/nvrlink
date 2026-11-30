@@ -1,8 +1,13 @@
 //! Live-view layouts: grid presets (including uneven "1 big + N" patterns) and the
 //! arrangement of cameras into slots across pages.
 
+use std::collections::HashMap;
+
+use bc::bc_protocol::StreamKind;
 use eframe::egui::{Rect, pos2, vec2};
 use serde::{Deserialize, Serialize};
+
+use crate::settings::Resolution;
 
 /// Stable identifier of a camera channel, e.g. `"192.0.2.10:9000/ch3"`.
 pub type ChannelKey = String;
@@ -109,6 +114,14 @@ pub fn default_preset_for(n: usize) -> &'static Preset {
 }
 
 impl Preset {
+    /// Per slot on a page: is this a "big" tile (larger than one grid unit, or the only
+    /// tile)? Auto resolution gives big tiles the main stream.
+    pub fn big_cells(&self) -> Vec<bool> {
+        let cells = self.cells();
+        let single = cells.len() == 1;
+        cells.iter().map(|c| single || c.w > 1).collect()
+    }
+
     pub fn cells(&self) -> Vec<Cell> {
         let mut covered = vec![false; self.cols as usize * self.rows as usize];
         let mut out = Vec::new();
@@ -169,6 +182,29 @@ pub struct Arrangement {
     pub preset: String,
     pub slots: Vec<Option<ChannelKey>>,
     pub page: usize,
+    /// Cameras pinned to one stream regardless of the resolution setting.
+    #[serde(default)]
+    pub pins: HashMap<ChannelKey, Pin>,
+}
+
+/// A camera's stream, pinned from the tile's menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Pin {
+    Hd,
+    Sd,
+}
+
+/// The stream a tile plays: a pin wins; otherwise the resolution setting decides, with
+/// `Auto` giving big tiles the main (HD) stream and small ones the sub stream.
+pub fn pick_stream(mode: Resolution, pin: Option<Pin>, big: bool) -> StreamKind {
+    match (pin, mode) {
+        (Some(Pin::Hd), _) => StreamKind::Main,
+        (Some(Pin::Sd), _) => StreamKind::Sub,
+        (None, Resolution::AllMain) => StreamKind::Main,
+        (None, Resolution::AllSub) => StreamKind::Sub,
+        (None, Resolution::Auto) if big => StreamKind::Main,
+        (None, Resolution::Auto) => StreamKind::Sub,
+    }
 }
 
 impl Arrangement {
@@ -178,6 +214,7 @@ impl Arrangement {
             preset: default_preset_for(keys.len()).id.to_owned(),
             slots: keys.iter().cloned().map(Some).collect(),
             page: 0,
+            pins: HashMap::new(),
         }
     }
 
@@ -457,5 +494,36 @@ mod tests {
         a.swap(0, 3);
         let json = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<Arrangement>(&json).unwrap(), a);
+    }
+
+    #[test]
+    fn big_cells_per_preset() {
+        let big = |id: &str| preset(id).unwrap().big_cells();
+        assert_eq!(big("1"), vec![true]);
+        assert!(big("4").iter().all(|b| !b)); // 2×2: all equal, all small
+        assert_eq!(big("6").iter().filter(|b| **b).count(), 1); // 1 big + 5
+        assert!(big("6")[0]);
+        assert_eq!(big("10").iter().filter(|b| **b).count(), 2); // 2 big + 8
+        assert_eq!(big("13").iter().filter(|b| **b).count(), 1);
+        assert!(big("16").iter().all(|b| !b));
+    }
+
+    #[test]
+    fn stream_choice() {
+        use Resolution::*;
+        assert_eq!(pick_stream(Auto, None, true), StreamKind::Main);
+        assert_eq!(pick_stream(Auto, None, false), StreamKind::Sub);
+        assert_eq!(pick_stream(AllSub, None, true), StreamKind::Sub);
+        assert_eq!(pick_stream(AllMain, None, false), StreamKind::Main);
+        assert_eq!(pick_stream(AllSub, Some(Pin::Hd), false), StreamKind::Main);
+        assert_eq!(pick_stream(AllMain, Some(Pin::Sd), true), StreamKind::Sub);
+    }
+
+    #[test]
+    fn arrangements_saved_before_pins_still_load() {
+        let old = r#"{"preset":"4","slots":["c0",null],"page":0}"#;
+        let a: Arrangement = serde_json::from_str(old).unwrap();
+        assert!(a.pins.is_empty());
+        assert_eq!(a.slots.len(), 2);
     }
 }

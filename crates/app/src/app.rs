@@ -12,10 +12,12 @@ use eframe::egui::{
 use eframe::egui_wgpu;
 use video::HwMode;
 
+use bc::bc_protocol::StreamKind;
+
 use crate::creds;
-use crate::layout::{Arrangement, ChannelKey, PRESETS, Preset};
+use crate::layout::{Arrangement, ChannelKey, PRESETS, Pin, Preset, pick_stream};
 use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session};
-use crate::pipeline::{self, Repaint, ReplayOpts, Source, Tile, TileStatus};
+use crate::pipeline::{self, LiveOpts, Repaint, ReplayOpts, Source, Tile, TileStatus};
 use crate::playback::{self, Playback};
 use crate::render::{VideoCallback, VideoRenderer};
 use crate::settings::Settings;
@@ -53,6 +55,7 @@ struct DragChannel {
 }
 
 enum Action {
+    Pin(ChannelKey, Option<Pin>),
     Swap(usize, usize),
     Place(ChannelKey, usize),
     Remove(usize),
@@ -128,6 +131,8 @@ pub struct Init {
     pub settings: Settings,
     /// `--open-settings`: start on this Settings section.
     pub open_settings: Option<settings_ui::Section>,
+    /// `--stream`: this stream on every tile, overriding the setting and pins.
+    pub stream_override: Option<StreamKind>,
     /// From `--hw`: `Off` overrides the setting for this run.
     pub hw: HwMode,
     pub repaint: Repaint,
@@ -194,6 +199,7 @@ pub struct App {
     /// The Settings page is shown instead of the cameras.
     settings_open: bool,
     settings_section: settings_ui::Section,
+    stream_override: Option<StreamKind>,
     hw: HwMode,
     repaint: Repaint,
     render_state: egui_wgpu::RenderState,
@@ -298,6 +304,7 @@ impl App {
             settings: init.settings,
             settings_open: init.open_settings.is_some(),
             settings_section: init.open_settings.unwrap_or_default(),
+            stream_override: init.stream_override,
             hw: init.hw,
             repaint: init.repaint,
             render_state: init.render_state,
@@ -541,13 +548,48 @@ impl App {
     }
 
     /// Texture id and pipeline key for a camera in the current mode.
+    /// The stream a camera plays now: `--stream`, else its pin, else the resolution
+    /// setting applied to the size of its tile on the current page.
+    fn stream_for(&self, key: &str) -> StreamKind {
+        if let Some(s) = self.stream_override {
+            return s;
+        }
+        let big = self
+            .arrangement
+            .visible()
+            .iter()
+            .position(|k| k.as_deref() == Some(key))
+            .is_some_and(|i| {
+                self.arrangement
+                    .preset()
+                    .big_cells()
+                    .get(i)
+                    .copied()
+                    .unwrap_or(false)
+            });
+        pick_stream(
+            self.settings.video.resolution,
+            self.arrangement.pins.get(key).copied(),
+            big,
+        )
+    }
+
+    /// Texture id and pipeline key of a camera's current pipeline. The key carries the
+    /// stream (`#hd` / `#sd`) and, in playback, the generation (`@n`).
     fn run_ref(&self, ch: &Channel) -> (u64, String) {
+        let tag = match ch.source {
+            Source::Live(_) => match self.stream_for(&ch.key) {
+                StreamKind::Main => "#hd",
+                _ => "#sd",
+            },
+            _ => "",
+        };
         match (&self.playback, self.playback_on, &ch.source) {
             (Some(pb), true, Source::Live(_)) => (
                 ch.id + playback::ID_BASE,
-                format!("{}@{}", ch.key, pb.generation),
+                format!("{}{tag}@{}", ch.key, pb.generation),
             ),
-            _ => (ch.id, ch.key.clone()),
+            _ => (ch.id, format!("{}{tag}", ch.key)),
         }
     }
 
@@ -566,17 +608,25 @@ impl App {
         for ch in self.channels.iter().filter(|c| visible.contains(&c.key)) {
             let (id, key) = self.run_ref(ch);
             keep_ids.insert(id);
+            let stream = self.stream_for(&ch.key);
             let source = match (&ch.source, &self.playback, self.playback_on) {
                 (Source::Live(o), Some(pb), true) => {
                     if paused {
                         continue; // keep the last picture, run nothing
                     }
                     Source::Replay(ReplayOpts {
-                        live: o.clone(),
+                        live: LiveOpts {
+                            stream,
+                            ..o.clone()
+                        },
                         from: pb.playhead,
                         speed: pb.speed,
                     })
                 }
+                (Source::Live(o), _, _) => Source::Live(LiveOpts {
+                    stream,
+                    ..o.clone()
+                }),
                 (src, _, _) => src.clone(),
             };
             wanted.insert(key, (id, ch.name.clone(), source));
@@ -603,13 +653,25 @@ impl App {
                 );
             }
         }
+        // A camera that switched stream (SD ↔ HD): once the new stream shows a picture,
+        // the old one can go at once instead of after the grace period.
+        let base = |k: &str| k.split(['#', '@']).next().unwrap_or("").to_owned();
+        let replaced: HashSet<String> = wanted
+            .keys()
+            .filter(|k| {
+                self.running
+                    .get(*k)
+                    .is_some_and(|r| r.tile.status().res.is_some())
+            })
+            .map(|k| base(k))
+            .collect();
         let mut stopped = false;
         self.running.retain(|key, r| {
             if wanted.contains_key(key) {
                 return true;
             }
             let since = *r.hidden_since.get_or_insert(now);
-            if !key.contains('@') && now - since < HIDDEN_GRACE {
+            if !key.contains('@') && !replaced.contains(&base(key)) && now - since < HIDDEN_GRACE {
                 return true;
             }
             log::debug!("stopping pipeline {key}");
@@ -859,8 +921,21 @@ impl App {
                     _ => {}
                 }
             }
-            if key.is_some() {
+            if let Some(k) = &key {
+                let pin = self.arrangement.pins.get(k).copied();
                 resp.context_menu(|ui| {
+                    ui.label(egui::RichText::new("Stream").weak());
+                    for (label, p) in [
+                        ("Auto (setting)", None),
+                        ("HD (main)", Some(Pin::Hd)),
+                        ("SD (sub)", Some(Pin::Sd)),
+                    ] {
+                        if ui.radio(pin == p, label).clicked() {
+                            actions.push(Action::Pin(k.clone(), p));
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
                     if ui.button("Remove from layout").clicked() {
                         actions.push(Action::Remove(slot));
                         ui.close();
@@ -1177,6 +1252,12 @@ impl eframe::App for App {
                 Action::Swap(a, b) => self.arrangement.swap(a, b),
                 Action::Place(k, s) => self.arrangement.place(&k, s),
                 Action::Remove(s) => self.arrangement.remove(s),
+                Action::Pin(k, Some(p)) => {
+                    self.arrangement.pins.insert(k, p);
+                }
+                Action::Pin(k, None) => {
+                    self.arrangement.pins.remove(&k);
+                }
             }
         }
         let visible: HashSet<ChannelKey> =

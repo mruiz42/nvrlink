@@ -36,7 +36,8 @@ OPTIONS:
     --port <PORT>            [default: 9000]
     --user <USER>            [default: admin]
     --channels <LIST>        Channels to offer, e.g. 0,1,2 or 0-6 [default: all]
-    --stream <sub|main>      [default: sub]
+    --stream <sub|main>      Use this stream on every tile for this run
+                             [default: the Stream quality setting, Auto]
     --file <PATH>            Replay a probe recording (needs <name>_index.jsonl next to it)
     --hw <auto|off>          Hardware decoding [default: auto]
     --layout <PRESET>        Start with this layout: 1, 4, 6, 8, 9, 10, 13, 16 or 25
@@ -62,7 +63,7 @@ struct Args {
     port: u16,
     user: String,
     channels: Option<Vec<u8>>,
-    stream: StreamKind,
+    stream: Option<StreamKind>,
     files: Vec<PathBuf>,
     hw: HwMode,
     layout: Option<String>,
@@ -95,7 +96,7 @@ fn parse_args() -> Result<Args> {
         port: 9000,
         user: "admin".into(),
         channels: None,
-        stream: StreamKind::Sub,
+        stream: None,
         files: vec![],
         hw: HwMode::Auto,
         layout: None,
@@ -117,11 +118,11 @@ fn parse_args() -> Result<Args> {
             "--user" => a.user = val()?,
             "--channels" => a.channels = Some(parse_channels(&val()?).context("bad --channels")?),
             "--stream" => {
-                a.stream = match val()?.as_str() {
+                a.stream = Some(match val()?.as_str() {
                     "sub" => StreamKind::Sub,
                     "main" => StreamKind::Main,
                     s => bail!("--stream must be sub or main, got {s}"),
-                }
+                })
             }
             "--file" => a.files.push(PathBuf::from(val()?)),
             "--hw" => {
@@ -209,7 +210,7 @@ fn main() -> Result<()> {
             user: args.user.clone(),
             password: Arc::new(pw),
             channels: args.channels.clone().unwrap_or_else(|| vec![0]),
-            stream: args.stream,
+            stream: args.stream.unwrap_or(StreamKind::Sub),
             guard: pipeline::LoginGuard::new(args.allow_unencrypted),
         }),
         _ => None,
@@ -223,7 +224,7 @@ fn main() -> Result<()> {
     };
     let show_login = channels.is_empty();
     let connect_opts = login::ConnectOpts {
-        stream: args.stream,
+        stream: args.stream.unwrap_or(StreamKind::Sub),
         allow_weak: args.allow_unencrypted,
     };
     let keys: Vec<String> = channels.iter().map(|c| c.key.clone()).collect();
@@ -310,6 +311,7 @@ fn main() -> Result<()> {
                 sidebar,
                 settings,
                 open_settings: args.open_settings,
+                stream_override: args.stream,
                 hw: args.hw,
                 repaint,
                 render_state: rs,
