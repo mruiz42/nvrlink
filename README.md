@@ -176,6 +176,13 @@ ci/package.sh ffmpeg-dist            # builds and packages into dist/
 `nvrlink-probe` (`cargo run -p nvrlink-probe -- --help`) is a diagnostic tool. It logs in,
 lists the channels and records a few seconds from each, which helps with bug reports.
 
+To work on the interface without a recorder, generate test-pattern clips and replay them:
+
+```bash
+ci/make-test-clips.sh                 # writes probe-out/Camera_1..7.h264 (needs ffmpeg, ffprobe)
+cargo run -p nvrlink -- --file probe-out/Camera_1.h264 --file probe-out/Camera_2.h264
+```
+
 ## Roadmap
 
 - **0.3.0:**

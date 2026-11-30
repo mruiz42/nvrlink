@@ -933,12 +933,16 @@ impl App {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            // While Settings covers the grid, the Cameras and bell toggles read as off and
+            // a click on either goes back to the cameras with that panel shown.
+            let on_grid = !self.settings_open;
             if ui
-                .selectable_label(self.sidebar, "☰ Cameras")
+                .selectable_label(self.sidebar && on_grid, "☰ Cameras")
                 .on_hover_text("Show or hide the camera list")
                 .clicked()
             {
-                self.sidebar = !self.sidebar;
+                self.sidebar = !(self.sidebar && on_grid);
+                self.settings_open = false;
             }
             // Layouts and pages act on the grid, so they hide while Settings covers it.
             if !self.settings_open {
@@ -994,7 +998,7 @@ impl App {
                 } else {
                     0
                 };
-                if icon_button(ui, Icon::Bell, self.panel_open, unseen)
+                if icon_button(ui, Icon::Bell, self.panel_open && on_grid, unseen)
                     .on_hover_text(if self.playback_on {
                         "Event list"
                     } else {
@@ -1002,26 +1006,34 @@ impl App {
                     })
                     .clicked()
                 {
-                    self.panel_open = !self.panel_open;
+                    self.panel_open = !(self.panel_open && on_grid);
+                    self.settings_open = false;
                 }
-                ui.separator();
-                let playing = self
-                    .visible_rows()
-                    .iter()
-                    .filter_map(|(k, _)| self.channel(k))
-                    .filter(|c| self.status_of(c).is_some_and(|s| s.res.is_some()))
-                    .count();
-                let shown = self.visible_rows().len();
-                let total = self.channels.len();
-                ui.label(format!(
-                    "{playing}/{shown} {} playing",
-                    if shown == 1 { "camera" } else { "cameras" }
-                ))
-                .on_hover_text(format!(
-                    "Cameras on screen showing video / cameras on screen ({total} in all)"
-                ));
-                if !self.bandwidth.last.is_empty() {
+                if on_grid || !self.bandwidth.last.is_empty() {
                     ui.separator();
+                }
+                // The count describes the grid, so it hides with it.
+                if on_grid {
+                    let playing = self
+                        .visible_rows()
+                        .iter()
+                        .filter_map(|(k, _)| self.channel(k))
+                        .filter(|c| self.status_of(c).is_some_and(|s| s.res.is_some()))
+                        .count();
+                    let shown = self.visible_rows().len();
+                    let total = self.channels.len();
+                    ui.label(format!(
+                        "{playing}/{shown} {} playing",
+                        if shown == 1 { "camera" } else { "cameras" }
+                    ))
+                    .on_hover_text(format!(
+                        "Cameras on screen showing video / cameras on screen ({total} in all)"
+                    ));
+                }
+                if !self.bandwidth.last.is_empty() {
+                    if on_grid {
+                        ui.separator();
+                    }
                     ui.monospace(format!("↓ {}", bitrate(self.bandwidth.total)))
                         .on_hover_text("Incoming video and audio from the recorder, all streams");
                 }
@@ -1041,8 +1053,9 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         self.sidebar_rows.clear();
         self.sidebar_rect = Some(ui.max_rect());
-        ui.add_space(4.0);
-        ui.strong("Cameras");
+        // Same header spacing as the alert and event panels on the right.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| ui.strong("Cameras"));
         ui.add_space(4.0);
         let mut rows = Vec::new();
         for ch in &self.channels {
@@ -1293,19 +1306,24 @@ impl App {
             );
         }
         let error = st.as_ref().and_then(|s| s.error.clone());
-        if !self.has_video.contains(&id) || error.is_some() {
-            let msg = error
-                .clone()
-                .or_else(|| st.map(|s| s.state))
-                .unwrap_or_else(|| "starting…".into());
-            let color = if error.is_some() {
-                Color32::from_rgb(255, 140, 120)
-            } else {
-                Color32::from_gray(180)
+        let has_video = self.has_video.contains(&id);
+        if !has_video || error.is_some() {
+            let state = st.as_ref().map_or("starting…", |s| s.state.as_str());
+            // Settled states with nothing to wait for get no spinner.
+            let settled = state.contains("no camera") || state.contains("no more recordings");
+            let (title, detail, color) = match &error {
+                Some(e) => ("No video".to_owned(), Some(e.as_str()), ERROR_TEXT),
+                None => (sentence_case(state), None, Color32::from_gray(180)),
             };
-            let galley =
-                painter.layout(msg, FontId::proportional(14.0), color, rect.width() - 24.0);
-            painter.galley(rect.center() - galley.size() / 2.0, galley, color);
+            status_block(
+                ui,
+                rect,
+                &title,
+                detail,
+                color,
+                error.is_none() && !settled,
+                has_video,
+            );
         }
     }
 
@@ -1463,6 +1481,70 @@ fn fit(outer: Rect, aspect: f32) -> Rect {
         vec2(w, w / aspect)
     };
     Rect::from_center_size(outer.center(), size)
+}
+
+const ERROR_TEXT: Color32 = Color32::from_rgb(255, 140, 120);
+
+/// "connecting…" → "Connecting…"
+fn sentence_case(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// A tile's state, centred: an optional spinner, a title and an optional detail line.
+/// Over video (a stream that failed after playing) it sits on a dark backing.
+fn status_block(
+    ui: &egui::Ui,
+    rect: Rect,
+    title: &str,
+    detail: Option<&str>,
+    color: Color32,
+    spinner: bool,
+    backing: bool,
+) {
+    let painter = ui.painter();
+    let width = (rect.width() - 40.0).max(60.0);
+    // Centred lines: with `halign = Center` a galley is laid out around x = 0, so it is
+    // painted at the block's horizontal centre.
+    let centred = |text: &str, size: f32, color: Color32| {
+        let mut job = egui::text::LayoutJob::simple(
+            text.to_owned(),
+            FontId::proportional(size),
+            color,
+            width,
+        );
+        job.halign = egui::Align::Center;
+        painter.layout_job(job)
+    };
+    let title_g = centred(title, 14.0, color);
+    let detail_g = detail.map(|d| centred(d, 12.0, Color32::from_gray(150)));
+    let spin = if spinner { 26.0 } else { 0.0 };
+    let w = title_g
+        .size()
+        .x
+        .max(detail_g.as_ref().map_or(0.0, |g| g.size().x));
+    let h = spin + title_g.size().y + detail_g.as_ref().map_or(0.0, |g| g.size().y + 4.0);
+    let block = Rect::from_center_size(rect.center(), vec2(w, h));
+    if backing {
+        painter.rect_filled(block.expand(10.0), 6.0, Color32::from_black_alpha(170));
+    }
+    let mut y = block.top();
+    if spinner {
+        let r = Rect::from_center_size(pos2(rect.center().x, y + 9.0), vec2(18.0, 18.0));
+        egui::Spinner::new().size(18.0).paint_at(ui, r);
+        y += spin;
+    }
+    let th = title_g.size().y;
+    painter.galley(pos2(rect.center().x, y), title_g, color);
+    if let Some(g) = detail_g {
+        painter.galley(
+            pos2(rect.center().x, y + th + 4.0),
+            g,
+            Color32::from_gray(150),
+        );
+    }
 }
 
 /// Overlay text on video: a translucent rounded backing keeps it legible on any picture.
@@ -1746,6 +1828,12 @@ mod tests {
         assert!((r.width() / r.height() - 4.0 / 3.0).abs() < 1e-4);
         assert_eq!(r.height(), 100.0);
         assert_eq!(r.center(), pos2(200.0, 50.0));
+    }
+
+    #[test]
+    fn sentence_case_capitalises_first_letter() {
+        assert_eq!(sentence_case("connecting…"), "Connecting…");
+        assert_eq!(sentence_case(""), "");
     }
 
     #[test]
