@@ -80,7 +80,7 @@ pub fn show(
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         if ui
-            .button("← Back")
+            .button("Back")
             .on_hover_text("Back to the cameras (Esc)")
             .clicked()
         {
@@ -310,7 +310,7 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
                 };
                 ui.checkbox(
                     &mut a.kinds[k.index()],
-                    RichText::new(format!("■ {label}")).color(k.color()),
+                    RichText::new(label).color(k.color()),
                 );
             }
             help(

@@ -575,11 +575,11 @@ impl App {
         ui.add_space(4.0);
         let s = &self.settings.alerts;
         if !s.enabled {
-            ui.weak("Alerts are off (⚙ Settings → Alerts).");
+            ui.weak("Alerts are off. Turn them on in Settings under Alerts.");
             return;
         }
         if !s.list {
-            ui.weak("The alert list is off (⚙ Settings → Alerts).");
+            ui.weak("The alert list is off. Turn it on in Settings under Alerts.");
             return;
         }
         if let Some(svc) = &self.alert_service
