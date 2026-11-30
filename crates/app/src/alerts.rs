@@ -202,17 +202,47 @@ impl Source {
         match self {
             Source::Connecting => "connecting…",
             Source::Push => "live from the recorder",
-            Source::Polling => "checking the recorder every 20 s (no live events received)",
+            Source::Polling => "checking the recorder every 5 s (no live events received)",
             Source::Stopped => "stopped",
         }
     }
 }
 
-const POLL_EVERY: Duration = Duration::from_secs(20);
+const POLL_EVERY: Duration = Duration::from_secs(5);
+/// Each poll searches this far back (with overlap, so nothing falls between rounds).
+const POLL_WINDOW: i64 = 120;
 /// Without any push for this long after subscribing, switch to polling.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long after a motion-only start to ask the event search what it was.
-const CLASSIFY_AFTER: Duration = Duration::from_secs(12);
+
+/// A motion-only start waiting for the event search to say what it was. The recorder
+/// indexes the AI type a few seconds after it sees it, so ask early and keep asking.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pending {
+    /// Device-local start of the motion.
+    since: i64,
+    next: Instant,
+    until: Instant,
+}
+
+impl Pending {
+    const FIRST: Duration = Duration::from_secs(2);
+    const EVERY: Duration = Duration::from_secs(2);
+    const FOR: Duration = Duration::from_secs(30);
+
+    fn new(since: i64, now: Instant) -> Self {
+        Self {
+            since,
+            next: now + Self::FIRST,
+            until: now + Self::FOR,
+        }
+    }
+
+    /// Nothing found yet: schedule another try. False when it is time to give up.
+    fn retry(&mut self, now: Instant) -> bool {
+        self.next = now + Self::EVERY;
+        self.next <= self.until
+    }
+}
 
 /// The background alert task for one NVR. Dropping it stops the task.
 pub struct AlertService {
@@ -409,8 +439,8 @@ impl Task {
         let mut pushes = cam.listen_alarms().await?;
         self.set_source(Source::Push);
         let mut tracker = Tracker::default();
-        // Motion-only starts to classify later: channel → (when, since).
-        let mut classify: HashMap<u8, (Instant, i64)> = HashMap::new();
+        // Motion-only starts still to classify.
+        let mut classify: HashMap<u8, Pending> = HashMap::new();
         // AI kinds learnt from the event search that are still going on; they end with
         // the channel's motion.
         let mut classified: HashSet<(u8, Kind)> = HashSet::new();
@@ -441,7 +471,7 @@ impl Task {
                     let mut extra = Vec::new();
                     for e in &edges {
                         if e.active && e.kind == Kind::Motion && tracker.motion_only(e.channel) {
-                            classify.insert(e.channel, (Instant::now() + CLASSIFY_AFTER, now));
+                            classify.insert(e.channel, Pending::new(now, Instant::now()));
                         }
                         if e.active && e.kind != Kind::Motion {
                             // The push said what it is: no need to ask.
@@ -474,14 +504,21 @@ impl Task {
                     }
                     let due: Vec<(u8, i64)> = classify
                         .iter()
-                        .filter(|(_, (when, _))| Instant::now() >= *when)
-                        .map(|(ch, (_, since))| (*ch, *since))
+                        .filter(|(_, p)| Instant::now() >= p.next)
+                        .map(|(ch, p)| (*ch, p.since))
                         .collect();
                     for (ch, since) in due {
-                        classify.remove(&ch);
                         let mut edges = Vec::new();
                         let motion_on = tracker.active.contains(&(ch, Kind::Motion));
                         let found = self.classify(&cam, offset, ch, since).await;
+                        if found.is_empty() {
+                            // Not indexed yet (or plain motion): ask again shortly.
+                            if !classify.get_mut(&ch).is_some_and(|p| p.retry(Instant::now())) {
+                                classify.remove(&ch);
+                            }
+                            continue;
+                        }
+                        classify.remove(&ch);
                         let now = clock::now_local(offset);
                         for (kind, start, end) in found {
                             if state.open.contains(&(ch, kind)) {
@@ -544,12 +581,12 @@ impl Task {
                 return Ok(());
             }
             let now = clock::now_local(offset);
-            let day = Day::from_local(now);
+            // Only the last few minutes: new events start within them, and searching the
+            // whole day would grow heavier with every event.
+            let from = (now - POLL_WINDOW).max(Day::from_local(now).start());
             let mut edges = Vec::new();
             for &ch in &self.channels {
-                let found = cam
-                    .search_alarms_on(ch, to_xml(day.start()), to_xml(now))
-                    .await?;
+                let found = cam.search_alarms_on(ch, to_xml(from), to_xml(now)).await?;
                 for a in found {
                     let (Some(s), Some(t)) = (&a.start_time, &a.alarm_type) else {
                         continue;
@@ -594,6 +631,25 @@ impl Task {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classification_asks_early_and_keeps_asking() {
+        let t0 = Instant::now();
+        let mut p = Pending::new(1000, t0);
+        assert_eq!(
+            p.next - t0,
+            Duration::from_secs(2),
+            "first ask after 2 s, not 12"
+        );
+        let mut tries = 1;
+        let mut now = p.next;
+        while p.retry(now) {
+            tries += 1;
+            now = p.next;
+        }
+        assert_eq!(tries, 15, "every 2 s for 30 s");
+        assert!(now - t0 <= Duration::from_secs(30));
+    }
 
     fn up(channel: u8, motion: bool, ai: &[&str]) -> AlarmUpdate {
         AlarmUpdate {
