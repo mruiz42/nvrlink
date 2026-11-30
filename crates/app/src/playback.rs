@@ -25,7 +25,7 @@ pub const ID_BASE: u64 = 1 << 32;
 pub const SPEEDS: &[u32] = &[1, 2, 4, 8];
 
 /// Event kinds shown on the timeline (and filter toggles).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Motion,
     Animal,
@@ -36,7 +36,8 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Kind; 4] = [Kind::Motion, Kind::Person, Kind::Vehicle, Kind::Animal];
 
-    fn of(alarm_type: &str) -> Self {
+    /// From a device alarm / AI type string (`people`, `vehicle`, `dog_cat`, `MD`, …).
+    pub fn of(alarm_type: &str) -> Self {
         match alarm_type {
             "people" | "face" => Kind::Person,
             "vehicle" | "nonmotorveh" => Kind::Vehicle,
@@ -60,7 +61,7 @@ impl Kind {
             Kind::Motion => Color32::from_rgb(235, 205, 70),
         }
     }
-    fn index(self) -> usize {
+    pub fn index(self) -> usize {
         self as usize
     }
 }
@@ -122,6 +123,8 @@ pub struct Playback {
     selected: Option<(ChannelKey, i64)>,
     /// Scroll the event list to the selection on the next frame.
     scroll_to_selected: bool,
+    /// Where to start once the device clock is known (instead of five minutes ago).
+    start_at: Option<i64>,
 }
 
 /// One row of the event list: an event on a camera (overlapping events of the same kind
@@ -199,6 +202,7 @@ impl Playback {
             show: [true; 4],
             selected: None,
             scroll_to_selected: false,
+            start_at: None,
         };
         // Learn the device's clock first: it decides what "today" is.
         if let Some((_, opts)) = cams.first() {
@@ -312,8 +316,12 @@ impl Playback {
     pub fn update(&mut self, cams: &Cameras, rt: &tokio::runtime::Handle, repaint: &Repaint) {
         let Some(offset) = self.offset() else { return };
         if self.day.is_none() {
-            // Start five minutes ago, like opening the last bit of footage.
-            self.seek_now(clock::now_local(offset) - 300);
+            // Start where asked, or five minutes ago, like opening the last bit of footage.
+            let t = self
+                .start_at
+                .take()
+                .unwrap_or_else(|| clock::now_local(offset) - 300);
+            self.seek_now(t);
         }
         if let Some(day) = self.pending_day {
             let loaded = {
@@ -580,6 +588,17 @@ impl Playback {
             .get(&day)
             .map(|ev| list_items(rows, ev, &self.show))
             .unwrap_or_default()
+    }
+
+    /// Play from device-local time `t` (e.g. an alert), on whatever day it falls.
+    pub fn open_at(&mut self, t: i64) {
+        self.selected = None;
+        self.pending_day = None;
+        if self.day.is_some() {
+            self.seek(t);
+        } else {
+            self.start_at = Some(t);
+        }
     }
 
     /// Play `item` from just before it starts, and mark it selected.

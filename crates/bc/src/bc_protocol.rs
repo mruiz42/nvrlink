@@ -12,6 +12,7 @@ use tokio::sync::RwLock;
 use Md5Trunc::*;
 
 mod abilityinfo;
+mod alarms;
 mod battery;
 mod camera_driver;
 pub mod connection;
@@ -62,6 +63,7 @@ pub use pushinfo::PhoneType;
 pub use resolution::*;
 use std::sync::Arc;
 pub use replay::Recording;
+pub use alarms::{alarm_updates, AlarmUpdate};
 pub use stream::{StreamData, StreamKind, VideoStream};
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;

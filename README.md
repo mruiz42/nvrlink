@@ -56,7 +56,8 @@ The FFmpeg libraries it needs are bundled in `lib/`. For hardware decoding you n
   `nvidia-vaapi-driver`
 - Arch: `libva` plus the matching driver
 
-Without them nvrlink falls back to software decoding.
+Without them nvrlink falls back to software decoding. Alert sounds use ALSA
+(`libasound2`), which every desktop distribution already has.
 
 ### macOS (Apple Silicon)
 

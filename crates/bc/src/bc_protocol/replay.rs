@@ -286,7 +286,16 @@ impl BcCamera {
 
 	/// Alarm (motion / AI) intervals on this channel between `start` and `end`.
 	pub async fn search_alarms(&self, start: XmlTime, end: XmlTime) -> Result<Vec<AlarmVideo>> {
-		let channel = self.channel_id;
+		self.search_alarms_on(self.channel_id, start, end).await
+	}
+
+	/// [`search_alarms`](Self::search_alarms) for any NVR channel, over this connection.
+	pub async fn search_alarms_on(
+		&self,
+		channel: u8,
+		start: XmlTime,
+		end: XmlTime,
+	) -> Result<Vec<AlarmVideo>> {
 		let msg_num = self.new_message_num();
 		let ext = Extension {
 			version: xml_ver(),

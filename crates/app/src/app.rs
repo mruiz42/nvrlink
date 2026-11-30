@@ -14,9 +14,11 @@ use video::HwMode;
 
 use bc::bc_protocol::StreamKind;
 
+use crate::alerts::{self, AlertService, Alerts};
 use crate::creds;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Pin, Preset, pick_stream};
 use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session};
+use crate::notify::Notifier;
 use crate::pipeline::{self, LiveOpts, Repaint, ReplayOpts, Source, Tile, TileStatus};
 use crate::playback::{self, Playback};
 use crate::render::{VideoCallback, VideoRenderer};
@@ -196,6 +198,11 @@ pub struct App {
     sidebar: bool,
     /// The right-hand panel: alerts in live view, the event list in playback.
     panel_open: bool,
+    alerts: Alerts,
+    alert_service: Option<AlertService>,
+    notifier: Notifier,
+    /// Tiles flashing for an alert: camera → (kind, until).
+    flash: HashMap<ChannelKey, (playback::Kind, Instant)>,
     /// Camera names and models arriving from the device (channel → name, model).
     names: Option<NamesInbox>,
     settings: Settings,
@@ -305,6 +312,10 @@ impl App {
             sidebar: init.sidebar,
             names: None,
             panel_open: init.panel_open,
+            alerts: Alerts::default(),
+            alert_service: None,
+            notifier: Notifier::new(),
+            flash: HashMap::new(),
             settings: init.settings,
             settings_open: init.open_settings.is_some(),
             settings_section: init.open_settings.unwrap_or_default(),
@@ -418,6 +429,20 @@ impl App {
             account,
             cameras: &cameras,
             hw_forced_off: matches!(self.hw, HwMode::Off),
+            alert_status: {
+                let mut v = Vec::new();
+                if let Some(svc) = &self.alert_service {
+                    v.push(format!("Alerts: {}", svc.source().label()));
+                }
+                let h = self.notifier.health();
+                if let Some(e) = h.notify_error {
+                    v.push(format!("Desktop notifications unavailable: {e}"));
+                }
+                if let Some(e) = h.sound_error {
+                    v.push(format!("Sound unavailable: {e}"));
+                }
+                v
+            },
         };
         let before = self.settings.clone();
         let action = egui::CentralPanel::default()
@@ -445,9 +470,170 @@ impl App {
         self.end_session(None);
     }
 
+    /// Start or stop the alert service to match the settings and the session.
+    fn sync_alert_service(&mut self) {
+        let want = self.settings.alerts.enabled && self.guard.is_some();
+        if !want {
+            self.alert_service = None;
+            return;
+        }
+        if self.alert_service.is_some() {
+            return;
+        }
+        let live: Vec<&LiveOpts> = self
+            .channels
+            .iter()
+            .filter_map(|c| match &c.source {
+                Source::Live(o) => Some(o),
+                _ => None,
+            })
+            .collect();
+        let Some(first) = live.first() else { return };
+        let channels = live.iter().map(|o| o.channel).collect();
+        self.alert_service = Some(AlertService::start(
+            (*first).clone(),
+            channels,
+            self.rt.handle(),
+            self.repaint.clone(),
+        ));
+    }
+
+    /// New alert edges: update the list, then flash, notify and chime as set up.
+    fn process_alerts(&mut self) {
+        let Some(service) = &self.alert_service else {
+            return;
+        };
+        for e in service.drain() {
+            let Some(ch) = self
+                .channels
+                .iter()
+                .find(|c| matches!(&c.source, Source::Live(o) if o.channel == e.channel))
+            else {
+                continue;
+            };
+            let s = &self.settings.alerts;
+            let Some(alert) = self.alerts.apply(&ch.key, &ch.name, &e, s) else {
+                continue;
+            };
+            if s.highlight {
+                self.flash.insert(
+                    alert.key.clone(),
+                    (alert.kind, Instant::now() + Duration::from_secs(10)),
+                );
+            }
+            if s.notify {
+                self.notifier.notify(
+                    format!("{} · {}", alert.kind.label(), alert.camera),
+                    format!("Detected at {}", crate::clock::hms(alert.start)),
+                );
+            }
+            if s.sound {
+                self.notifier.chime(s.volume);
+            }
+        }
+        self.flash.retain(|_, (_, until)| Instant::now() < *until);
+    }
+
+    /// The live alert list (right panel). Click an alert to watch it in playback.
+    fn alert_list(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.strong("Alerts");
+            if !self.alerts.list().is_empty()
+                && ui
+                    .small_button("Clear")
+                    .on_hover_text("Clear the list")
+                    .clicked()
+            {
+                self.alerts.clear();
+            }
+        });
+        ui.add_space(4.0);
+        let s = &self.settings.alerts;
+        if !s.enabled {
+            ui.weak("Alerts are off (⚙ Settings → Alerts).");
+            return;
+        }
+        if !s.list {
+            ui.weak("The alert list is off (⚙ Settings → Alerts).");
+            return;
+        }
+        if let Some(svc) = &self.alert_service
+            && svc.source() != alerts::Source::Push
+        {
+            ui.weak(format!("Alerts: {}", svc.source().label()));
+        }
+        if self.alerts.list().is_empty() {
+            ui.weak("Nothing detected since nvrlink started.");
+            return;
+        }
+        ui.weak("Click an alert to watch it.");
+        ui.separator();
+        let row_h = 36.0;
+        let mut open = None;
+        let items: Vec<alerts::Alert> = self.alerts.list().to_vec();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, items.len(), |ui, range| {
+                for a in &items[range] {
+                    let (rect, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                    let p = ui.painter();
+                    if resp.hovered() {
+                        p.rect_filled(rect, 4.0, Color32::from_white_alpha(12));
+                    } else if !a.seen {
+                        p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.18));
+                    }
+                    p.rect_filled(
+                        Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(4.0, row_h - 12.0)),
+                        2.0,
+                        a.kind.color(),
+                    );
+                    p.text(
+                        rect.min + vec2(16.0, 4.0),
+                        Align2::LEFT_TOP,
+                        format!("{}  {}", crate::clock::hms(a.start), a.kind.label()),
+                        FontId::proportional(13.0),
+                        Color32::from_gray(225),
+                    );
+                    let how_long = match a.end {
+                        None => "now".to_owned(),
+                        Some(e) => format!("{} s", (e - a.start).max(1)),
+                    };
+                    p.text(
+                        rect.min + vec2(16.0, 20.0),
+                        Align2::LEFT_TOP,
+                        format!("{} · {how_long}", a.camera),
+                        FontId::proportional(11.5),
+                        Color32::from_gray(150),
+                    );
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        open = Some(a.clone());
+                    }
+                }
+            });
+        if let Some(a) = open {
+            self.open_alert(&a);
+        }
+    }
+
+    /// Watch an alert: show its camera, switch to playback, start just before it.
+    fn open_alert(&mut self, a: &alerts::Alert) {
+        if let Some(slot) = self.arrangement.slot_of(&a.key) {
+            self.arrangement.page = slot / self.arrangement.per_page();
+        }
+        self.enter_playback();
+        if let Some(pb) = &mut self.playback {
+            pb.open_at(a.start - 5);
+        }
+    }
+
     /// Stop everything and show the sign-in screen, with `error` above it.
     fn end_session(&mut self, error: Option<&str>) {
         self.guard = None;
+        self.alert_service = None;
+        self.alerts.clear();
+        self.flash.clear();
         self.stop_all();
         self.running.clear();
         self.has_video.clear();
@@ -771,8 +957,16 @@ impl App {
                 {
                     self.settings_open = !self.settings_open;
                 }
+                let unseen = self.alerts.unseen();
+                let bell = if unseen > 0 {
+                    egui::RichText::new(format!("🔔 {unseen}"))
+                        .size(15.0)
+                        .color(Color32::from_rgb(255, 200, 90))
+                } else {
+                    egui::RichText::new("🔔").size(15.0)
+                };
                 if ui
-                    .selectable_label(self.panel_open, egui::RichText::new("🔔").size(15.0))
+                    .selectable_label(self.panel_open, bell)
                     .on_hover_text(if self.playback_on {
                         "Event list"
                     } else {
@@ -1040,6 +1234,29 @@ impl App {
                 Color32::from_gray(220),
             );
         }
+        if let Some(base) = key.split(['#', '@']).next()
+            && let Some((kind, until)) = self.flash.get(base)
+        {
+            // Pulse for the 10 s after an alert.
+            let left = until
+                .saturating_duration_since(Instant::now())
+                .as_secs_f32();
+            let pulse = 0.55 + 0.45 * (left * std::f32::consts::TAU).sin().abs();
+            painter.rect_stroke(
+                rect.shrink(2.0),
+                0.0,
+                Stroke::new(4.0, kind.color().gamma_multiply(pulse)),
+                StrokeKind::Inside,
+            );
+            shadow_text(
+                painter,
+                pos2(rect.max.x - 8.0, rect.min.y + 6.0),
+                Align2::RIGHT_TOP,
+                kind.label(),
+                14.0,
+                kind.color(),
+            );
+        }
         let error = st.as_ref().and_then(|s| s.error.clone());
         if !self.has_video.contains(&id) || error.is_some() {
             let msg = error
@@ -1242,6 +1459,11 @@ impl eframe::App for App {
         }
         let mut actions = Vec::new();
         self.take_names();
+        self.sync_alert_service();
+        self.process_alerts();
+        if !self.flash.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         if self.settings_open {
             self.settings_page(ui);
@@ -1279,13 +1501,11 @@ impl eframe::App for App {
                 .default_size(260.0)
                 .show(ui, |ui| match (&mut self.playback, self.playback_on) {
                     (Some(pb), true) => pb.event_list(ui, &rows),
-                    _ => {
-                        ui.add_space(6.0);
-                        ui.strong("Alerts");
-                        ui.add_space(4.0);
-                        ui.weak("Nothing detected since nvrlink started.");
-                    }
+                    _ => self.alert_list(ui),
                 });
+            if !self.playback_on {
+                self.alerts.mark_seen();
+            }
         }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))

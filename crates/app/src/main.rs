@@ -1,10 +1,12 @@
 //! nvrlink: native NVR/camera client.
 
+mod alerts;
 mod app;
 mod clock;
 mod creds;
 mod layout;
 mod login;
+mod notify;
 mod pipeline;
 mod playback;
 mod render;

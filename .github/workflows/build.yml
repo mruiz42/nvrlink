@@ -53,7 +53,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm libva-dev libdrm-dev pkg-config clang ffmpeg
+          sudo apt-get install -y --no-install-recommends nasm libva-dev libdrm-dev libasound2-dev pkg-config clang ffmpeg
 
       - name: Cache FFmpeg
         if: runner.os != 'Windows'

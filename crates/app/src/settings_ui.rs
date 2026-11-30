@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText, vec2};
 
+use crate::playback::Kind;
 use crate::settings::{Resolution, Settings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +55,8 @@ pub struct Context<'a> {
     pub cameras: &'a [(String, String)],
     /// Hardware decoding was turned off on the command line (`--hw off`).
     pub hw_forced_off: bool,
+    /// Where alerts come from, and any notification / sound problems.
+    pub alert_status: Vec<String>,
 }
 
 pub enum Action {
@@ -238,6 +241,13 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
             "React when a camera detects something while nvrlink is open.",
         );
     });
+    if !cx.alert_status.is_empty() {
+        group(ui, |ui| {
+            for line in &cx.alert_status {
+                help(ui, line);
+            }
+        });
+    }
     ui.add_enabled_ui(a.enabled, |ui| {
         group(ui, |ui| {
             ui.label(RichText::new("When something is detected").size(14.0));
@@ -270,17 +280,14 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
         group(ui, |ui| {
             ui.label(RichText::new("What to alert on").size(14.0));
             ui.add_space(4.0);
-            let kinds = [
-                ("Person", Color32::from_rgb(235, 85, 75)),
-                ("Vehicle", Color32::from_rgb(185, 115, 235)),
-                ("Animal", Color32::from_rgb(245, 160, 60)),
-                ("Any motion", Color32::from_rgb(235, 205, 70)),
-            ];
-            // Stored order: motion, person, vehicle, animal.
-            for (i, (label, color)) in [1, 2, 3, 0].into_iter().zip(kinds) {
+            for k in [Kind::Person, Kind::Vehicle, Kind::Animal, Kind::Motion] {
+                let label = match k {
+                    Kind::Motion => "Any motion",
+                    k => k.label(),
+                };
                 ui.checkbox(
-                    &mut a.kinds[i],
-                    RichText::new(format!("■ {label}")).color(color),
+                    &mut a.kinds[k.index()],
+                    RichText::new(format!("■ {label}")).color(k.color()),
                 );
             }
             help(

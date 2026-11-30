@@ -1,0 +1,571 @@
+//! Live alerts: what the NVR detects while nvrlink is open.
+//!
+//! [`AlertService`] runs one background task per signed-in NVR. It follows the NVR's alarm
+//! pushes and turns them into [`Edge`]s: a kind of detection starting or ending on a
+//! channel. If a push says only "motion", the service asks the NVR's event search a few
+//! seconds later what it was (person, vehicle, …), since some firmware leaves the AI type
+//! out of pushes. If no push arrives at all, it falls back to polling the event search.
+//!
+//! [`Alerts`] (UI side, pure) applies the user's filters and cooldown to the edges and
+//! keeps the alert list.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bc::bc_protocol::{AlarmUpdate, BcCamera};
+
+use crate::clock::{self, Day, from_xml, to_xml};
+use crate::layout::ChannelKey;
+use crate::pipeline::{self, LiveOpts, Repaint};
+use crate::playback::Kind;
+use crate::settings;
+
+/// A kind of detection starting or ending on a channel, at device-local seconds `at`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub channel: u8,
+    pub kind: Kind,
+    pub active: bool,
+    pub at: i64,
+}
+
+/// The kinds active on a channel in a push.
+fn kinds_of(u: &AlarmUpdate) -> HashSet<Kind> {
+    let mut k: HashSet<Kind> = u.ai.iter().map(|t| Kind::of(t)).collect();
+    if u.motion {
+        k.insert(Kind::Motion);
+    }
+    k
+}
+
+/// Turns successive pushes into start / end edges per (channel, kind).
+#[derive(Default)]
+pub struct Tracker {
+    active: HashSet<(u8, Kind)>,
+}
+
+impl Tracker {
+    pub fn update(&mut self, updates: &[AlarmUpdate], at: i64) -> Vec<Edge> {
+        let mut out = Vec::new();
+        for u in updates {
+            let now = kinds_of(u);
+            for k in Kind::ALL {
+                let was = self.active.contains(&(u.channel, k));
+                let is = now.contains(&k);
+                if is != was {
+                    out.push(Edge {
+                        channel: u.channel,
+                        kind: k,
+                        active: is,
+                        at,
+                    });
+                    if is {
+                        self.active.insert((u.channel, k));
+                    } else {
+                        self.active.remove(&(u.channel, k));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether only plain motion (no AI kind) is active on `channel`.
+    fn motion_only(&self, channel: u8) -> bool {
+        self.active.contains(&(channel, Kind::Motion))
+            && !Kind::ALL
+                .iter()
+                .any(|k| *k != Kind::Motion && self.active.contains(&(channel, *k)))
+    }
+}
+
+/// One alert in the list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Alert {
+    pub id: u64,
+    pub key: ChannelKey,
+    pub camera: String,
+    pub kind: Kind,
+    /// Device-local seconds.
+    pub start: i64,
+    /// `None` while still going on.
+    pub end: Option<i64>,
+    pub seen: bool,
+}
+
+const MAX_ALERTS: usize = 500;
+
+/// The alert list, newest first, built from edges through the user's settings.
+#[derive(Default)]
+pub struct Alerts {
+    list: Vec<Alert>,
+    next_id: u64,
+}
+
+impl Alerts {
+    pub fn list(&self) -> &[Alert] {
+        &self.list
+    }
+
+    pub fn unseen(&self) -> usize {
+        self.list.iter().filter(|a| !a.seen).count()
+    }
+
+    pub fn mark_seen(&mut self) {
+        for a in &mut self.list {
+            a.seen = true;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.list.clear();
+    }
+
+    /// Apply an edge for camera `key` (named `camera`). Returns the new alert when one
+    /// is raised; an edge filtered out by the settings, an ending, or a restart within
+    /// the cooldown (which reopens the previous alert) returns `None`.
+    pub fn apply(
+        &mut self,
+        key: &str,
+        camera: &str,
+        e: &Edge,
+        s: &settings::Alerts,
+    ) -> Option<Alert> {
+        let latest = self
+            .list
+            .iter_mut()
+            .find(|a| a.key == key && a.kind == e.kind);
+        if !e.active {
+            if let Some(a) = latest
+                && a.end.is_none()
+            {
+                a.end = Some(e.at.max(a.start));
+            }
+            return None;
+        }
+        if !s.enabled || !s.kinds[e.kind.index()] || !s.camera_on(key) {
+            return None;
+        }
+        if let Some(a) = latest {
+            match a.end {
+                None => return None, // still going
+                Some(end) if e.at - end <= i64::from(s.cooldown_s) => {
+                    a.end = None; // the same activity again: extend it
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        self.next_id += 1;
+        let alert = Alert {
+            id: self.next_id,
+            key: key.to_owned(),
+            camera: camera.to_owned(),
+            kind: e.kind,
+            start: e.at,
+            end: None,
+            seen: false,
+        };
+        self.list.insert(0, alert.clone());
+        self.list.truncate(MAX_ALERTS);
+        Some(alert)
+    }
+}
+
+/// Where alerts are coming from, shown in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Connecting,
+    /// Live pushes from the NVR.
+    Push,
+    /// No pushes: polling the event search every [`POLL_EVERY`].
+    Polling,
+    /// The device rejected the password, or alerts are off.
+    Stopped,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Connecting => "connecting…",
+            Source::Push => "live from the recorder",
+            Source::Polling => "checking the recorder every 20 s (no live events received)",
+            Source::Stopped => "stopped",
+        }
+    }
+}
+
+const POLL_EVERY: Duration = Duration::from_secs(20);
+/// Without any push for this long after subscribing, switch to polling.
+const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long after a motion-only start to ask the event search what it was.
+const CLASSIFY_AFTER: Duration = Duration::from_secs(12);
+
+/// The background alert task for one NVR. Dropping it stops the task.
+pub struct AlertService {
+    rx: Receiver<Edge>,
+    source: Arc<Mutex<Source>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for AlertService {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl AlertService {
+    /// Start following alerts on `channels`, over a connection made with `opts`.
+    pub fn start(
+        opts: LiveOpts,
+        channels: Vec<u8>,
+        rt: &tokio::runtime::Handle,
+        repaint: Repaint,
+    ) -> Self {
+        let (tx, rx) = channel();
+        let source = Arc::new(Mutex::new(Source::Connecting));
+        let stop = Arc::new(AtomicBool::new(false));
+        let task = Task {
+            opts,
+            channels,
+            tx,
+            source: source.clone(),
+            stop: stop.clone(),
+            repaint,
+        };
+        rt.spawn(task.run());
+        Self { rx, source, stop }
+    }
+
+    /// Edges received since the last call.
+    pub fn drain(&self) -> Vec<Edge> {
+        self.rx.try_iter().collect()
+    }
+
+    pub fn source(&self) -> Source {
+        *self.source.lock().unwrap()
+    }
+}
+
+struct Task {
+    opts: LiveOpts,
+    channels: Vec<u8>,
+    tx: Sender<Edge>,
+    source: Arc<Mutex<Source>>,
+    stop: Arc<AtomicBool>,
+    repaint: Repaint,
+}
+
+impl Task {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn set_source(&self, s: Source) {
+        *self.source.lock().unwrap() = s;
+        (self.repaint)();
+    }
+
+    /// Send edges to the UI. False once the UI side is gone.
+    fn send(&self, edges: impl IntoIterator<Item = Edge>) -> bool {
+        let mut any = false;
+        for e in edges {
+            if self.tx.send(e).is_err() {
+                return false;
+            }
+            any = true;
+        }
+        if any {
+            (self.repaint)();
+        }
+        true
+    }
+
+    async fn run(self) {
+        let mut backoff = Duration::from_secs(2);
+        while !self.stopped() {
+            match self.session().await {
+                Ok(()) => return, // stopped
+                Err(e) if pipeline::is_fatal(&e) => {
+                    log::info!("alerts stopped: {e}");
+                    self.set_source(Source::Stopped);
+                    return;
+                }
+                Err(e) => {
+                    log::info!("alerts: {e:#}; reconnecting in {backoff:?}");
+                    self.set_source(Source::Connecting);
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(120));
+        }
+    }
+
+    /// One connection's worth of following alerts. `Ok` only when stopped.
+    async fn session(&self) -> anyhow::Result<()> {
+        let cam = pipeline::connect(&self.opts).await?;
+        let offset = cam
+            .get_time()
+            .await
+            .ok()
+            .flatten()
+            .map_or(0, |t| i64::from(t.offset().whole_seconds()));
+        let mut pushes = cam.listen_alarms().await?;
+        self.set_source(Source::Push);
+        let mut tracker = Tracker::default();
+        let mut classify: HashMap<u8, (Instant, i64)> = HashMap::new();
+        let mut got_push = false;
+        let subscribed = Instant::now();
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            if self.stopped() {
+                let _ = cam.logout().await;
+                return Ok(());
+            }
+            tokio::select! {
+                msg = pushes.recv() => {
+                    let updates = match msg {
+                        Some(Ok(u)) => u,
+                        Some(Err(e)) => return Err(e.into()),
+                        None => anyhow::bail!("alarm stream ended"),
+                    };
+                    got_push = true;
+                    let now = clock::now_local(offset);
+                    let wanted: Vec<AlarmUpdate> = updates
+                        .into_iter()
+                        .filter(|u| self.channels.contains(&u.channel))
+                        .collect();
+                    let edges = tracker.update(&wanted, now);
+                    for e in &edges {
+                        if e.active && e.kind == Kind::Motion && tracker.motion_only(e.channel) {
+                            classify.insert(e.channel, (Instant::now() + CLASSIFY_AFTER, now));
+                        }
+                    }
+                    if !self.send(edges) {
+                        return Ok(());
+                    }
+                }
+                _ = tick.tick() => {
+                    if !got_push && subscribed.elapsed() > PUSH_TIMEOUT {
+                        self.set_source(Source::Polling);
+                        return self.poll(&cam, offset).await;
+                    }
+                    let due: Vec<(u8, i64)> = classify
+                        .iter()
+                        .filter(|(_, (when, _))| Instant::now() >= *when)
+                        .map(|(ch, (_, since))| (*ch, *since))
+                        .collect();
+                    for (ch, since) in due {
+                        classify.remove(&ch);
+                        let edges = self.classify(&cam, offset, ch, since).await;
+                        if !self.send(edges) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a motion-only event on `channel` since `since` was, from the event search:
+    /// start / end edges for the AI kinds found.
+    async fn classify(&self, cam: &BcCamera, offset: i64, channel: u8, since: i64) -> Vec<Edge> {
+        let now = clock::now_local(offset);
+        let found = cam
+            .search_alarms_on(channel, to_xml(since - 30), to_xml(now))
+            .await
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for a in found {
+            let (Some(s), Some(t)) = (&a.start_time, &a.alarm_type) else {
+                continue;
+            };
+            let kind = Kind::of(t);
+            if kind == Kind::Motion {
+                continue;
+            }
+            let start = from_xml(s).max(since - 30);
+            let end = a.end_time.as_ref().map(from_xml).unwrap_or(now);
+            out.push(Edge {
+                channel,
+                kind,
+                active: true,
+                at: start,
+            });
+            out.push(Edge {
+                channel,
+                kind,
+                active: false,
+                at: end,
+            });
+        }
+        out
+    }
+
+    /// Fallback without pushes: check today's events every [`POLL_EVERY`] and report the
+    /// new ones. `Ok` only when stopped.
+    async fn poll(&self, cam: &BcCamera, offset: i64) -> anyhow::Result<()> {
+        let mut seen: HashSet<(u8, Kind, i64)> = HashSet::new();
+        let mut first = true;
+        loop {
+            if self.stopped() {
+                let _ = cam.logout().await;
+                return Ok(());
+            }
+            let now = clock::now_local(offset);
+            let day = Day::from_local(now);
+            let mut edges = Vec::new();
+            for &ch in &self.channels {
+                let found = cam
+                    .search_alarms_on(ch, to_xml(day.start()), to_xml(now))
+                    .await?;
+                for a in found {
+                    let (Some(s), Some(t)) = (&a.start_time, &a.alarm_type) else {
+                        continue;
+                    };
+                    let kind = Kind::of(t);
+                    let start = from_xml(s);
+                    // The first round only learns what already happened.
+                    if seen.insert((ch, kind, start)) && !first {
+                        let end = a.end_time.as_ref().map(from_xml).unwrap_or(now);
+                        edges.push(Edge {
+                            channel: ch,
+                            kind,
+                            active: true,
+                            at: start,
+                        });
+                        edges.push(Edge {
+                            channel: ch,
+                            kind,
+                            active: false,
+                            at: end,
+                        });
+                    }
+                }
+            }
+            first = false;
+            if !self.send(edges) {
+                return Ok(());
+            }
+            let wake = Instant::now() + POLL_EVERY;
+            while Instant::now() < wake {
+                if self.stopped() {
+                    let _ = cam.logout().await;
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn up(channel: u8, motion: bool, ai: &[&str]) -> AlarmUpdate {
+        AlarmUpdate {
+            channel,
+            motion,
+            ai: ai.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn tracker_reports_starts_and_ends() {
+        let mut t = Tracker::default();
+        assert!(
+            t.update(&[up(0, false, &[]), up(1, false, &[])], 0)
+                .is_empty()
+        );
+        let e = t.update(&[up(0, true, &["people"])], 10);
+        assert_eq!(e.len(), 2);
+        assert!(e.iter().all(|e| e.active && e.channel == 0 && e.at == 10));
+        assert!(e.iter().any(|e| e.kind == Kind::Person));
+        assert!(!t.motion_only(0));
+        // Same state again: nothing new.
+        assert!(t.update(&[up(0, true, &["people"])], 11).is_empty());
+        // The person leaves, motion continues.
+        let e = t.update(&[up(0, true, &[])], 20);
+        assert_eq!(
+            e,
+            vec![Edge {
+                channel: 0,
+                kind: Kind::Person,
+                active: false,
+                at: 20
+            }]
+        );
+        assert!(t.motion_only(0));
+    }
+
+    fn edge(kind: Kind, active: bool, at: i64) -> Edge {
+        Edge {
+            channel: 0,
+            kind,
+            active,
+            at,
+        }
+    }
+
+    #[test]
+    fn alerts_follow_settings_and_cooldown() {
+        let s = settings::Alerts::default(); // motion off, cooldown 30 s
+        let mut a = Alerts::default();
+        // Plain motion is off by default.
+        assert!(
+            a.apply("k", "Cam", &edge(Kind::Motion, true, 0), &s)
+                .is_none()
+        );
+        let first = a.apply("k", "Cam", &edge(Kind::Person, true, 100), &s);
+        assert!(first.is_some());
+        assert_eq!(a.unseen(), 1);
+        // Still going: no second alert.
+        assert!(
+            a.apply("k", "Cam", &edge(Kind::Person, true, 105), &s)
+                .is_none()
+        );
+        a.apply("k", "Cam", &edge(Kind::Person, false, 110), &s);
+        assert_eq!(a.list()[0].end, Some(110));
+        // Back within the cooldown: the same alert reopens.
+        assert!(
+            a.apply("k", "Cam", &edge(Kind::Person, true, 130), &s)
+                .is_none()
+        );
+        assert_eq!(a.list().len(), 1);
+        assert_eq!(a.list()[0].end, None);
+        a.apply("k", "Cam", &edge(Kind::Person, false, 140), &s);
+        // After the cooldown: a new alert.
+        assert!(
+            a.apply("k", "Cam", &edge(Kind::Person, true, 200), &s)
+                .is_some()
+        );
+        assert_eq!(a.list().len(), 2);
+        assert_eq!(a.list()[0].start, 200, "newest first");
+        a.mark_seen();
+        assert_eq!(a.unseen(), 0);
+    }
+
+    #[test]
+    fn camera_and_master_switches() {
+        let mut s = settings::Alerts::default();
+        let mut a = Alerts::default();
+        s.set_camera("k", false);
+        assert!(
+            a.apply("k", "Cam", &edge(Kind::Person, true, 0), &s)
+                .is_none()
+        );
+        assert!(
+            a.apply("other", "Cam 2", &edge(Kind::Person, true, 0), &s)
+                .is_some()
+        );
+        s.enabled = false;
+        assert!(
+            a.apply("third", "Cam 3", &edge(Kind::Person, true, 0), &s)
+                .is_none()
+        );
+    }
+}

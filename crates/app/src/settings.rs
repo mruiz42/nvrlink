@@ -101,7 +101,8 @@ pub struct Alerts {
     pub sound: bool,
     /// 0.0 – 1.0
     pub volume: f32,
-    /// Motion, person, vehicle, animal (in that order).
+    /// Per event kind, indexed by `playback::Kind::index` (motion, animal, vehicle,
+    /// person).
     pub kinds: [bool; 4],
     /// Cameras switched off for alerts (missing = on).
     pub cameras: HashMap<ChannelKey, bool>,
@@ -151,7 +152,8 @@ mod tests {
         assert!(s.video.hw_decoding);
         assert!(s.display.tile_info && s.display.tile_names);
         assert!(s.alerts.enabled && !s.alerts.sound);
-        assert_eq!(s.alerts.kinds, [false, true, true, true]);
+        assert!(!s.alerts.kinds[crate::playback::Kind::Motion.index()]);
+        assert!(s.alerts.kinds[crate::playback::Kind::Person.index()]);
     }
 
     #[test]
