@@ -540,15 +540,18 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
         },
         debug: false,
     };
-    let cam = tokio::time::timeout(Duration::from_secs(15), BcCamera::new(&opts))
-        .await
-        .context("timed out connecting")?
-        .context("could not connect")?;
-    // One login at a time, and none after a rejection (see `LoginGuard`).
+    // One connection and login at a time, and none after a rejection (see `LoginGuard`).
+    // The connection is opened only once it is this tile's turn: opened earlier, it would
+    // sit idle and unauthenticated while other tiles sign in, and with many tiles the
+    // recorder drops it.
     let _turn = o.guard.turn.lock().await;
     if o.guard.rejected() {
         return Err(Rejected.into());
     }
+    let cam = tokio::time::timeout(Duration::from_secs(15), BcCamera::new(&opts))
+        .await
+        .context("timed out connecting")?
+        .context("could not connect")?;
     let login = tokio::time::timeout(Duration::from_secs(15), async {
         if o.guard.allow_weak {
             cam.login().await
@@ -663,16 +666,36 @@ async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ende
 }
 
 async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
-    match run_replay(&tile, &tx, &opts).await {
-        Ok(()) if tile.stopped() => {}
-        Ok(()) => tile.set_state("no more recordings"),
-        Err(e) if is_fatal(&e) => tile.set_error(format!("{e}")),
-        Err(e) => {
-            let msg = format!("{e:#}");
-            if msg.contains("400") || msg.contains("End of Stream") {
-                tile.set_state("no camera on this channel");
-            } else {
-                tile.set_error(msg);
+    // A busy recorder can refuse or drop a playback session; retry a few times, resuming
+    // where the other tiles are by now so this one stays in step with the timeline.
+    const ATTEMPTS: u32 = 5;
+    let started = Instant::now();
+    let mut backoff = Duration::from_secs(1);
+    let mut from = opts.from;
+    for attempt in 1..=ATTEMPTS {
+        match run_replay(&tile, &tx, &opts, from).await {
+            Ok(()) if tile.stopped() => return,
+            Ok(()) => return tile.set_state("no more recordings"),
+            Err(e) if is_fatal(&e) => return tile.set_error(format!("{e}")),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("400") || msg.contains("End of Stream") {
+                    return tile.set_state("no camera on this channel");
+                }
+                if attempt == ATTEMPTS {
+                    return tile.set_error(msg);
+                }
+                log::debug!("playback {}: {msg}; retrying", tile.name);
+                tile.set_state("retrying…");
+                let until = Instant::now() + backoff;
+                while Instant::now() < until {
+                    if tile.stopped() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(8));
+                from = opts.from + started.elapsed().as_secs() as i64 * i64::from(opts.speed);
             }
         }
     }
@@ -696,7 +719,7 @@ async fn send_paced(tile: &Tile, tx: &SyncSender<Au>, mut au: Au) -> bool {
     }
 }
 
-async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts) -> Result<()> {
+async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64) -> Result<()> {
     use crate::clock::{Day, from_xml, to_xml};
     let cam = connect(&o.live).await?;
     tile.set_encryption(cam.encryption());
@@ -710,7 +733,7 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts) -> Result<
         .ok()
         .flatten()
         .map_or(0, |t| i64::from(t.offset().whole_seconds()));
-    let mut at = o.from;
+    let mut at = from;
     let mut empty_days = 0;
     while !tile.stopped() {
         tile.set_state("searching…");

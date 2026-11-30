@@ -185,6 +185,17 @@ pub struct Arrangement {
     /// Cameras pinned to one stream regardless of the resolution setting.
     #[serde(default)]
     pub pins: HashMap<ChannelKey, Pin>,
+    /// Playback keeps its own, smaller layout: every playback tile is a separate session
+    /// the recorder has to read from disk, and a full grid of them overloads it.
+    #[serde(default = "default_playback_preset")]
+    pub playback_preset: String,
+    /// While in playback: the live layout to return to.
+    #[serde(default)]
+    pub live_preset: Option<String>,
+}
+
+fn default_playback_preset() -> String {
+    "4".to_owned()
 }
 
 /// A camera's stream, pinned from the tile's menu.
@@ -215,6 +226,8 @@ impl Arrangement {
             slots: keys.iter().cloned().map(Some).collect(),
             page: 0,
             pins: HashMap::new(),
+            playback_preset: default_playback_preset(),
+            live_preset: None,
         }
     }
 
@@ -309,6 +322,30 @@ impl Arrangement {
         self.trim();
     }
 
+    /// Switch to the playback layout, remembering the live one.
+    pub fn enter_playback(&mut self) {
+        if self.live_preset.is_none() {
+            self.live_preset = Some(self.preset.clone());
+            let p = self.playback_preset.clone();
+            self.set_preset(&p);
+        }
+    }
+
+    /// Back to the live layout, remembering the playback one.
+    pub fn leave_playback(&mut self) {
+        if let Some(live) = self.live_preset.take() {
+            self.playback_preset = self.preset.clone();
+            self.set_preset(&live);
+        }
+    }
+
+    /// Show the page holding `key`, if it is placed.
+    pub fn show(&mut self, key: &str) {
+        if let Some(slot) = self.slot_of(key) {
+            self.page = slot / self.per_page();
+        }
+    }
+
     pub fn next_page(&mut self) {
         self.page = (self.page + 1) % self.page_count();
     }
@@ -347,6 +384,40 @@ impl Arrangement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_keeps_its_own_layout() {
+        let mut a = Arrangement::new(&keys(7));
+        a.set_preset("9");
+        a.enter_playback();
+        assert_eq!(a.preset, "4", "playback opens with the 2x2 default");
+        assert_eq!(a.page_count(), 2);
+        a.set_preset("1");
+        a.leave_playback();
+        assert_eq!(a.preset, "9", "live layout restored");
+        a.enter_playback();
+        assert_eq!(a.preset, "1", "playback layout remembered");
+        // Entering twice must not overwrite the saved live layout.
+        a.enter_playback();
+        a.leave_playback();
+        assert_eq!(a.preset, "9");
+    }
+
+    #[test]
+    fn show_goes_to_the_cameras_page() {
+        let mut a = Arrangement::new(&keys(7));
+        a.enter_playback();
+        a.show("c5");
+        assert_eq!(a.page, 1);
+    }
+
+    #[test]
+    fn old_saves_get_the_playback_default() {
+        let a: Arrangement =
+            serde_json::from_str(r#"{"preset":"9","slots":["c0"],"page":0}"#).unwrap();
+        assert_eq!(a.playback_preset, "4");
+        assert_eq!(a.live_preset, None);
+    }
 
     fn keys(n: usize) -> Vec<ChannelKey> {
         (0..n).map(|i| format!("c{i}")).collect()

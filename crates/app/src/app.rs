@@ -90,6 +90,8 @@ pub fn load_arrangement(
         storage.and_then(|s| eframe::get_value::<Arrangement>(s, storage_key))
     };
     let mut a = saved.unwrap_or_else(|| Arrangement::new(keys));
+    // Saved during playback: the app starts in live view.
+    a.leave_playback();
     a.reconcile(keys);
     if let Some(l) = &o.layout {
         a.set_preset(l);
@@ -643,10 +645,9 @@ impl App {
 
     /// Watch an alert: show its camera, switch to playback, start just before it.
     fn open_alert(&mut self, a: &alerts::Alert) {
-        if let Some(slot) = self.arrangement.slot_of(&a.key) {
-            self.arrangement.page = slot / self.arrangement.per_page();
-        }
+        // Playback has its own layout: switch first, then find the camera's page.
         self.enter_playback_at(Some(a.start - 5));
+        self.arrangement.show(&a.key);
     }
 
     /// Stop everything and show the sign-in screen, with `error` above it.
@@ -669,6 +670,9 @@ impl App {
         }
         self.channels.clear();
         self.playback = None;
+        if self.playback_on {
+            self.arrangement.leave_playback();
+        }
         self.playback_on = false;
         // Signing out also forgets the saved password.
         if let Some(r) = &mut self.remembered {
@@ -751,6 +755,9 @@ impl App {
 
     /// Switch to playback, at device-local time `at` or where playback was left.
     fn enter_playback_at(&mut self, at: Option<i64>) {
+        if !self.playback_on {
+            self.arrangement.enter_playback();
+        }
         self.playback_on = true;
         if self.playback.is_none() {
             let cams = self.cameras();
@@ -978,6 +985,9 @@ impl App {
                     .on_hover_text("Live view")
                     .clicked()
                 {
+                    if self.playback_on {
+                        self.arrangement.leave_playback();
+                    }
                     self.playback_on = false;
                 }
                 if ui
