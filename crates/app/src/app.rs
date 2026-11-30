@@ -18,6 +18,8 @@ use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session
 use crate::pipeline::{self, Repaint, ReplayOpts, Source, Tile, TileStatus};
 use crate::playback::{self, Playback};
 use crate::render::{VideoCallback, VideoRenderer};
+use crate::settings::Settings;
+use crate::settings_ui;
 
 /// Keep pipelines of cameras that left the screen running this long, so flipping pages
 /// back and forth (or dragging a camera away and back) is instant.
@@ -117,6 +119,10 @@ pub struct Init {
     /// Switch to playback as soon as there are cameras.
     pub start_playback: bool,
     pub sidebar: bool,
+    pub settings: Settings,
+    /// `--open-settings`: start on this Settings section.
+    pub open_settings: Option<settings_ui::Section>,
+    /// From `--hw`: `Off` overrides the setting for this run.
     pub hw: HwMode,
     pub repaint: Repaint,
     pub render_state: egui_wgpu::RenderState,
@@ -176,6 +182,10 @@ pub struct App {
     arrangement: Arrangement,
     storage_key: String,
     sidebar: bool,
+    settings: Settings,
+    /// The Settings page is shown instead of the cameras.
+    settings_open: bool,
+    settings_section: settings_ui::Section,
     hw: HwMode,
     repaint: Repaint,
     render_state: egui_wgpu::RenderState,
@@ -276,6 +286,9 @@ impl App {
             arrangement: init.arrangement,
             storage_key: init.storage_key,
             sidebar: init.sidebar,
+            settings: init.settings,
+            settings_open: init.open_settings.is_some(),
+            settings_section: init.open_settings.unwrap_or_default(),
             hw: init.hw,
             repaint: init.repaint,
             render_state: init.render_state,
@@ -296,6 +309,52 @@ impl App {
         let keys: Vec<ChannelKey> = self.channels.iter().map(|c| c.key.clone()).collect();
         self.arrangement = load_arrangement(storage, &self.storage_key, &keys, &self.arrange_opts);
         self.login = None;
+    }
+
+    /// Hardware decoding: off when `--hw off` was given or the setting is off.
+    fn hw_mode(&self) -> HwMode {
+        match self.hw {
+            HwMode::Off => HwMode::Off,
+            _ if !self.settings.video.hw_decoding => HwMode::Off,
+            hw => hw,
+        }
+    }
+
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        let account = self.channels.iter().find_map(|c| match &c.source {
+            Source::Live(o) => Some(format!("{} @ {}:{}", o.user, o.host, o.port)),
+            _ => None,
+        });
+        let cameras: Vec<(String, String)> = self
+            .channels
+            .iter()
+            .filter(|c| matches!(c.source, Source::Live(_)))
+            .map(|c| (c.key.clone(), c.name.clone()))
+            .collect();
+        let cx = settings_ui::Context {
+            account,
+            cameras: &cameras,
+            hw_forced_off: matches!(self.hw, HwMode::Off),
+        };
+        let before = self.settings.clone();
+        let action = egui::CentralPanel::default()
+            .show(ui, |ui| {
+                settings_ui::show(ui, &mut self.settings_section, &mut self.settings, &cx)
+            })
+            .inner;
+        if self.settings.video.hw_decoding != before.video.hw_decoding {
+            // Restart the pipelines with the new decoder choice.
+            self.stop_all();
+            self.running.clear();
+        }
+        match action {
+            Some(settings_ui::Action::Close) => self.settings_open = false,
+            Some(settings_ui::Action::SignOut) => {
+                self.settings_open = false;
+                self.sign_out();
+            }
+            None => {}
+        }
     }
 
     /// Stop everything and go back to the sign-in screen.
@@ -459,7 +518,7 @@ impl App {
                 pipeline::spawn(
                     tile.clone(),
                     source.clone(),
-                    self.hw,
+                    self.hw_mode(),
                     self.repaint.clone(),
                     self.rt.handle(),
                 );
@@ -557,17 +616,12 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self
-                    .channels
-                    .iter()
-                    .any(|c| matches!(c.source, Source::Live(_)))
-                    && ui
-                        .button("Sign out")
-                        .on_hover_text("Disconnect and return to the sign-in screen")
-                        .clicked()
+                if ui
+                    .selectable_label(self.settings_open, egui::RichText::new("⚙").size(16.0))
+                    .on_hover_text("Settings")
+                    .clicked()
                 {
-                    self.sign_out();
-                    return;
+                    self.settings_open = !self.settings_open;
                 }
                 let playing = self
                     .running
@@ -759,15 +813,33 @@ impl App {
                 },
             ));
         }
-        shadow_text(
-            painter,
-            rect.min + vec2(8.0, 6.0),
-            Align2::LEFT_TOP,
-            name,
-            15.0,
-            Color32::WHITE,
-        );
-        if let (Some(s), Some((w, h))) = (&st, res) {
+        if self.settings.display.tile_names {
+            shadow_text(
+                painter,
+                rect.min + vec2(8.0, 6.0),
+                Align2::LEFT_TOP,
+                name,
+                15.0,
+                Color32::WHITE,
+            );
+        }
+        // An unencrypted connection is always flagged, even with stream details hidden.
+        if !self.settings.display.tile_info
+            && let Some(s) = &st
+            && s.encryption.is_some_and(|e| !e.is_strong())
+        {
+            shadow_text(
+                painter,
+                pos2(rect.min.x + 8.0, rect.max.y - 6.0),
+                Align2::LEFT_BOTTOM,
+                "⚠ NOT ENCRYPTED",
+                12.0,
+                Color32::from_rgb(255, 180, 90),
+            );
+        }
+        if self.settings.display.tile_info
+            && let (Some(s), Some((w, h))) = (&st, res)
+        {
             let mut info = format!(
                 "{} {w}×{h} · {:.0} fps · {}",
                 s.codec.unwrap_or("?"),
@@ -982,6 +1054,15 @@ impl eframe::App for App {
         }
         let mut actions = Vec::new();
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        if self.settings_open {
+            self.settings_page(ui);
+            if self.screenshot.is_some() {
+                // Nothing else repaints this page; keep the screenshot timer ticking.
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            self.maybe_screenshot(&ctx);
+            return;
+        }
         if self.playback_on {
             let cams = self.cameras();
             let rows: Vec<(ChannelKey, String)> = self
@@ -1095,6 +1176,7 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, &self.storage_key, &self.arrangement);
         eframe::set_value(storage, "sidebar", &self.sidebar);
+        eframe::set_value(storage, crate::settings::STORAGE_KEY, &self.settings);
         if let Some(r) = &self.remembered {
             eframe::set_value(storage, login::STORAGE_KEY, r);
         }

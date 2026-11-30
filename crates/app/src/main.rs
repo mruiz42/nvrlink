@@ -8,6 +8,8 @@ mod login;
 mod pipeline;
 mod playback;
 mod render;
+mod settings;
+mod settings_ui;
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -45,6 +47,8 @@ OPTIONS:
                              video and commands then cross the network readable
     --test-drag <FROM>TO>    Developer aid: script a mouse drag 2.5 s after start
                              (FROM/TO: slot:N, cam:N or sidebar)
+    --open-settings <SECTION> Developer aid: start on the Settings page
+                             (account, video, display, alerts or about)
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
     --screenshot-after <S>   [default: 5]
 
@@ -66,6 +70,7 @@ struct Args {
     fresh: bool,
     playback: bool,
     allow_unencrypted: bool,
+    open_settings: Option<settings_ui::Section>,
     test_drag: Option<String>,
     screenshot: Option<PathBuf>,
     screenshot_after: f32,
@@ -98,6 +103,7 @@ fn parse_args() -> Result<Args> {
         fresh: false,
         playback: false,
         allow_unencrypted: false,
+        open_settings: None,
         test_drag: None,
         screenshot: None,
         screenshot_after: 5.0,
@@ -136,6 +142,13 @@ fn parse_args() -> Result<Args> {
             "--fresh" => a.fresh = true,
             "--playback" => a.playback = true,
             "--allow-unencrypted" => a.allow_unencrypted = true,
+            "--open-settings" => {
+                let v = val()?;
+                a.open_settings = Some(
+                    settings_ui::Section::parse(&v)
+                        .with_context(|| format!("unknown settings section {v}"))?,
+                );
+            }
             "--test-drag" => a.test_drag = Some(val()?),
             "--screenshot" => a.screenshot = Some(PathBuf::from(val()?)),
             "--screenshot-after" => a.screenshot_after = val()?.parse()?,
@@ -280,6 +293,10 @@ fn main() -> Result<()> {
                 .storage
                 .and_then(|s| eframe::get_value::<bool>(s, "sidebar"))
                 .unwrap_or(true);
+            let settings: settings::Settings = cc
+                .storage
+                .and_then(|s| eframe::get_value(s, settings::STORAGE_KEY))
+                .unwrap_or_default();
 
             Ok(Box::new(app::App::new(app::Init {
                 channels,
@@ -290,6 +307,8 @@ fn main() -> Result<()> {
                 connect_opts,
                 start_playback: args.playback,
                 sidebar,
+                settings,
+                open_settings: args.open_settings,
                 hw: args.hw,
                 repaint,
                 render_state: rs,

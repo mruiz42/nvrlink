@@ -1,0 +1,188 @@
+//! User settings: what the Settings page edits. Stored with the window state under
+//! [`STORAGE_KEY`]; every field has a default, so settings saved by an older version (or
+//! none at all) still load.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::layout::ChannelKey;
+
+pub const STORAGE_KEY: &str = "settings";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub video: Video,
+    pub display: Display,
+    pub alerts: Alerts,
+}
+
+/// Which stream each tile plays.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    /// Main (HD) stream for big tiles, sub stream for small ones.
+    #[default]
+    Auto,
+    /// Sub stream everywhere: lightest on the recorder and the network.
+    AllSub,
+    /// Main stream everywhere.
+    AllMain,
+}
+
+impl Resolution {
+    pub const ALL: [Resolution; 3] = [Resolution::Auto, Resolution::AllSub, Resolution::AllMain];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Resolution::Auto => "Auto",
+            Resolution::AllSub => "Always SD",
+            Resolution::AllMain => "Always HD",
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            Resolution::Auto => "HD for large tiles (single view, the big tile), SD for small ones",
+            Resolution::AllSub => "Low-resolution sub stream on every tile",
+            Resolution::AllMain => {
+                "Full-resolution main stream on every tile (heavy on the recorder)"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Video {
+    pub resolution: Resolution,
+    /// Use the GPU video decoder when there is one.
+    pub hw_decoding: bool,
+}
+
+impl Default for Video {
+    fn default() -> Self {
+        Self {
+            resolution: Resolution::Auto,
+            hw_decoding: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Display {
+    /// Codec, size, fps, bitrate and encryption at the bottom of each tile.
+    pub tile_info: bool,
+    /// Camera name at the top of each tile.
+    pub tile_names: bool,
+}
+
+impl Default for Display {
+    fn default() -> Self {
+        Self {
+            tile_info: true,
+            tile_names: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Alerts {
+    pub enabled: bool,
+    /// Flash the camera's tile.
+    pub highlight: bool,
+    /// Add the alert to the alert list.
+    pub list: bool,
+    /// Desktop notification.
+    pub notify: bool,
+    /// Play a chime.
+    pub sound: bool,
+    /// 0.0 – 1.0
+    pub volume: f32,
+    /// Motion, person, vehicle, animal (in that order).
+    pub kinds: [bool; 4],
+    /// Cameras switched off for alerts (missing = on).
+    pub cameras: HashMap<ChannelKey, bool>,
+    /// Further alerts for the same camera and kind within this many seconds extend the
+    /// current one instead of raising a new one.
+    pub cooldown_s: u32,
+}
+
+impl Default for Alerts {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            highlight: true,
+            list: true,
+            notify: true,
+            sound: false,
+            volume: 0.6,
+            // Plain motion is noisy (trees, rain, headlights): off by default.
+            kinds: [false, true, true, true],
+            cameras: HashMap::new(),
+            cooldown_s: 30,
+        }
+    }
+}
+
+impl Alerts {
+    pub fn camera_on(&self, key: &str) -> bool {
+        self.cameras.get(key).copied().unwrap_or(true)
+    }
+    pub fn set_camera(&mut self, key: &str, on: bool) {
+        if on {
+            self.cameras.remove(key);
+        } else {
+            self.cameras.insert(key.to_owned(), false);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let s = Settings::default();
+        assert_eq!(s.video.resolution, Resolution::Auto);
+        assert!(s.video.hw_decoding);
+        assert!(s.display.tile_info && s.display.tile_names);
+        assert!(s.alerts.enabled && !s.alerts.sound);
+        assert_eq!(s.alerts.kinds, [false, true, true, true]);
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut s = Settings::default();
+        s.video.resolution = Resolution::AllMain;
+        s.display.tile_info = false;
+        s.alerts.set_camera("192.0.2.10:9000/ch1", false);
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
+    }
+
+    #[test]
+    fn partial_or_old_values_load() {
+        // Saved by an older version: missing sections and fields take their defaults.
+        let s: Settings = serde_json::from_str(r#"{"display": {"tile_info": false}}"#).unwrap();
+        assert!(!s.display.tile_info);
+        assert!(s.display.tile_names);
+        assert_eq!(s.video, Video::default());
+        assert_eq!(s.alerts, Alerts::default());
+        let empty: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, Settings::default());
+    }
+
+    #[test]
+    fn camera_switches() {
+        let mut a = Alerts::default();
+        assert!(a.camera_on("x"));
+        a.set_camera("x", false);
+        assert!(!a.camera_on("x"));
+        a.set_camera("x", true);
+        assert!(a.camera_on("x") && a.cameras.is_empty());
+    }
+}
