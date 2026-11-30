@@ -296,6 +296,67 @@ impl Pacer {
     }
 }
 
+/// Diagnostics for playback: how much video the recorder delivers per second of wall
+/// time. Below the playback speed, playback has to freeze while it waits for more.
+struct DeliveryRate {
+    since: Instant,
+    last_at: Option<Instant>,
+    last_us: Option<u32>,
+    media_us: i64,
+    frames: u32,
+    longest_gap: Duration,
+}
+
+impl DeliveryRate {
+    const WINDOW: Duration = Duration::from_secs(5);
+
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            last_at: None,
+            last_us: None,
+            media_us: 0,
+            frames: 0,
+            longest_gap: Duration::ZERO,
+        }
+    }
+
+    /// Record a frame; every few seconds returns a summary line for the log.
+    fn frame(&mut self, us: u32, now: Instant) -> Option<String> {
+        if let Some(l) = self.last_us {
+            let d = i64::from(us.wrapping_sub(l));
+            if d <= Pacer::MAX_STEP_US {
+                self.media_us += d;
+            }
+        }
+        if let Some(at) = self.last_at {
+            self.longest_gap = self.longest_gap.max(now - at);
+        }
+        self.last_us = Some(us);
+        self.last_at = Some(now);
+        self.frames += 1;
+        let wall = now - self.since;
+        if wall < Self::WINDOW {
+            return None;
+        }
+        let line = format!(
+            "received {:.1} s of video in {:.1} s ({:.2}x), {} frames, longest gap {} ms",
+            self.media_us as f64 / 1e6,
+            wall.as_secs_f64(),
+            self.media_us as f64 / 1e6 / wall.as_secs_f64(),
+            self.frames,
+            self.longest_gap.as_millis()
+        );
+        *self = Self {
+            since: now,
+            last_at: Some(now),
+            last_us: Some(us),
+            ..Self::new()
+        };
+        Some(line)
+    }
+}
+
 /// Sleep until `due`, waking early if the tile stops. False if it stopped.
 fn wait_until(tile: &Tile, due: Instant) -> bool {
     loop {
@@ -689,6 +750,7 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts) -> Result<
         }
         tile.set_state("waiting for video…");
         let mut got_video = false;
+        let mut rate = DeliveryRate::new();
         // (Unix seconds, µs counter) of the last key frame, to place P-frames in time.
         let mut base: Option<(i64, u32)> = None;
         loop {
@@ -714,6 +776,9 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts) -> Result<
             };
             if let (true, Some(t)) = (key, time) {
                 base = Some((i64::from(t), us));
+            }
+            if let Some(line) = rate.frame(us, Instant::now()) {
+                log::debug!("playback {} ({}x): {line}", tile.name, o.speed);
             }
             if let Some((t, us0)) = base {
                 let pos = t + i64::from(us.wrapping_sub(us0) / 1_000_000) + offset;
