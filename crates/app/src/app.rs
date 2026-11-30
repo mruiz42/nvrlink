@@ -759,8 +759,9 @@ impl App {
         let Some(pb) = &mut self.playback else { return };
         match at {
             Some(t) => pb.open_at(t),
-            // Resume where we left off, with fresh pipelines.
-            None if pb.day.is_some() => pb.resume(),
+            // Resume where we left off, with fresh pipelines (unless the start is still
+            // being chosen: that carries on by itself).
+            None if pb.ready() => pb.resume(),
             None => {}
         }
     }
@@ -840,8 +841,10 @@ impl App {
             let stream = self.stream_for(&ch.key);
             let source = match (&ch.source, &self.playback, self.playback_on) {
                 (Source::Live(o), Some(pb), true) => {
-                    if paused {
-                        continue; // keep the last picture, run nothing
+                    // Paused: keep the last picture, run nothing. Not ready: the start
+                    // position isn't chosen yet.
+                    if paused || !pb.ready() {
+                        continue;
                     }
                     Source::Replay(ReplayOpts {
                         live: LiveOpts {

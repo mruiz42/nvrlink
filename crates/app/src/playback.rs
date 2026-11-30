@@ -91,6 +91,29 @@ struct Shared {
     error: Option<String>,
 }
 
+/// Where playback opens by default, given `now` and each camera's newest recording end
+/// today (device-local seconds).
+///
+/// Five minutes ago, unless a camera's recordings don't reach that far yet (the recorder
+/// lists footage some time after writing it): then just before the earliest of those
+/// ends, so every recording camera opens on footage. Cameras whose newest recording
+/// ended over an hour before the newest of all (motion-only recording, offline) are left
+/// out, so they don't pull playback hours into the past; they skip ahead to their next
+/// recording as before.
+pub fn safe_start(now: i64, latest_ends: &[i64]) -> i64 {
+    const MARGIN: i64 = 30;
+    let default = now - 300;
+    let Some(&newest) = latest_ends.iter().max() else {
+        return default;
+    };
+    latest_ends
+        .iter()
+        .copied()
+        .filter(|&e| e >= newest - 3600)
+        .min()
+        .map_or(default, |e| default.min(e - MARGIN))
+}
+
 pub struct Playback {
     shared: Arc<Mutex<Shared>>,
     /// Selected day (None until the device's clock is known).
@@ -125,6 +148,9 @@ pub struct Playback {
     scroll_to_selected: bool,
     /// Where to start once the device clock is known (instead of five minutes ago).
     start_at: Option<i64>,
+    /// Opening without a time: waiting (since when) for today's recordings to choose a
+    /// start every camera has footage for. No pipelines run meanwhile.
+    choosing_start: Option<Instant>,
 }
 
 /// One row of the event list: an event on a camera (overlapping events of the same kind
@@ -203,6 +229,7 @@ impl Playback {
             selected: None,
             scroll_to_selected: false,
             start_at: None,
+            choosing_start: None,
         };
         // Learn the device's clock first: it decides what "today" is.
         if let Some((_, opts)) = cams.first() {
@@ -260,6 +287,11 @@ impl Playback {
         self.seek_now(t);
     }
 
+    /// False while the start position is still being chosen: no pipelines should run.
+    pub fn ready(&self) -> bool {
+        self.day.is_some() && self.choosing_start.is_none()
+    }
+
     pub fn is_seeking(&self) -> bool {
         self.seeking
             .is_some_and(|s| s.elapsed() < std::time::Duration::from_secs(8))
@@ -277,6 +309,8 @@ impl Playback {
     }
 
     fn seek_now(&mut self, t: i64) {
+        // An explicit position settles any pending choice of start.
+        self.choosing_start = None;
         self.notice = None;
         if !self.paused {
             self.seeking = Some(Instant::now());
@@ -319,12 +353,39 @@ impl Playback {
     pub fn update(&mut self, cams: &Cameras, rt: &tokio::runtime::Handle, repaint: &Repaint) {
         let Some(offset) = self.offset() else { return };
         if self.day.is_none() {
-            // Start where asked, or five minutes ago, like opening the last bit of footage.
-            let t = self
-                .start_at
-                .take()
-                .unwrap_or_else(|| clock::now_local(offset) - 300);
-            self.seek_now(t);
+            match self.start_at.take() {
+                Some(t) => self.seek_now(t),
+                None => {
+                    // Fetch today's recordings first (see `safe_start`); show the
+                    // provisional position on the timeline meanwhile.
+                    let now = clock::now_local(offset);
+                    let today = Day::from_local(now);
+                    self.playhead = now - 300;
+                    self.day = Some(today);
+                    self.month = Some(today.first_of_month());
+                    self.choosing_start = Some(Instant::now());
+                }
+            }
+        }
+        if let Some(since) = self.choosing_start {
+            let day = self.day.expect("set with choosing_start");
+            let ends = {
+                let s = self.shared.lock().unwrap();
+                let loaded =
+                    s.recordings.contains_key(&day) && !s.loading.contains(&format!("day {day:?}"));
+                loaded.then(|| {
+                    s.recordings[&day]
+                        .values()
+                        .filter_map(|recs| recs.iter().map(|r| from_xml(&r.end)).max())
+                        .collect::<Vec<_>>()
+                })
+            };
+            // Don't wait forever on a slow search: fall back to five minutes ago.
+            if ends.is_some() || since.elapsed() > std::time::Duration::from_secs(8) {
+                self.choosing_start = None;
+                let now = clock::now_local(offset);
+                self.seek_now(safe_start(now, &ends.unwrap_or_default()));
+            }
         }
         if let Some(day) = self.pending_day {
             let loaded = {
@@ -1105,6 +1166,25 @@ fn record_color(types: &[String]) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_start_defaults_to_five_minutes_ago() {
+        assert_eq!(safe_start(10_000, &[]), 9_700);
+        // Every camera has footage past that point.
+        assert_eq!(safe_start(10_000, &[9_950, 9_990]), 9_700);
+    }
+
+    #[test]
+    fn safe_start_waits_for_the_camera_furthest_behind() {
+        // One camera's recordings only reach 9_500.
+        assert_eq!(safe_start(10_000, &[9_990, 9_500, 9_980]), 9_470);
+    }
+
+    #[test]
+    fn safe_start_ignores_cameras_hours_behind() {
+        // A motion-only camera last recorded two hours ago.
+        assert_eq!(safe_start(10_000, &[9_990, 2_800, 9_600]), 9_570);
+    }
 
     fn ev(start: i64, end: i64, kind: Kind) -> Event {
         Event { start, end, kind }

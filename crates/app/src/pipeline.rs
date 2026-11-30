@@ -212,12 +212,18 @@ pub fn spawn(
 ) {
     // Small queue: live view should show the newest picture, never a backlog.
     let (tx, rx) = sync_channel::<Au>(8);
+    // The recorder sends playback in bursts; show those frames at their own pace.
+    // (Live view is shown as it arrives, and file replays are paced when read.)
+    let pacer = match &source {
+        Source::Replay(o) => Some(Pacer::new(o.speed)),
+        _ => None,
+    };
     {
         let tile = tile.clone();
         std::thread::Builder::new()
             .name(format!("decode-{}", tile.id))
             .spawn(move || {
-                decode_loop(&tile, rx, hw, &repaint);
+                decode_loop(&tile, rx, hw, &repaint, pacer);
                 tile.decoder_done.store(true, Ordering::Release);
             })
             .expect("spawn decode thread");
@@ -242,7 +248,75 @@ pub fn spawn(
     }
 }
 
-fn decode_loop(tile: &Tile, rx: Receiver<Au>, hw: HwMode, repaint: &Repaint) {
+/// Presentation clock for playback: when to show each frame, from the camera's
+/// timestamps, so frames that arrive in a burst still appear evenly spaced.
+struct Pacer {
+    speed: u32,
+    /// (wall time, media time in µs) that the clock counts from.
+    anchor: Option<(Instant, i64)>,
+    /// Media time of the latest frame, in µs, unwrapped.
+    media: i64,
+    /// The latest frame's raw 32-bit µs counter.
+    last: Option<u32>,
+}
+
+impl Pacer {
+    /// A frame this late is shown at once and the clock restarts from it, so the frames
+    /// after a delivery gap keep their spacing instead of rushing to catch up.
+    const SLIP: Duration = Duration::from_millis(100);
+    /// A larger jump between frames (a gap in the recording, a seek) restarts the clock.
+    const MAX_STEP_US: i64 = 5_000_000;
+
+    fn new(speed: u32) -> Self {
+        Self {
+            speed: speed.max(1),
+            anchor: None,
+            media: 0,
+            last: None,
+        }
+    }
+
+    /// When to show the frame with timestamp `us` that is ready at `now`.
+    fn due(&mut self, us: u32, now: Instant) -> Instant {
+        // The counter wraps every ~71 minutes; a backwards step reads as a huge one.
+        let step = self.last.map(|l| i64::from(us.wrapping_sub(l)));
+        self.last = Some(us);
+        match step {
+            Some(d) if d <= Self::MAX_STEP_US => self.media += d,
+            _ => self.anchor = None,
+        }
+        let (t0, m0) = *self.anchor.get_or_insert((now, self.media));
+        let offset = (self.media - m0) / i64::from(self.speed);
+        let due = t0 + Duration::from_micros(offset.max(0) as u64);
+        if now > due + Self::SLIP {
+            self.anchor = Some((now, self.media));
+            return now;
+        }
+        due
+    }
+}
+
+/// Sleep until `due`, waking early if the tile stops. False if it stopped.
+fn wait_until(tile: &Tile, due: Instant) -> bool {
+    loop {
+        if tile.stopped() {
+            return false;
+        }
+        let left = due.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+fn decode_loop(
+    tile: &Tile,
+    rx: Receiver<Au>,
+    hw: HwMode,
+    repaint: &Repaint,
+    mut pacer: Option<Pacer>,
+) {
     // Create the decoder up front (assuming H.264; swapped if the stream says otherwise):
     // opening a hardware device can take a second, which must not happen while frames queue.
     let mut dec: Option<Decoder> = match Decoder::new(Codec::H264, hw) {
@@ -303,6 +377,13 @@ fn decode_loop(tile: &Tile, rx: Receiver<Au>, hw: HwMode, repaint: &Repaint) {
                         "software"
                     });
                     drop(s);
+                    if let (Some(p), Some(pts)) = (pacer.as_mut(), f.pts_us) {
+                        // The camera's µs counter is 32 bits; Au carries it widened.
+                        let due = p.due(pts as u32, Instant::now());
+                        if !wait_until(tile, due) {
+                            return;
+                        }
+                    }
                     *tile.latest.lock().unwrap() = Some(Arc::new(f));
                     repaint();
                 }
@@ -670,6 +751,55 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const FRAME: u32 = 66_666; // 15 fps
+
+    #[test]
+    fn pacer_spreads_a_burst_by_timestamps() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(1);
+        // Five frames arriving at the same instant.
+        let due: Vec<_> = (0..5).map(|i| p.due(i * FRAME, t0) - t0).collect();
+        for (i, d) in due.iter().enumerate() {
+            assert_eq!(d.as_micros(), u128::from(i as u32 * FRAME));
+        }
+    }
+
+    #[test]
+    fn pacer_speed_shortens_spacing() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(4);
+        p.due(0, t0);
+        assert_eq!((p.due(4 * FRAME, t0) - t0).as_micros(), u128::from(FRAME));
+    }
+
+    #[test]
+    fn pacer_slips_after_a_delivery_gap() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(1);
+        p.due(0, t0);
+        // The next frame is a second late: shown at once…
+        let late = t0 + Duration::from_secs(1);
+        assert_eq!(p.due(FRAME, late), late);
+        // …and the ones after it keep their spacing from there.
+        assert_eq!(
+            p.due(2 * FRAME, late) - late,
+            Duration::from_micros(FRAME.into())
+        );
+    }
+
+    #[test]
+    fn pacer_handles_counter_wrap_and_jumps() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(1);
+        p.due(u32::MAX - 10, t0);
+        // Wrapping forward by one frame is a normal step.
+        let d = p.due(FRAME - 11, t0) - t0;
+        assert_eq!(d.as_micros(), u128::from(FRAME));
+        // A jump of a minute restarts the clock: shown now.
+        let later = t0 + Duration::from_millis(70);
+        assert_eq!(p.due(FRAME + 60_000_000, later), later);
+    }
 
     fn opts(guard: Arc<LoginGuard>) -> LiveOpts {
         LiveOpts {
