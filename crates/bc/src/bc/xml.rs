@@ -51,6 +51,24 @@ pub struct BcXml {
 	/// Preview xml is used as part of the stream request to set the stream quality and channel
 	#[serde(default, rename = "Preview", skip_serializing_if = "Option::is_none")]
 	pub preview: Option<Preview>,
+	/// nvrlink: days with recordings (calendar)
+	#[serde(default, rename = "DayRecords", skip_serializing_if = "Option::is_none")]
+	pub day_records: Option<DayRecords>,
+	/// nvrlink: recording search / open / playback / download parameters and results
+	#[serde(default, rename = "FileInfoList", skip_serializing_if = "Option::is_none")]
+	pub file_info_list: Option<FileInfoList>,
+	/// nvrlink: a playback request (serialize only). Field order must match the official
+	/// app exactly: the NVR rejects requests whose elements are in another order.
+	#[serde(
+		default,
+		rename = "FileInfoList",
+		skip_deserializing,
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub file_info_request: Option<FileInfoRequestList>,
+	/// nvrlink: playback seek
+	#[serde(default, rename = "ReplaySeek", skip_serializing_if = "Option::is_none")]
+	pub replay_seek: Option<ReplaySeek>,
 	#[serde(
 		default,
 		rename = "SystemGeneral",
@@ -435,6 +453,281 @@ pub struct Preview {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub stream_type: Option<String>,
+}
+
+/// Date and time as used by the playback messages (device-local time).
+#[derive(PartialEq, Eq, PartialOrd, Ord, Default, Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct XmlTime {
+	/// Year, e.g. 2026
+	pub year: i32,
+	/// Month 1-12
+	pub month: u8,
+	/// Day of month 1-31
+	pub day: u8,
+	/// Hour 0-23
+	pub hour: u8,
+	/// Minute 0-59
+	pub minute: u8,
+	/// Second 0-59
+	pub second: u8,
+}
+
+/// DayRecords xml: asks which days in a range have recordings, per channel.
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct DayRecords {
+	/// XML Version
+	#[serde(rename = "@version")]
+	pub version: String,
+	/// Range start
+	#[serde(rename = "startTime")]
+	pub start_time: XmlTime,
+	/// Range end
+	#[serde(rename = "endTime")]
+	pub end_time: XmlTime,
+	/// One entry per channel
+	#[serde(rename = "DayRecordList")]
+	pub day_record_list: DayRecordList,
+}
+
+/// List of [DayRecord]
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct DayRecordList {
+	/// Entries
+	#[serde(default, rename = "DayRecord")]
+	pub items: Vec<DayRecord>,
+}
+
+/// Days with recordings for one channel
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct DayRecord {
+	/// Position in the list
+	pub index: u32,
+	/// Channel, counted from 0
+	#[serde(rename = "channelId")]
+	pub channel_id: u8,
+	/// Days that have recordings (reply only)
+	#[serde(rename = "dayTypeList", skip_serializing_if = "Option::is_none")]
+	pub day_type_list: Option<DayTypeList>,
+}
+
+/// List of [DayType]
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct DayTypeList {
+	/// Entries
+	#[serde(default, rename = "dayType")]
+	pub items: Vec<DayType>,
+}
+
+/// A day with recordings
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct DayType {
+	/// Day of month
+	pub index: u32,
+	/// Recording kind, e.g. "normal"
+	#[serde(rename = "type")]
+	pub kind: String,
+}
+
+/// FileInfoList xml: used by search, open, playback, stop and download.
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct FileInfoList {
+	/// XML Version
+	#[serde(rename = "@version")]
+	pub version: String,
+	/// Entries
+	#[serde(default, rename = "FileInfo")]
+	pub items: Vec<FileInfo>,
+}
+
+/// One recording, or the parameters of a playback request. Every field is optional because
+/// each message uses a different subset.
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct FileInfo {
+	/// 0 in all observed requests
+	#[serde(rename = "searchAITrack", skip_serializing_if = "Option::is_none")]
+	pub search_ai_track: Option<u32>,
+	/// Channel, counted from 0
+	#[serde(rename = "channelId", skip_serializing_if = "Option::is_none")]
+	pub channel_id: Option<u8>,
+	/// Search handle
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub handle: Option<u32>,
+	/// Recording name
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub name: Option<String>,
+	/// 1 when the recording has audio
+	#[serde(rename = "containsAudio", skip_serializing_if = "Option::is_none")]
+	pub contains_audio: Option<u8>,
+	/// Comma separated recording types (sched, md, people, …)
+	#[serde(rename = "recordType", skip_serializing_if = "Option::is_none")]
+	pub record_type: Option<String>,
+	/// Record types to search for
+	#[serde(rename = "fileRecordType", skip_serializing_if = "Option::is_none")]
+	pub file_record_type: Option<FileRecordType>,
+	/// 1 when a sub-stream copy exists
+	#[serde(rename = "supportSub", skip_serializing_if = "Option::is_none")]
+	pub support_sub: Option<u8>,
+	/// Playback speed (1 = normal)
+	#[serde(rename = "playSpeed", skip_serializing_if = "Option::is_none")]
+	pub play_speed: Option<u32>,
+	/// "mainStream" or "subStream"
+	#[serde(rename = "streamType", skip_serializing_if = "Option::is_none")]
+	pub stream_type: Option<String>,
+	/// Size in bytes, low 32 bits
+	#[serde(rename = "sizeL", skip_serializing_if = "Option::is_none")]
+	pub size_l: Option<u64>,
+	/// Size in bytes, high 32 bits
+	#[serde(rename = "sizeH", skip_serializing_if = "Option::is_none")]
+	pub size_h: Option<u64>,
+	/// Start time
+	#[serde(rename = "startTime", skip_serializing_if = "Option::is_none")]
+	pub start_time: Option<XmlTime>,
+	/// End time
+	#[serde(rename = "endTime", skip_serializing_if = "Option::is_none")]
+	pub end_time: Option<XmlTime>,
+	/// Number of files in a download
+	#[serde(rename = "FileCount", skip_serializing_if = "Option::is_none")]
+	pub file_count: Option<u32>,
+}
+
+/// A playback request: a FileInfoList holding one [FileInfoRequest].
+#[derive(PartialEq, Eq, Debug, Clone, Serialize)]
+pub struct FileInfoRequestList {
+	/// XML Version
+	#[serde(rename = "@version")]
+	pub version: String,
+	/// The request
+	#[serde(rename = "FileInfo")]
+	pub item: FileInfoRequest,
+}
+
+/// The FileInfo of each playback request, with elements in the official app's order.
+#[derive(PartialEq, Eq, Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum FileInfoRequest {
+	/// MSG_ID_FILE_SEARCH_START
+	SearchStart {
+		/// 0
+		#[serde(rename = "searchAITrack")]
+		search_ai_track: u32,
+		/// Channel (from 0)
+		#[serde(rename = "channelId")]
+		channel_id: u8,
+		/// mainStream / subStream
+		#[serde(rename = "streamType")]
+		stream_type: String,
+		/// "manual, sched, …, " (note the trailing ", ")
+		#[serde(rename = "recordType")]
+		record_type: String,
+		/// The same types as a list
+		#[serde(rename = "fileRecordType")]
+		file_record_type: FileRecordType,
+		/// Range start
+		#[serde(rename = "startTime")]
+		start_time: XmlTime,
+		/// Range end
+		#[serde(rename = "endTime")]
+		end_time: XmlTime,
+	},
+	/// MSG_ID_FILE_SEARCH_NEXT / MSG_ID_FILE_SEARCH_END
+	SearchHandle {
+		/// Channel (from 0)
+		#[serde(rename = "channelId")]
+		channel_id: u8,
+		/// 0
+		#[serde(rename = "searchAITrack")]
+		search_ai_track: u32,
+		/// From the SearchStart reply
+		handle: u32,
+	},
+	/// MSG_ID_REPLAY_OPEN
+	Open {
+		/// Channel (from 0)
+		#[serde(rename = "channelId")]
+		channel_id: u8,
+		/// Recording name
+		name: String,
+		/// 0
+		#[serde(rename = "supportSub")]
+		support_sub: u8,
+		/// Speed, 1 = normal
+		#[serde(rename = "playSpeed")]
+		play_speed: u32,
+		/// mainStream / subStream
+		#[serde(rename = "streamType")]
+		stream_type: String,
+	},
+	/// MSG_ID_REPLAY_START
+	Play {
+		/// Channel (from 0)
+		#[serde(rename = "channelId")]
+		channel_id: u8,
+		/// 0
+		#[serde(rename = "supportSub")]
+		support_sub: u8,
+		/// mainStream / subStream
+		#[serde(rename = "streamType")]
+		stream_type: String,
+		/// Where to start
+		#[serde(rename = "startTime")]
+		start_time: XmlTime,
+		/// Speed, 1 = normal
+		#[serde(rename = "playSpeed")]
+		play_speed: u32,
+	},
+	/// MSG_ID_REPLAY_STOP
+	Stop {
+		/// Channel (from 0)
+		#[serde(rename = "channelId")]
+		channel_id: u8,
+		/// Recording name
+		name: String,
+		/// mainStream / subStream
+		#[serde(rename = "streamType")]
+		stream_type: String,
+	},
+	/// MSG_ID_REPLAY_DOWNLOAD
+	Download {
+		/// Channel (from 0)
+		#[serde(rename = "channelId")]
+		channel_id: u8,
+		/// 0
+		#[serde(rename = "supportSub")]
+		support_sub: u8,
+		/// mainStream / subStream
+		#[serde(rename = "streamType")]
+		stream_type: String,
+		/// Range start
+		#[serde(rename = "startTime")]
+		start_time: XmlTime,
+		/// Range end
+		#[serde(rename = "endTime")]
+		end_time: XmlTime,
+	},
+}
+
+/// Record types to search for
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct FileRecordType {
+	/// Entries
+	#[serde(default, rename = "i")]
+	pub items: Vec<String>,
+}
+
+/// ReplaySeek xml
+#[derive(PartialEq, Eq, Default, Debug, Clone, Deserialize, Serialize)]
+pub struct ReplaySeek {
+	/// XML Version
+	#[serde(rename = "@version")]
+	pub version: String,
+	/// 0 in the observed request
+	#[serde(rename = "channelId")]
+	pub channel_id: u8,
+	/// Tag echoed in the header of the data packets that follow
+	pub seq: u32,
+	/// Where to seek to
+	#[serde(rename = "seekTime")]
+	pub seek_time: XmlTime,
 }
 
 /// Extension xml

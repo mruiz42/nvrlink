@@ -32,6 +32,7 @@ mod pirstate;
 mod ptz;
 mod pushinfo;
 mod reboot;
+mod replay;
 mod resolution;
 mod services;
 mod set_helpers;
@@ -60,6 +61,7 @@ pub use ptz::Direction;
 pub use pushinfo::PhoneType;
 pub use resolution::*;
 use std::sync::Arc;
+pub use replay::Recording;
 pub use stream::{StreamData, StreamKind, VideoStream};
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;

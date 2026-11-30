@@ -52,6 +52,8 @@ pub struct Args {
     pub out: PathBuf,
     /// Only decode this client's connections.
     pub client: Option<IpAddr>,
+    /// Extract playback/download media (msgs 5 and 143) into this directory.
+    pub media_out: Option<PathBuf>,
     /// Session keys file: read it instead of asking for the password if it exists,
     /// otherwise write the derived keys to it.
     pub keys: PathBuf,
@@ -66,6 +68,7 @@ pub fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
         user: "admin".into(),
         out: PathBuf::from("probe-out/dissect.txt"),
         client: None,
+        media_out: None,
         keys: PathBuf::from("probe-out/dissect-keys.txt"),
     };
     let mut device = None;
@@ -77,6 +80,7 @@ pub fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--user" => a.user = val()?,
             "--out" => a.out = PathBuf::from(val()?),
             "--keys" => a.keys = PathBuf::from(val()?),
+            "--media-out" => a.media_out = Some(PathBuf::from(val()?)),
             "--client" => a.client = Some(val()?.parse().context("--client must be an IP")?),
             "-h" | "--help" => {
                 println!(
@@ -249,6 +253,7 @@ pub fn run(a: Args) -> Result<()> {
     let mut report = String::new();
     let mut n_msgs = 0u64;
     let mut nonces: BTreeMap<u32, String> = BTreeMap::new();
+    let mut media: BTreeMap<(u32, u32), MediaOut> = BTreeMap::new();
     let device = a.device.to_string();
 
     for line in text.lines() {
@@ -307,6 +312,15 @@ pub fn run(a: Args) -> Result<()> {
                 && d.starts_with(b"<?xml")
             {
                 traces.push(format!("{:?}", String::from_utf8_lossy(d)));
+            }
+            if let (Some(dir), Some(b), Direction::CameraToClient) =
+                (&a.media_out, &binary, m.direction)
+                && matches!(meta.msg_id, 5 | 143)
+            {
+                media
+                    .entry((stream, meta.msg_id))
+                    .or_insert_with(|| MediaOut::new(dir, stream, meta.msg_id))
+                    .feed(b)?;
             }
             let has_xml = traces.iter().any(|t| t.contains('<'));
             if let Some(b) = &binary
@@ -422,6 +436,17 @@ pub fn run(a: Args) -> Result<()> {
         }
     }
 
+    for (k, mo) in &media {
+        println!(
+            "media tcp{} msg {}: {} video frames, {} audio frames, {} parse errors → {}",
+            k.0,
+            k.1,
+            mo.video,
+            mo.audio,
+            mo.errors,
+            mo.base.display()
+        );
+    }
     let _ = writeln!(report, "\n== binary transfers");
     for ((stream, arrow, id, num), st) in &bins {
         let secs = (st.last_t - st.first_t).max(0.001);
@@ -465,4 +490,87 @@ pub fn run(a: Args) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Writes BcMedia from playback/download messages as `<base>.h264|hevc` + `_index.jsonl`
+/// (the format `nvrlink --file` replays).
+struct MediaOut {
+    base: PathBuf,
+    buf: bytes::BytesMut,
+    es: Option<std::fs::File>,
+    index: std::fs::File,
+    video: u64,
+    audio: u64,
+    errors: u64,
+}
+
+impl MediaOut {
+    fn new(dir: &std::path::Path, stream: u32, msg_id: u32) -> Self {
+        std::fs::create_dir_all(dir).ok();
+        let base = dir.join(format!("tcp{stream}_msg{msg_id}"));
+        let index = std::fs::File::create(base.with_file_name(format!(
+            "{}_index.jsonl",
+            base.file_name().unwrap().to_string_lossy()
+        )))
+        .expect("create index");
+        Self {
+            base,
+            buf: bytes::BytesMut::new(),
+            es: None,
+            index,
+            video: 0,
+            audio: 0,
+            errors: 0,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> Result<()> {
+        use bc::bcmedia::model::{BcMedia, VideoType};
+        use std::io::Write as _;
+        self.buf.extend_from_slice(data);
+        loop {
+            match BcMedia::deserialize(&mut self.buf) {
+                Ok(BcMedia::Iframe(f)) => {
+                    if self.es.is_none() {
+                        let ext = match f.video_type {
+                            VideoType::H264 => "h264",
+                            VideoType::H265 => "hevc",
+                        };
+                        self.es = Some(std::fs::File::create(self.base.with_extension(ext))?);
+                    }
+                    self.es.as_mut().unwrap().write_all(&f.data)?;
+                    writeln!(
+                        self.index,
+                        "{{\"kind\":\"I\",\"us\":{},\"bytes\":{}}}",
+                        f.microseconds,
+                        f.data.len()
+                    )?;
+                    self.video += 1;
+                }
+                Ok(BcMedia::Pframe(f)) => {
+                    let Some(es) = self.es.as_mut() else { continue };
+                    es.write_all(&f.data)?;
+                    writeln!(
+                        self.index,
+                        "{{\"kind\":\"P\",\"us\":{},\"bytes\":{}}}",
+                        f.microseconds,
+                        f.data.len()
+                    )?;
+                    self.video += 1;
+                }
+                Ok(BcMedia::Aac(_) | BcMedia::Adpcm(_)) => self.audio += 1,
+                Ok(_) => {}
+                Err(bc::Error::NomIncomplete(_)) => break,
+                Err(_) => {
+                    // Resynchronise: drop a byte and try again.
+                    self.errors += 1;
+                    let _ = self.buf.split_to(1);
+                    if self.buf.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

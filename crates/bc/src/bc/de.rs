@@ -219,7 +219,13 @@ fn bc_modern_msg<'a>(
 					// real buffer length; legitimate camera firmware
 					// always emits `encryptLen <= ciphertext.len()`.
 					let take = (encrypted_len as usize).min(processed_payload_buf.len());
-					Some(BcPayloads::Binary(processed_payload_buf[..take].to_vec()))
+					// nvrlink patch: only the first `encryptLen` bytes are encrypted;
+					// the rest of the payload is plaintext and belongs to the stream
+					// (NVR playback sends 1024-byte encrypted heads on large packets).
+					// Upstream dropped the tail, corrupting those frames.
+					let mut out = processed_payload_buf[..take].to_vec();
+					out.extend_from_slice(&payload_buf[take..]);
+					Some(BcPayloads::Binary(out))
 				}
 				_ => Some(BcPayloads::Binary(payload_buf.to_vec())),
 			};

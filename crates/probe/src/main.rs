@@ -5,6 +5,7 @@
 //! The password is prompted for (or read from NVRLINK_PASSWORD) and is never written to disk.
 
 mod dissect;
+mod replay;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -63,7 +64,7 @@ fn parse_args() -> Result<Args> {
         out: PathBuf::from("probe-out"),
         snapshot: true,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).filter(|a| a != "replay");
     while let Some(arg) = it.next() {
         let mut val = || it.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -132,7 +133,7 @@ fn write_text(dir: &Path, name: &str, text: &str) -> Result<()> {
 
 /// Records one channel and returns its JSON summary.
 async fn record(a: &Args, cam: &BcCamera, channel: u8) -> Result<serde_json::Value> {
-    let mut stream = cam
+    let stream = cam
         .start_video(a.stream, 0, false)
         .await
         .context("start_video failed")?;
@@ -144,6 +145,17 @@ async fn record(a: &Args, cam: &BcCamera, channel: u8) -> Result<serde_json::Val
             "sub"
         }
     );
+    dump(a, stream, channel, &tag, a.seconds).await
+}
+
+/// Write a BcMedia stream to `<tag>.h264|hevc`, `<tag>.aac` and `<tag>_index.jsonl`.
+async fn dump(
+    a: &Args,
+    mut stream: bc::bc_protocol::StreamData,
+    channel: u8,
+    tag: &str,
+    seconds: u64,
+) -> Result<serde_json::Value> {
     let mut video: Option<(VideoType, std::fs::File)> = None;
     let mut aac: Option<std::fs::File> = None;
     let mut adpcm: Option<std::fs::File> = None;
@@ -157,7 +169,7 @@ async fn record(a: &Args, cam: &BcCamera, channel: u8) -> Result<serde_json::Val
     let mut mixed_codec = false;
 
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(a.seconds);
+    let deadline = start + Duration::from_secs(seconds);
     while Instant::now() < deadline {
         let left = deadline
             .saturating_duration_since(Instant::now())
@@ -167,6 +179,8 @@ async fn record(a: &Args, cam: &BcCamera, channel: u8) -> Result<serde_json::Val
         {
             Err(_) if Instant::now() >= deadline => break,
             Err(_) => bail!("no media received for 10 s"),
+            // Playback and downloads end by themselves.
+            Ok(Err(_)) if Instant::now() > start + Duration::from_millis(500) => break,
             Ok(r) => r.context("stream ended")?.context("media parse error")?,
         };
         let wall_ms = start.elapsed().as_millis() as u64;
@@ -268,7 +282,9 @@ async fn record(a: &Args, cam: &BcCamera, channel: u8) -> Result<serde_json::Val
         "iframes": iframes,
         "pframes": pframes,
         "measured_fps": (fps * 10.0).round() / 10.0,
-        "video_kbps": (video_bytes * 8 / 1000).checked_div(a.seconds).unwrap_or(0),
+        "video_kbps": (video_bytes * 8 / 1000).checked_div(seconds).unwrap_or(0),
+        "video_bytes": video_bytes,
+        "elapsed_s": (start.elapsed().as_secs_f64() * 10.0).round() / 10.0,
         "aac_frames": aac_frames,
         "adpcm_frames": adpcm_frames,
     }))
@@ -279,8 +295,13 @@ async fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("dissect") {
         return dissect::run(dissect::parse(std::env::args().skip(2))?);
     }
+    let replay_mode = std::env::args().nth(1).as_deref() == Some("replay");
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let a = parse_args()?;
+    if replay_mode {
+        std::fs::create_dir_all(&a.out)?;
+        return replay::run(&a, &password()?).await;
+    }
     std::fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
     let pw = password()?;
     let mut report = BTreeMap::new();

@@ -1,0 +1,641 @@
+//! nvrlink: playback of recordings stored on an NVR (or a camera's SD card).
+//!
+//! The message flow was learned from captures of the official app talking to a
+//! Reolink NVR (RLN16-410, firmware 3.3):
+//!
+//! - calendar: `MSG_ID_RECORD_DAYS` with a date range → the days that have recordings
+//! - search: `FILE_SEARCH_START` (returns a handle) → `FILE_SEARCH_NEXT` until no new
+//!   files → `FILE_SEARCH_END`
+//! - play: `REPLAY_SEEK` (position + a sequence tag) → `REPLAY_OPEN` (file name) →
+//!   `REPLAY_START`, whose reply streams BcMedia exactly like live video. Data packets
+//!   carry the sequence tag where other messages have the response code and class.
+//! - stop: `REPLAY_STOP` (file name)
+//! - download: `REPLAY_DOWNLOAD` with a time range → size, then BcMedia
+//!
+//! `channelId` counts from 0 like everywhere else. `ReplaySeek` carries 0 even when another
+//! channel is played (the official app does the same), so it is not the camera channel.
+
+use super::{BcCamera, Error, Result, StreamData, StreamKind};
+use crate::bc::{model::*, xml::*};
+use futures::stream::{StreamExt, TryStreamExt};
+use tokio::sync::mpsc::channel;
+use tokio::task;
+use tokio_util::sync::CancellationToken;
+
+/// A recording found by [BcCamera::search_recordings].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recording {
+	/// Name used to open the recording
+	pub name: String,
+	/// First moment covered
+	pub start: XmlTime,
+	/// Last moment covered
+	pub end: XmlTime,
+	/// Size in bytes
+	pub size: u64,
+	/// Why it was recorded: "sched", "md" (motion), "people", "vehicle", …
+	pub record_types: Vec<String>,
+	/// Whether it has an audio track
+	pub has_audio: bool,
+	/// Main or sub stream
+	pub stream: StreamKind,
+}
+
+/// The official app's `recordType` string (it lists fewer types than `fileRecordType`).
+const RECORD_TYPE_STRING: &str = "manual, sched, io, md, people, face, vehicle, dog_cat, \
+	visitor, other, package, crossline, intrusion, loitering, legacy, loss, ";
+
+/// Every record type the official app asks for.
+const ALL_RECORD_TYPES: &[&str] = &[
+	"manual",
+	"sched",
+	"io",
+	"md",
+	"people",
+	"face",
+	"vehicle",
+	"dog_cat",
+	"visitor",
+	"other",
+	"package",
+	"crossline",
+	"intrusion",
+	"loitering",
+	"legacy",
+	"loss",
+	"answer",
+	"nonmotorveh",
+];
+
+fn stream_name(s: StreamKind) -> &'static str {
+	match s {
+		StreamKind::Main => "mainStream",
+		StreamKind::Sub | StreamKind::Extern => "subStream",
+	}
+}
+
+fn request(item: FileInfoRequest) -> BcXml {
+	BcXml {
+		file_info_request: Some(FileInfoRequestList {
+			version: xml_ver(),
+			item,
+		}),
+		..Default::default()
+	}
+}
+
+fn recording_from(f: FileInfo) -> Option<Recording> {
+	let name = f.name.filter(|n| !n.is_empty())?;
+	let size = f.size_l.unwrap_or(0) + (f.size_h.unwrap_or(0) << 32);
+	Some(Recording {
+		name,
+		start: f.start_time?,
+		end: f.end_time?,
+		size,
+		record_types: f
+			.record_type
+			.unwrap_or_default()
+			.split(',')
+			.map(|t| t.trim().to_owned())
+			.filter(|t| !t.is_empty())
+			.collect(),
+		has_audio: f.contains_audio == Some(1),
+		stream: if f.stream_type.as_deref() == Some("subStream") {
+			StreamKind::Sub
+		} else {
+			StreamKind::Main
+		},
+	})
+}
+
+/// A sequence tag for a playback session (any value distinct per session works).
+fn new_seq() -> u32 {
+	use std::time::{SystemTime, UNIX_EPOCH};
+	let t = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.unwrap_or_default();
+	(t.as_secs() as u32).wrapping_mul(1000).wrapping_add(t.subsec_millis()) & 0x7fff_ffff
+}
+
+impl BcCamera {
+	fn replay_meta(&self, msg_id: u32, msg_num: u16) -> BcMeta {
+		BcMeta {
+			msg_id,
+			channel_id: self.channel_id,
+			msg_num,
+			stream_type: 0,
+			response_code: 0,
+			class: 0x6414,
+		}
+	}
+
+	/// Send one XML request and wait for its 200 reply.
+	async fn replay_request(&self, msg_id: u32, msg_num: u16, xml: BcXml) -> Result<Bc> {
+		let connection = self.get_connection();
+		let mut sub = connection.subscribe(msg_id, msg_num).await?;
+		sub.send(Bc::new_from_xml(self.replay_meta(msg_id, msg_num), xml))
+			.await?;
+		let reply = sub.recv().await?;
+		if reply.meta.response_code != 200 {
+			return Err(Error::CameraServiceUnavailable {
+				id: reply.meta.msg_id,
+				code: reply.meta.response_code,
+			});
+		}
+		Ok(reply)
+	}
+
+	/// Days of the month (1-31) between `start` and `end` that have recordings on this
+	/// camera's channel.
+	pub async fn record_days(&self, start: XmlTime, end: XmlTime) -> Result<Vec<u32>> {
+		let xml = BcXml {
+			day_records: Some(DayRecords {
+				version: xml_ver(),
+				start_time: start,
+				end_time: end,
+				day_record_list: DayRecordList {
+					items: vec![DayRecord {
+						index: 0,
+						channel_id: self.channel_id,
+						day_type_list: None,
+					}],
+				},
+			}),
+			..Default::default()
+		};
+		let reply = self
+			.replay_request(MSG_ID_RECORD_DAYS, self.new_message_num(), xml)
+			.await?;
+		let Some(d) = reply_xml(&reply).and_then(|x| x.day_records.clone()) else {
+			return Ok(vec![]);
+		};
+		let mut days: Vec<u32> = d
+			.day_record_list
+			.items
+			.into_iter()
+			.filter_map(|r| r.day_type_list)
+			.flat_map(|l| l.items.into_iter().map(|t| t.index))
+			.collect();
+		days.sort_unstable();
+		days.dedup();
+		Ok(days)
+	}
+
+	/// Recordings on this camera's channel that overlap `start..end`, of the given stream,
+	/// sorted by start time.
+	pub async fn search_recordings(
+		&self,
+		stream: StreamKind,
+		start: XmlTime,
+		end: XmlTime,
+	) -> Result<Vec<Recording>> {
+		let channel = self.channel_id;
+		let msg_num = self.new_message_num();
+		let begin = request(FileInfoRequest::SearchStart {
+			search_ai_track: 0,
+			channel_id: channel,
+			stream_type: stream_name(stream).into(),
+			record_type: RECORD_TYPE_STRING.into(),
+			file_record_type: FileRecordType {
+				items: ALL_RECORD_TYPES.iter().map(|t| t.to_string()).collect(),
+			},
+			start_time: start,
+			end_time: end,
+		});
+		let reply = self
+			.replay_request(MSG_ID_FILE_SEARCH_START, msg_num, begin)
+			.await?;
+		let handle = reply_files(&reply)
+			.into_iter()
+			.find_map(|f| f.handle)
+			.unwrap_or(0);
+		let batch_req = || {
+			request(FileInfoRequest::SearchHandle {
+				channel_id: channel,
+				search_ai_track: 0,
+				handle,
+			})
+		};
+
+		let mut found: Vec<Recording> = Vec::new();
+		let mut result = Ok(());
+		// Fetch batches until the device has nothing new (bounded, in case it repeats).
+		for _ in 0..64 {
+			let reply = match self
+				.replay_request(MSG_ID_FILE_SEARCH_NEXT, msg_num, batch_req())
+				.await
+			{
+				Ok(r) => r,
+				// A non-200 here means "no more results" on some firmwares.
+				Err(Error::CameraServiceUnavailable { .. }) => break,
+				Err(e) => {
+					result = Err(e);
+					break;
+				}
+			};
+			let before = found.len();
+			for r in reply_files(&reply).into_iter().filter_map(recording_from) {
+				if !found.iter().any(|f| f.name == r.name && f.stream == r.stream) {
+					found.push(r);
+				}
+			}
+			if found.len() == before {
+				break;
+			}
+		}
+		// Always end the search so the device can free it.
+		let _ = self
+			.replay_request(MSG_ID_FILE_SEARCH_END, msg_num, batch_req())
+			.await;
+		result?;
+
+		found.retain(|r| r.stream == stream && r.end >= start && r.start <= end);
+		found.sort_by(|a, b| a.start.cmp(&b.start));
+		Ok(found)
+	}
+
+	/// Play `recording` from `from` at `speed` (1 = normal). Frames arrive through the
+	/// returned [StreamData] like live video; dropping it stops playback.
+	pub async fn start_replay(
+		&self,
+		recording: &Recording,
+		from: XmlTime,
+		speed: u32,
+		mut buffer_size: usize,
+	) -> Result<StreamData> {
+		if buffer_size == 0 {
+			buffer_size = 100;
+		}
+		let channel = self.channel_id;
+		let msg_num = self.new_message_num();
+		let stream = stream_name(recording.stream).to_owned();
+		let name = recording.name.clone();
+
+		self.replay_request(
+			MSG_ID_REPLAY_SEEK,
+			self.new_message_num(),
+			BcXml {
+				replay_seek: Some(ReplaySeek {
+					version: xml_ver(),
+					channel_id: 0,
+					seq: new_seq(),
+					seek_time: from,
+				}),
+				..Default::default()
+			},
+		)
+		.await?;
+		self.replay_request(
+			MSG_ID_REPLAY_OPEN,
+			msg_num,
+			request(FileInfoRequest::Open {
+				channel_id: channel,
+				name: name.clone(),
+				support_sub: 0,
+				play_speed: speed,
+				stream_type: stream.clone(),
+			}),
+		)
+		.await?;
+
+		let start = Bc::new_from_xml(
+			self.replay_meta(MSG_ID_REPLAY_START, msg_num),
+			request(FileInfoRequest::Play {
+				channel_id: channel,
+				support_sub: 0,
+				stream_type: stream.clone(),
+				start_time: from,
+				play_speed: speed,
+			}),
+		);
+		let stop = Bc::new_from_xml(
+			self.replay_meta(MSG_ID_REPLAY_STOP, msg_num),
+			request(FileInfoRequest::Stop {
+				channel_id: channel,
+				name,
+				stream_type: stream,
+			}),
+		);
+		self.stream_command(MSG_ID_REPLAY_START, msg_num, start, Some(stop), buffer_size)
+			.await
+	}
+
+	/// Download `start..end` of this channel's `stream`, cut by the device. Returns the
+	/// announced size in bytes and the BcMedia stream.
+	pub async fn download_range(
+		&self,
+		stream: StreamKind,
+		start: XmlTime,
+		end: XmlTime,
+		mut buffer_size: usize,
+	) -> Result<(u64, StreamData)> {
+		if buffer_size == 0 {
+			buffer_size = 100;
+		}
+		let msg_num = self.new_message_num();
+		let req = Bc::new_from_xml(
+			self.replay_meta(MSG_ID_REPLAY_DOWNLOAD, msg_num),
+			request(FileInfoRequest::Download {
+				channel_id: self.channel_id,
+				support_sub: 0,
+				stream_type: stream_name(stream).into(),
+				start_time: start,
+				end_time: end,
+			}),
+		);
+		let (size_tx, size_rx) = tokio::sync::oneshot::channel();
+		let data = self
+			.stream_command_with(
+				MSG_ID_REPLAY_DOWNLOAD,
+				msg_num,
+				req,
+				None,
+				buffer_size,
+				Some(size_tx),
+			)
+			.await?;
+		let size = size_rx.await.unwrap_or(0);
+		Ok((size, data))
+	}
+
+	async fn stream_command(
+		&self,
+		msg_id: u32,
+		msg_num: u16,
+		request: Bc,
+		stop: Option<Bc>,
+		buffer_size: usize,
+	) -> Result<StreamData> {
+		self.stream_command_with(msg_id, msg_num, request, stop, buffer_size, None)
+			.await
+	}
+
+	/// Send `request`, check its 200 reply, then forward the BcMedia that follows on the
+	/// same message id. `stop` is sent (best effort) when the stream ends or is dropped.
+	/// `size_tx` receives the size announced in the first reply, if any.
+	async fn stream_command_with(
+		&self,
+		msg_id: u32,
+		msg_num: u16,
+		request: Bc,
+		stop: Option<Bc>,
+		buffer_size: usize,
+		size_tx: Option<tokio::sync::oneshot::Sender<u64>>,
+	) -> Result<StreamData> {
+		let connection = self.get_connection();
+		let (tx, rx) = channel(buffer_size);
+		let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+		let abort = CancellationToken::new();
+		let abort_task = abort.clone();
+		let handle = task::spawn(async move {
+			let started: Result<_> = async {
+				let mut sub = connection.subscribe(msg_id, msg_num).await?;
+				sub.send(request).await?;
+				let reply = sub.recv().await?;
+				if reply.meta.response_code != 200 {
+					return Err(Error::CameraServiceUnavailable {
+						id: reply.meta.msg_id,
+						code: reply.meta.response_code,
+					});
+				}
+				Ok((sub, reply))
+			}
+			.await;
+			let (mut sub, reply) = match started {
+				Ok(v) => {
+					let _ = ready_tx.send(Ok(()));
+					v
+				}
+				Err(e) => {
+					let _ = ready_tx.send(Err(e));
+					return Ok(());
+				}
+			};
+			if let Some(tx) = size_tx {
+				let size = reply_files(&reply)
+					.first()
+					.map(|f| f.size_l.unwrap_or(0) + (f.size_h.unwrap_or(0) << 32))
+					.unwrap_or(0);
+				let _ = tx.send(size);
+			}
+			// The first reply may itself carry media (playback sends the stream info header).
+			let first = match reply.body {
+				BcBody::ModernMsg(ModernMsg {
+					payload: Some(BcPayloads::Binary(b)),
+					..
+				}) => Some(b),
+				_ => None,
+			};
+			{
+				let payloads = futures::stream::iter(first.map(Ok::<Vec<u8>, std::io::Error>))
+					.chain(sub.payload_stream())
+					.into_async_read();
+				let codec = crate::bcmedia::codex::BcMediaCodex::new(false);
+				let mut media = tokio_util::codec::FramedRead::new(
+					tokio_util::compat::FuturesAsyncReadCompatExt::compat(payloads),
+					codec,
+				);
+				tokio::select! {
+					_ = abort_task.cancelled() => {},
+					_ = async {
+						while let Some(m) = media.next().await {
+							if tx.send(m).await.is_err() {
+								break;
+							}
+						}
+					} => {}
+				}
+			}
+			drop(sub);
+			if let Some(stop) = stop {
+				let id = stop.meta.msg_id;
+				let num = stop.meta.msg_num;
+				let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+					let mut s = connection.subscribe(id, num).await?;
+					s.send(stop).await?;
+					s.recv().await.map(|_| ())
+				})
+				.await;
+			}
+			Ok(())
+		});
+		match ready_rx.await {
+			Ok(Ok(())) => Ok(StreamData::from_parts(handle, rx, abort)),
+			Ok(Err(e)) => Err(e),
+			Err(_) => Err(Error::Other("stream task ended before replying")),
+		}
+	}
+}
+
+fn reply_xml(reply: &Bc) -> Option<&BcXml> {
+	match &reply.body {
+		BcBody::ModernMsg(ModernMsg {
+			payload: Some(BcPayloads::BcXml(x)),
+			..
+		}) => Some(x),
+		_ => None,
+	}
+}
+
+fn reply_files(reply: &Bc) -> Vec<FileInfo> {
+	reply_xml(reply)
+		.and_then(|x| x.file_info_list.as_ref())
+		.map(|l| l.items.clone())
+		.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn t(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> XmlTime {
+		XmlTime {
+			year: y,
+			month: mo,
+			day: d,
+			hour: h,
+			minute: mi,
+			second: s,
+		}
+	}
+
+	/// Shapes taken from a capture of the official app (names and channels only).
+	#[test]
+	fn parses_search_batch() {
+		let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<FileInfoList version="1.1">
+<FileInfo>
+<channelId>1</channelId>
+<handle>0</handle>
+<name>0220261129235958</name>
+<streamType>mainStream</streamType>
+<containsAudio>1</containsAudio>
+<recordType>sched</recordType>
+<sizeL>1214251008</sizeL>
+<sizeH>0</sizeH>
+<supportSub>1</supportSub>
+<startTime><year>2026</year><month>11</month><day>29</day><hour>23</hour><minute>59</minute><second>58</second></startTime>
+<endTime><year>2026</year><month>11</month><day>30</day><hour>0</hour><minute>37</minute><second>49</second></endTime>
+</FileInfo>
+<FileInfo>
+<channelId>1</channelId>
+<handle>0</handle>
+<name>0220261130003749</name>
+<streamType>subStream</streamType>
+<containsAudio>0</containsAudio>
+<recordType>manual ,io ,md ,sched</recordType>
+<sizeL>17825792</sizeL>
+<sizeH>1</sizeH>
+<supportSub>1</supportSub>
+<startTime><year>2026</year><month>11</month><day>30</day><hour>0</hour><minute>37</minute><second>49</second></startTime>
+<endTime><year>2026</year><month>11</month><day>30</day><hour>0</hour><minute>38</minute><second>22</second></endTime>
+</FileInfo>
+</FileInfoList>
+</body>"#;
+		let x = BcXml::try_parse(xml.as_bytes()).expect("parse");
+		let recs: Vec<Recording> = x
+			.file_info_list
+			.unwrap()
+			.items
+			.into_iter()
+			.filter_map(recording_from)
+			.collect();
+		assert_eq!(recs.len(), 2);
+		assert_eq!(recs[0].name, "0220261129235958");
+		assert_eq!(recs[0].start, t(2026, 11, 29, 23, 59, 58));
+		assert_eq!(recs[0].size, 1214251008);
+		assert!(recs[0].has_audio);
+		assert_eq!(recs[0].stream, StreamKind::Main);
+		assert_eq!(recs[1].record_types, vec!["manual", "io", "md", "sched"]);
+		assert_eq!(recs[1].size, 17825792 + (1 << 32));
+		assert_eq!(recs[1].stream, StreamKind::Sub);
+	}
+
+	#[test]
+	fn parses_record_days() {
+		let xml = r#"<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<DayRecords version="1.1">
+<startTime><year>2026</year><month>11</month><day>1</day><hour>0</hour><minute>0</minute><second>0</second></startTime>
+<endTime><year>2026</year><month>11</month><day>30</day><hour>23</hour><minute>59</minute><second>59</second></endTime>
+<DayRecordList>
+<DayRecord>
+<index>0</index>
+<channelId>1</channelId>
+<dayTypeList>
+<dayType><index>15</index><type>normal</type></dayType>
+<dayType><index>16</index><type>normal</type></dayType>
+</dayTypeList>
+</DayRecord>
+</DayRecordList>
+</DayRecords>
+</body>"#;
+		let x = BcXml::try_parse(xml.as_bytes()).expect("parse");
+		let d = x.day_records.unwrap();
+		let days: Vec<u32> = d.day_record_list.items[0]
+			.day_type_list
+			.as_ref()
+			.unwrap()
+			.items
+			.iter()
+			.map(|t| t.index)
+			.collect();
+		assert_eq!(days, vec![15, 16]);
+	}
+
+	#[test]
+	fn requests_serialize_like_the_official_app() {
+		let x = request(FileInfoRequest::Play {
+			channel_id: 1,
+			support_sub: 0,
+			stream_type: "mainStream".into(),
+			start_time: t(2026, 11, 30, 0, 37, 49),
+			play_speed: 1,
+		});
+		let out = String::from_utf8(x.serialize(vec![]).unwrap()).unwrap();
+		assert!(out.contains(
+			"<FileInfoList version=\"1.1\"><FileInfo><channelId>1</channelId><supportSub>0</supportSub>\
+			 <streamType>mainStream</streamType><startTime><year>2026</year><month>11</month><day>30</day>\
+			 <hour>0</hour><minute>37</minute><second>49</second></startTime><playSpeed>1</playSpeed>\
+			 </FileInfo></FileInfoList>"
+		), "{out}");
+
+		let x = request(FileInfoRequest::SearchStart {
+			search_ai_track: 0,
+			channel_id: 1,
+			stream_type: "mainStream".into(),
+			record_type: RECORD_TYPE_STRING.into(),
+			file_record_type: FileRecordType {
+				items: vec!["manual".into(), "sched".into()],
+			},
+			start_time: t(2026, 11, 30, 0, 0, 0),
+			end_time: t(2026, 11, 30, 23, 59, 59),
+		});
+		let out = String::from_utf8(x.serialize(vec![]).unwrap()).unwrap();
+		assert!(out.contains(
+			"<FileInfo><searchAITrack>0</searchAITrack><channelId>1</channelId>\
+			 <streamType>mainStream</streamType><recordType>manual, sched, io, md, people, face, \
+			 vehicle, dog_cat, visitor, other, package, crossline, intrusion, loitering, legacy, \
+			 loss, </recordType><fileRecordType><i>manual</i><i>sched</i></fileRecordType><startTime>"
+		), "{out}");
+
+		let seek = BcXml {
+			replay_seek: Some(ReplaySeek {
+				version: xml_ver(),
+				channel_id: 0,
+				seq: 7,
+				seek_time: t(2026, 11, 30, 0, 0, 21),
+			}),
+			..Default::default()
+		};
+		let out = String::from_utf8(seek.serialize(vec![]).unwrap()).unwrap();
+		assert!(out.contains(r#"<ReplaySeek version="1.1"><channelId>0</channelId><seq>7</seq><seekTime>"#));
+	}
+
+	#[test]
+	fn time_ordering() {
+		assert!(t(2026, 11, 29, 23, 59, 59) < t(2026, 11, 30, 0, 0, 0));
+		assert!(t(2026, 11, 30, 0, 0, 1) > t(2026, 11, 30, 0, 0, 0));
+	}
+}

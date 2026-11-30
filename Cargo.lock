@@ -2809,6 +2809,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bairelay-neolink-core",
+ "bytes",
  "env_logger",
  "log",
  "md5",

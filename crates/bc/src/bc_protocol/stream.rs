@@ -51,6 +51,20 @@ pub struct StreamData {
 }
 
 impl StreamData {
+	/// nvrlink: build a stream handle for other streaming commands (playback, download).
+	pub(crate) fn from_parts(
+		handle: JoinHandle<Result<()>>,
+		rx: Receiver<Result<BcMedia>>,
+		abort_handle: CancellationToken,
+	) -> Self {
+		Self {
+			handle: Some(handle),
+			rx,
+			abort_handle,
+			rt_handle: tokio::runtime::Handle::current(),
+		}
+	}
+
 	/// Pull data from the camera's buffer
 	/// This returns raw BcMedia packets
 	pub async fn get_data(&mut self) -> Result<Result<BcMedia>> {

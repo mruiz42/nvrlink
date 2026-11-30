@@ -122,6 +122,25 @@ pub const MSG_ID_GET_ZOOM_FOCUS: u32 = 294;
 pub const MSG_ID_SET_ZOOM_FOCUS: u32 = 295;
 /// Get the floodlight task xml
 pub const MSG_ID_FLOODLIGHT_TASKS_READ: u32 = 438;
+// nvrlink: playback messages, learned from captures of the official app talking to an NVR.
+/// Start playback of recordings from a time (reply streams BcMedia, like MSG_ID_VIDEO)
+pub const MSG_ID_REPLAY_START: u32 = 5;
+/// Stop playback
+pub const MSG_ID_REPLAY_STOP: u32 = 7;
+/// Open a recording file by name (returns its FileInfo)
+pub const MSG_ID_REPLAY_OPEN: u32 = 13;
+/// Begin a recording search (returns a handle)
+pub const MSG_ID_FILE_SEARCH_START: u32 = 14;
+/// Fetch the next batch of search results
+pub const MSG_ID_FILE_SEARCH_NEXT: u32 = 15;
+/// End a recording search
+pub const MSG_ID_FILE_SEARCH_END: u32 = 16;
+/// Seek: sets the playback position and the sequence tag carried by the data packets
+pub const MSG_ID_REPLAY_SEEK: u32 = 123;
+/// Which days in a range have recordings
+pub const MSG_ID_RECORD_DAYS: u32 = 142;
+/// Download a time range cut by the device (reply streams BcMedia)
+pub const MSG_ID_REPLAY_DOWNLOAD: u32 = 143;
 
 /// An empty password in legacy format
 pub const EMPTY_LEGACY_PASSWORD: &str =
