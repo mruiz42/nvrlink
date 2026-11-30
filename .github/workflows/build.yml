@@ -26,7 +26,7 @@ jobs:
         include:
           # Oldest supported Ubuntu, so the Linux build runs on older glibc too.
           - { name: linux, os: ubuntu-22.04 }
-          - { name: macos, os: macos-14 }
+          - { name: macos, os: macos-15 }
           - { name: windows, os: windows-2022 }
     steps:
       - uses: actions/checkout@v4
