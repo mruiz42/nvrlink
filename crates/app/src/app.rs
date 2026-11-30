@@ -278,7 +278,8 @@ impl Bandwidth {
 
 /// "850 kbit/s" / "2.4 Mbit/s"
 fn bitrate(bps: f64) -> String {
-    if bps >= 1_000_000.0 {
+    // Compare the rounded value, so 999.7 kbit/s reads "1.0 Mbit/s", not "1000 kbit/s".
+    if (bps / 1000.0).round() >= 1000.0 {
         format!("{:.1} Mbit/s", bps / 1_000_000.0)
     } else {
         format!("{:.0} kbit/s", bps / 1000.0)
@@ -939,12 +940,32 @@ impl App {
             {
                 self.sidebar = !self.sidebar;
             }
-            ui.separator();
+            // Layouts and pages act on the grid, so they hide while Settings covers it.
+            if !self.settings_open {
+                ui.separator();
+                for p in PRESETS {
+                    if preset_button(ui, p, self.arrangement.preset == p.id).clicked() {
+                        self.arrangement.set_preset(p.id);
+                    }
+                }
+                let pages = self.arrangement.page_count();
+                if pages > 1 {
+                    ui.separator();
+                    if ui.button("‹").on_hover_text("Previous page (←)").clicked() {
+                        self.arrangement.prev_page();
+                    }
+                    ui.label(format!("{} / {pages}", self.arrangement.page + 1));
+                    if ui.button("›").on_hover_text("Next page (→)").clicked() {
+                        self.arrangement.next_page();
+                    }
+                }
+            }
             if self
                 .channels
                 .iter()
                 .any(|c| matches!(c.source, Source::Live(_)))
             {
+                ui.separator();
                 if ui
                     .selectable_label(!self.playback_on, "● Live")
                     .on_hover_text("Live view")
@@ -960,27 +981,9 @@ impl App {
                 {
                     self.enter_playback();
                 }
-                ui.separator();
-            }
-            for p in PRESETS {
-                if preset_button(ui, p, self.arrangement.preset == p.id).clicked() {
-                    self.arrangement.set_preset(p.id);
-                }
-            }
-            let pages = self.arrangement.page_count();
-            if pages > 1 {
-                ui.separator();
-                if ui.button("‹").on_hover_text("Previous page (←)").clicked() {
-                    self.arrangement.prev_page();
-                }
-                ui.label(format!("{} / {pages}", self.arrangement.page + 1));
-                if ui.button("›").on_hover_text("Next page (→)").clicked() {
-                    self.arrangement.next_page();
-                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .selectable_label(self.settings_open, egui::RichText::new("⚙").size(16.0))
+                if icon_button(ui, Icon::Gear, self.settings_open, 0)
                     .on_hover_text("Settings")
                     .clicked()
                 {
@@ -991,15 +994,7 @@ impl App {
                 } else {
                     0
                 };
-                let bell = if unseen > 0 {
-                    egui::RichText::new(format!("🔔 {unseen}"))
-                        .size(15.0)
-                        .color(Color32::from_rgb(255, 200, 90))
-                } else {
-                    egui::RichText::new("🔔").size(15.0)
-                };
-                if ui
-                    .selectable_label(self.panel_open, bell)
+                if icon_button(ui, Icon::Bell, self.panel_open, unseen)
                     .on_hover_text(if self.playback_on {
                         "Event list"
                     } else {
@@ -1009,6 +1004,7 @@ impl App {
                 {
                     self.panel_open = !self.panel_open;
                 }
+                ui.separator();
                 let playing = self
                     .visible_rows()
                     .iter()
@@ -1224,7 +1220,7 @@ impl App {
             ));
         }
         if self.settings.display.tile_names {
-            shadow_text(
+            overlay_text(
                 painter,
                 rect.min + vec2(8.0, 6.0),
                 Align2::LEFT_TOP,
@@ -1238,7 +1234,7 @@ impl App {
             && let Some(s) = &st
             && s.encryption.is_some_and(|e| !e.is_strong())
         {
-            shadow_text(
+            overlay_text(
                 painter,
                 pos2(rect.min.x + 8.0, rect.max.y - 6.0),
                 Align2::LEFT_BOTTOM,
@@ -1264,7 +1260,7 @@ impl App {
                 Some(_) => info.push_str(" · ⚠ NOT ENCRYPTED"),
                 None => {}
             }
-            shadow_text(
+            overlay_text(
                 painter,
                 pos2(rect.min.x + 8.0, rect.max.y - 6.0),
                 Align2::LEFT_BOTTOM,
@@ -1287,7 +1283,7 @@ impl App {
                 Stroke::new(4.0, kind.color().gamma_multiply(pulse)),
                 StrokeKind::Inside,
             );
-            shadow_text(
+            overlay_text(
                 painter,
                 pos2(rect.max.x - 8.0, rect.min.y + 6.0),
                 Align2::RIGHT_TOP,
@@ -1341,7 +1337,7 @@ impl App {
             ));
         }
         painter.rect_stroke(rect, 3.0, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
-        shadow_text(
+        overlay_text(
             &painter,
             rect.min + vec2(6.0, 4.0),
             Align2::LEFT_TOP,
@@ -1387,6 +1383,77 @@ fn preset_button(ui: &mut egui::Ui, p: &Preset, selected: bool) -> egui::Respons
     resp.on_hover_text(p.label)
 }
 
+#[derive(Clone, Copy)]
+enum Icon {
+    Bell,
+    Gear,
+}
+
+/// A toolbar toggle drawn with vector strokes, in the same style as the layout buttons
+/// (emoji glyphs come out in colour on some systems and at mismatched sizes).
+/// `badge` > 0 draws an unread count on the top-right corner.
+fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, badge: usize) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 20.0), Sense::click());
+    let visuals = ui.style().interact_selectable(&resp, selected);
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        3.0,
+        if selected {
+            ACCENT.gamma_multiply(0.35)
+        } else {
+            visuals.bg_fill
+        },
+    );
+    let color = if selected {
+        ACCENT
+    } else {
+        visuals.fg_stroke.color
+    };
+    let stroke = Stroke::new(1.4, color);
+    let c = rect.center();
+    match icon {
+        Icon::Bell => {
+            // Dome, flared rim and clapper.
+            let pts = vec![
+                c + vec2(-5.5, 4.0),
+                c + vec2(-4.0, 2.0),
+                c + vec2(-4.0, -2.0),
+                c + vec2(-2.5, -5.0),
+                c + vec2(0.0, -6.0),
+                c + vec2(2.5, -5.0),
+                c + vec2(4.0, -2.0),
+                c + vec2(4.0, 2.0),
+                c + vec2(5.5, 4.0),
+            ];
+            painter.add(egui::Shape::closed_line(pts, stroke));
+            painter.circle_filled(c + vec2(0.0, 6.0), 1.6, color);
+        }
+        Icon::Gear => {
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                painter.line_segment([c + d * 4.5, c + d * 7.0], Stroke::new(2.4, color));
+            }
+            painter.circle_stroke(c, 4.8, stroke);
+            painter.circle_stroke(c, 1.8, stroke);
+        }
+    }
+    if badge > 0 {
+        let text = if badge > 99 {
+            "99+".to_owned()
+        } else {
+            badge.to_string()
+        };
+        let galley = painter.layout_no_wrap(text, FontId::proportional(9.5), Color32::BLACK);
+        let size = vec2(galley.size().x.max(galley.size().y), galley.size().y) + vec2(4.0, 0.0);
+        let pill = Rect::from_center_size(rect.right_top() + vec2(-3.0, 3.0), size);
+        painter.rect_filled(pill, size.y / 2.0, Color32::from_rgb(255, 200, 90));
+        painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::BLACK);
+    }
+    resp
+}
+
 /// Largest rect with the given aspect ratio centred inside `outer`.
 fn fit(outer: Rect, aspect: f32) -> Rect {
     let (w, h) = (outer.width(), outer.height());
@@ -1398,7 +1465,8 @@ fn fit(outer: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(outer.center(), size)
 }
 
-fn shadow_text(
+/// Overlay text on video: a translucent rounded backing keeps it legible on any picture.
+fn overlay_text(
     p: &egui::Painter,
     pos: egui::Pos2,
     anchor: Align2,
@@ -1406,15 +1474,14 @@ fn shadow_text(
     size: f32,
     color: Color32,
 ) {
-    let font = FontId::proportional(size);
-    p.text(
-        pos + vec2(1.0, 1.0),
-        anchor,
-        text,
-        font.clone(),
-        Color32::from_black_alpha(200),
+    let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(size), color);
+    let rect = anchor.anchor_size(pos, galley.size());
+    p.rect_filled(
+        rect.expand2(vec2(5.0, 2.0)),
+        4.0,
+        Color32::from_black_alpha(150),
     );
-    p.text(pos, anchor, text, font, color);
+    p.galley(rect.min, galley, color);
 }
 
 impl eframe::App for App {
@@ -1679,5 +1746,13 @@ mod tests {
         assert!((r.width() / r.height() - 4.0 / 3.0).abs() < 1e-4);
         assert_eq!(r.height(), 100.0);
         assert_eq!(r.center(), pos2(200.0, 50.0));
+    }
+
+    #[test]
+    fn bitrate_never_shows_1000_kbit() {
+        assert_eq!(bitrate(268_000.0), "268 kbit/s");
+        assert_eq!(bitrate(999_400.0), "999 kbit/s");
+        assert_eq!(bitrate(999_700.0), "1.0 Mbit/s");
+        assert_eq!(bitrate(2_340_000.0), "2.3 Mbit/s");
     }
 }

@@ -104,7 +104,7 @@ pub fn show(
                 let selected = *section == sec;
                 let text = RichText::new(sec.label()).size(15.0);
                 if ui
-                    .add_sized(vec2(160.0, 30.0), egui::Button::selectable(selected, text))
+                    .add(egui::Button::selectable(selected, text).min_size(vec2(160.0, 30.0)))
                     .clicked()
                 {
                     *section = sec;
