@@ -474,7 +474,7 @@ impl App {
     fn sync_alert_service(&mut self) {
         let want = self.settings.alerts.enabled && self.guard.is_some();
         if !want {
-            self.alert_service = None;
+            self.stop_alert_service();
             return;
         }
         if self.alert_service.is_some() {
@@ -490,14 +490,19 @@ impl App {
             .collect();
         let Some(first) = live.first() else { return };
         let channels = live.iter().map(|o| o.channel).collect();
-        // A previous service's ongoing alerts will never get their end.
-        self.alerts.close_open(0);
         self.alert_service = Some(AlertService::start(
             (*first).clone(),
             channels,
             self.rt.handle(),
             self.repaint.clone(),
         ));
+    }
+
+    /// Stop following alerts; whatever was going on is marked as ended now.
+    fn stop_alert_service(&mut self) {
+        if let Some(svc) = self.alert_service.take() {
+            self.alerts.close_open(svc.now_local());
+        }
     }
 
     /// New alert edges: update the list, then flash, notify and chime as set up.
@@ -630,7 +635,7 @@ impl App {
     /// Stop everything and show the sign-in screen, with `error` above it.
     fn end_session(&mut self, error: Option<&str>) {
         self.guard = None;
-        self.alert_service = None;
+        self.stop_alert_service();
         self.alerts.clear();
         self.flash.clear();
         self.stop_all();
@@ -737,11 +742,8 @@ impl App {
         let Some(pb) = &mut self.playback else { return };
         match at {
             Some(t) => pb.open_at(t),
-            None if pb.day.is_some() => {
-                // Resume where we left off, with fresh pipelines.
-                let p = pb.position();
-                pb.seek(p);
-            }
+            // Resume where we left off, with fresh pipelines.
+            None if pb.day.is_some() => pb.resume(),
             None => {}
         }
     }
@@ -997,12 +999,15 @@ impl App {
                     .filter_map(|(k, _)| self.channel(k))
                     .filter(|c| self.status_of(c).is_some_and(|s| s.res.is_some()))
                     .count();
+                let shown = self.visible_rows().len();
                 let total = self.channels.len();
                 ui.label(format!(
-                    "{playing}/{total} {} playing",
-                    if total == 1 { "camera" } else { "cameras" }
+                    "{playing}/{shown} {} playing",
+                    if shown == 1 { "camera" } else { "cameras" }
                 ))
-                .on_hover_text("Cameras showing video / all cameras");
+                .on_hover_text(format!(
+                    "Cameras on screen showing video / cameras on screen ({total} in all)"
+                ));
                 if !self.bandwidth.last.is_empty() {
                     ui.separator();
                     ui.monospace(format!("↓ {}", bitrate(self.bandwidth.total)))

@@ -593,6 +593,14 @@ impl Playback {
             .unwrap_or_default()
     }
 
+    /// Restart from the current position with fresh pipelines, keeping the selected event.
+    pub fn resume(&mut self) {
+        let selected = self.selected.take();
+        let p = self.position();
+        self.seek(p);
+        self.selected = selected;
+    }
+
     /// Play from device-local time `t` (e.g. an alert), on whatever day it falls.
     pub fn open_at(&mut self, t: i64) {
         self.selected = None;

@@ -219,6 +219,8 @@ pub struct AlertService {
     rx: Receiver<Edge>,
     source: Arc<Mutex<Source>>,
     stop: Arc<AtomicBool>,
+    /// The device's UTC offset, once known.
+    offset: Arc<std::sync::atomic::AtomicI64>,
 }
 
 impl Drop for AlertService {
@@ -238,7 +240,9 @@ impl AlertService {
         let (tx, rx) = channel();
         let source = Arc::new(Mutex::new(Source::Connecting));
         let stop = Arc::new(AtomicBool::new(false));
+        let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let task = Task {
+            offset: offset.clone(),
             opts,
             channels,
             tx,
@@ -247,7 +251,12 @@ impl AlertService {
             repaint,
         };
         rt.spawn(task.run());
-        Self { rx, source, stop }
+        Self {
+            rx,
+            source,
+            stop,
+            offset,
+        }
     }
 
     /// Edges received since the last call.
@@ -258,15 +267,42 @@ impl AlertService {
     pub fn source(&self) -> Source {
         *self.source.lock().unwrap()
     }
+
+    /// The device's local time now (as far as known).
+    pub fn now_local(&self) -> i64 {
+        clock::now_local(self.offset.load(Ordering::Relaxed))
+    }
 }
 
 struct Task {
+    offset: Arc<std::sync::atomic::AtomicI64>,
     opts: LiveOpts,
     channels: Vec<u8>,
     tx: Sender<Edge>,
     source: Arc<Mutex<Source>>,
     stop: Arc<AtomicBool>,
     repaint: Repaint,
+}
+
+/// One entry per kind: the earliest start, and an end only if every part has ended
+/// (then the latest end).
+fn merge_by_kind(
+    items: impl Iterator<Item = (Kind, i64, Option<i64>)>,
+) -> Vec<(Kind, i64, Option<i64>)> {
+    let mut out: Vec<(Kind, i64, Option<i64>)> = Vec::new();
+    for (kind, start, end) in items {
+        match out.iter_mut().find(|(k, _, _)| *k == kind) {
+            Some((_, s, e)) => {
+                *s = (*s).min(start);
+                *e = match (*e, end) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    _ => None,
+                };
+            }
+            None => out.push((kind, start, end)),
+        }
+    }
+    out
 }
 
 /// What the UI has been told is going on, per connection.
@@ -369,8 +405,8 @@ impl Task {
             .flatten()
             .map_or(0, |t| i64::from(t.offset().whole_seconds()));
         let offset = state.offset;
+        self.offset.store(offset, Ordering::Relaxed);
         let mut pushes = cam.listen_alarms().await?;
-        state.connected = true;
         self.set_source(Source::Push);
         let mut tracker = Tracker::default();
         // Motion-only starts to classify later: channel → (when, since).
@@ -394,6 +430,8 @@ impl Task {
                         None => anyhow::bail!("alarm stream ended"),
                     };
                     got_push = true;
+                    // Pushes arrive: this connection works (resets the reconnect backoff).
+                    state.connected = true;
                     let now = clock::now_local(offset);
                     let wanted: Vec<AlarmUpdate> = updates
                         .into_iter()
@@ -409,8 +447,11 @@ impl Task {
                             // The push said what it is: no need to ask.
                             classify.remove(&e.channel);
                         }
+                        // Pushes now report this kind themselves.
+                        classified.remove(&(e.channel, e.kind));
                         if !e.active && e.kind == Kind::Motion {
-                            classify.remove(&e.channel);
+                            // A pending classification still runs (short events count
+                            // too); it reports them as over.
                             classified.retain(|&(ch, kind)| {
                                 if ch != e.channel {
                                     return true;
@@ -439,11 +480,15 @@ impl Task {
                     for (ch, since) in due {
                         classify.remove(&ch);
                         let mut edges = Vec::new();
+                        let motion_on = tracker.active.contains(&(ch, Kind::Motion));
+                        let now = clock::now_local(offset);
                         for (kind, start, end) in self.classify(&cam, offset, ch, since).await {
                             if state.open.contains(&(ch, kind)) {
                                 continue; // already known (from a push or earlier)
                             }
                             edges.push(Edge { channel: ch, kind, active: true, at: start });
+                            // With the motion over, nothing would end it later.
+                            let end = end.or((!motion_on).then_some(now));
                             match end {
                                 Some(end) => {
                                     edges.push(Edge { channel: ch, kind, active: false, at: end })
@@ -477,20 +522,12 @@ impl Task {
             .search_alarms_on(channel, to_xml(since - 30), to_xml(now))
             .await
             .unwrap_or_default();
-        let mut out: Vec<(Kind, i64, Option<i64>)> = Vec::new();
-        for a in found {
-            let (Some(s), Some(t)) = (&a.start_time, &a.alarm_type) else {
-                continue;
-            };
-            let kind = Kind::of(t);
-            if kind == Kind::Motion || out.iter().any(|(k, _, _)| *k == kind) {
-                continue;
-            }
-            let start = from_xml(s).max(since - 30);
+        merge_by_kind(found.iter().filter_map(|a| {
+            let kind = Kind::of(a.alarm_type.as_deref()?);
+            let start = from_xml(a.start_time.as_ref()?).max(since - 30);
             let end = a.end_time.as_ref().map(from_xml).filter(|e| *e < now - 1);
-            out.push((kind, start, end));
-        }
-        out
+            (kind != Kind::Motion).then_some((kind, start, end))
+        }))
     }
 
     /// Fallback without pushes: check today's events every [`POLL_EVERY`] and report the
@@ -641,11 +678,34 @@ mod tests {
     fn closing_open_alerts_lets_them_fire_again() {
         let s = settings::Alerts::default();
         let mut a = Alerts::default();
-        assert!(a.apply("k", "Cam", &edge(Kind::Person, true, 100), &s).is_some());
+        assert!(
+            a.apply("k", "Cam", &edge(Kind::Person, true, 100), &s)
+                .is_some()
+        );
         // The connection was replaced while the person was in view: no end ever came.
         a.close_open(0);
         assert_eq!(a.list()[0].end, Some(100));
-        assert!(a.apply("k", "Cam", &edge(Kind::Person, true, 500), &s).is_some());
+        assert!(
+            a.apply("k", "Cam", &edge(Kind::Person, true, 500), &s)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn classification_merges_parts_of_a_kind() {
+        let m = merge_by_kind(
+            [
+                (Kind::Person, 100, Some(105)),
+                (Kind::Person, 120, None),
+                (Kind::Vehicle, 110, Some(115)),
+                (Kind::Vehicle, 112, Some(130)),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(
+            m,
+            vec![(Kind::Person, 100, None), (Kind::Vehicle, 110, Some(130))]
+        );
     }
 
     #[test]
