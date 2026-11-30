@@ -196,6 +196,7 @@ fn main() -> Result<()> {
         channels.push(Channel {
             key,
             name,
+            model: None,
             source,
             id: i as u64,
         });

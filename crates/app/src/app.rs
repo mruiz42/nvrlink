@@ -30,6 +30,8 @@ const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
 pub struct Channel {
     pub key: ChannelKey,
     pub name: String,
+    /// Camera model, once the device has told us (e.g. "RLC-810A").
+    pub model: Option<String>,
     pub source: Source,
     /// Stable id: keys the GPU textures, so they survive moves between slots.
     pub id: u64,
@@ -39,6 +41,9 @@ struct Running {
     tile: Arc<Tile>,
     hidden_since: Option<Instant>,
 }
+
+/// Where the background name lookup leaves its result: channel → (name, model).
+type NamesInbox = Arc<std::sync::Mutex<Option<HashMap<u8, (String, Option<String>)>>>>;
 
 /// Drag-and-drop payload: a camera, and the slot it was dragged out of (None = sidebar).
 #[derive(Clone)]
@@ -98,6 +103,7 @@ pub fn session_channels(s: &Session, first_id: u64) -> Vec<Channel> {
         .map(|(i, &ch)| Channel {
             key: format!("{}:{}/ch{ch}", s.host, s.port),
             name: format!("Channel {}", ch + 1),
+            model: None,
             source: Source::Live(s.live_opts(ch)),
             id: first_id + i as u64,
         })
@@ -182,6 +188,8 @@ pub struct App {
     arrangement: Arrangement,
     storage_key: String,
     sidebar: bool,
+    /// Camera names and models arriving from the device (channel → name, model).
+    names: Option<NamesInbox>,
     settings: Settings,
     /// The Settings page is shown instead of the cameras.
     settings_open: bool,
@@ -264,7 +272,7 @@ fn bitrate(bps: f64) -> String {
 impl App {
     pub fn new(init: Init) -> Self {
         let next_id = init.channels.len() as u64;
-        Self {
+        let mut app = Self {
             login: init.login,
             remembered: None,
             arrange_opts: init.arrange_opts,
@@ -286,6 +294,7 @@ impl App {
             arrangement: init.arrangement,
             storage_key: init.storage_key,
             sidebar: init.sidebar,
+            names: None,
             settings: init.settings,
             settings_open: init.open_settings.is_some(),
             settings_section: init.open_settings.unwrap_or_default(),
@@ -298,7 +307,10 @@ impl App {
             sidebar_rows: Vec::new(),
             sidebar_rect: None,
             rt: init.rt,
-        }
+        };
+        // Signed in from the command line: look up the camera names now.
+        app.fetch_names();
+        app
     }
 
     fn start_session(&mut self, session: Session, storage: Option<&dyn eframe::Storage>) {
@@ -309,6 +321,66 @@ impl App {
         let keys: Vec<ChannelKey> = self.channels.iter().map(|c| c.key.clone()).collect();
         self.arrangement = load_arrangement(storage, &self.storage_key, &keys, &self.arrange_opts);
         self.login = None;
+        self.fetch_names();
+    }
+
+    /// Ask the device for each channel's camera name and model in the background.
+    fn fetch_names(&mut self) {
+        let Some(opts) = self.channels.iter().find_map(|c| match &c.source {
+            Source::Live(o) => Some(o.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let channels: Vec<u8> = self
+            .channels
+            .iter()
+            .filter_map(|c| match &c.source {
+                Source::Live(o) => Some(o.channel),
+                _ => None,
+            })
+            .collect();
+        let inbox: NamesInbox = Arc::default();
+        self.names = Some(inbox.clone());
+        let repaint = self.repaint.clone();
+        self.rt.spawn(async move {
+            let cam = match pipeline::connect(&opts).await {
+                Ok(c) => c,
+                Err(e) => {
+                    log::info!("camera names: {e:#}");
+                    return;
+                }
+            };
+            let mut found = HashMap::new();
+            for ch in channels {
+                match cam.channel_info(ch).await {
+                    Ok(info) if !info.name.trim().is_empty() => {
+                        found.insert(ch, (info.name.trim().to_owned(), info.model));
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::debug!("camera name for channel {ch}: {e}"),
+                }
+            }
+            let _ = cam.logout().await;
+            *inbox.lock().unwrap() = Some(found);
+            repaint();
+        });
+    }
+
+    /// Apply camera names once they have arrived.
+    fn take_names(&mut self) {
+        let Some(found) = self.names.as_ref().and_then(|n| n.lock().unwrap().take()) else {
+            return;
+        };
+        self.names = None;
+        for c in &mut self.channels {
+            if let Source::Live(o) = &c.source
+                && let Some((name, model)) = found.get(&o.channel)
+            {
+                c.name = name.clone();
+                c.model = model.clone();
+            }
+        }
     }
 
     /// Hardware decoding: off when `--hw off` was given or the setting is off.
@@ -684,9 +756,14 @@ impl App {
                     })
                 })
                 .response
-                .on_hover_text(
-                    st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state)),
-                );
+                .on_hover_text({
+                    let state =
+                        st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
+                    match &ch.model {
+                        Some(m) => format!("{m}\n{state}"),
+                        None => state,
+                    }
+                });
             rows.push(row.rect);
         }
         self.sidebar_rows = rows;
@@ -1053,6 +1130,7 @@ impl eframe::App for App {
             self.enter_playback();
         }
         let mut actions = Vec::new();
+        self.take_names();
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         if self.settings_open {
             self.settings_page(ui);

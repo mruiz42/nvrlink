@@ -147,6 +147,8 @@ pub const MSG_ID_ALARM_SEARCH_START: u32 = 272;
 pub const MSG_ID_ALARM_SEARCH_NEXT: u32 = 273;
 /// End an alarm search
 pub const MSG_ID_ALARM_SEARCH_END: u32 = 274;
+/// nvrlink: an NVR channel's camera info (`VersionInfo`: name, model, firmware).
+pub const MSG_ID_CHANNEL_INFO: u32 = 318;
 
 /// An empty password in legacy format
 pub const EMPTY_LEGACY_PASSWORD: &str =

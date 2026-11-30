@@ -850,6 +850,9 @@ pub struct Extension {
 	/// The channel ID. This is usually `0` unless using an NVR
 	#[serde(default, rename = "channelId", skip_serializing_if = "Option::is_none")]
 	pub channel_id: Option<u8>,
+	/// nvrlink patch: channel type in NVR per-channel queries (msg 318 sends `0`).
+	#[serde(default, rename = "chnType", skip_serializing_if = "Option::is_none")]
+	pub chn_type: Option<u8>,
 	/// The rfID used in the PIR
 	#[serde(default, rename = "rfId", skip_serializing_if = "Option::is_none")]
 	pub rf_id: Option<u8>,
@@ -880,6 +883,7 @@ impl Default for Extension {
 			user_name: None,
 			token: None,
 			channel_id: None,
+			chn_type: None,
 			rf_id: None,
 			check_pos: None,
 			check_value: None,
