@@ -470,7 +470,7 @@ impl Task {
                 _ = tick.tick() => {
                     if !got_push && subscribed.elapsed() > PUSH_TIMEOUT {
                         self.set_source(Source::Polling);
-                        return self.poll(&cam, offset).await;
+                        return self.poll(&cam, offset, state).await;
                     }
                     let due: Vec<(u8, i64)> = classify
                         .iter()
@@ -481,8 +481,9 @@ impl Task {
                         classify.remove(&ch);
                         let mut edges = Vec::new();
                         let motion_on = tracker.active.contains(&(ch, Kind::Motion));
+                        let found = self.classify(&cam, offset, ch, since).await;
                         let now = clock::now_local(offset);
-                        for (kind, start, end) in self.classify(&cam, offset, ch, since).await {
+                        for (kind, start, end) in found {
                             if state.open.contains(&(ch, kind)) {
                                 continue; // already known (from a push or earlier)
                             }
@@ -526,13 +527,15 @@ impl Task {
             let kind = Kind::of(a.alarm_type.as_deref()?);
             let start = from_xml(a.start_time.as_ref()?).max(since - 30);
             let end = a.end_time.as_ref().map(from_xml).filter(|e| *e < now - 1);
-            (kind != Kind::Motion).then_some((kind, start, end))
+            // Only events overlapping this motion, not earlier ones in the window.
+            let overlaps = end.is_none_or(|e| e >= since);
+            (kind != Kind::Motion && overlaps).then_some((kind, start, end))
         }))
     }
 
     /// Fallback without pushes: check today's events every [`POLL_EVERY`] and report the
     /// new ones. `Ok` only when stopped.
-    async fn poll(&self, cam: &BcCamera, offset: i64) -> anyhow::Result<()> {
+    async fn poll(&self, cam: &BcCamera, offset: i64, state: &mut State) -> anyhow::Result<()> {
         let mut seen: HashSet<(u8, Kind, i64)> = HashSet::new();
         let mut first = true;
         loop {
@@ -572,6 +575,7 @@ impl Task {
                 }
             }
             first = false;
+            state.connected = true; // a search round worked
             if !self.send(edges) {
                 return Ok(());
             }

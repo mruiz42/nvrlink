@@ -429,6 +429,19 @@ impl App {
             account,
             cameras: &cameras,
             hw_forced_off: matches!(self.hw, HwMode::Off),
+            pins: {
+                let mut v: Vec<(String, &'static str)> = self
+                    .arrangement
+                    .pins
+                    .iter()
+                    .map(|(k, p)| {
+                        let name = self.channel(k).map_or(k.clone(), |c| c.name.clone());
+                        (name, if *p == Pin::Hd { "HD" } else { "SD" })
+                    })
+                    .collect();
+                v.sort();
+                v
+            },
             alert_status: {
                 let mut v = Vec::new();
                 if let Some(svc) = &self.alert_service {
@@ -457,6 +470,7 @@ impl App {
         }
         match action {
             Some(settings_ui::Action::Close) => self.settings_open = false,
+            Some(settings_ui::Action::ClearPins) => self.arrangement.pins.clear(),
             Some(settings_ui::Action::SignOut) => {
                 self.settings_open = false;
                 self.sign_out();
@@ -500,6 +514,8 @@ impl App {
 
     /// Stop following alerts; whatever was going on is marked as ended now.
     fn stop_alert_service(&mut self) {
+        // Apply what already arrived, then end whatever is still going on.
+        self.process_alerts();
         if let Some(svc) = self.alert_service.take() {
             self.alerts.close_open(svc.now_local());
         }

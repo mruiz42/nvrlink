@@ -38,11 +38,11 @@ impl Section {
     ];
     fn label(self) -> &'static str {
         match self {
-            Section::Account => "👤  Account",
-            Section::Video => "🎞  Video",
-            Section::Display => "🖵  Display",
-            Section::Alerts => "🔔  Alerts",
-            Section::About => "ℹ  About",
+            Section::Account => "Account",
+            Section::Video => "Video",
+            Section::Display => "Display",
+            Section::Alerts => "Alerts",
+            Section::About => "About",
         }
     }
 }
@@ -57,11 +57,15 @@ pub struct Context<'a> {
     pub hw_forced_off: bool,
     /// Where alerts come from, and any notification / sound problems.
     pub alert_status: Vec<String>,
+    /// Cameras pinned to HD or SD from their tile menu: (name, "HD" / "SD").
+    pub pins: Vec<(String, &'static str)>,
 }
 
 pub enum Action {
     Close,
     SignOut,
+    /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
+    ClearPins,
 }
 
 const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
@@ -117,7 +121,7 @@ pub fn show(
                     ui.add_space(4.0);
                     match section {
                         Section::Account => account(ui, cx, &mut action),
-                        Section::Video => video(ui, s, cx),
+                        Section::Video => video(ui, s, cx, &mut action),
                         Section::Display => display(ui, s),
                         Section::Alerts => alerts(ui, s, cx),
                         Section::About => about(ui),
@@ -180,7 +184,7 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
     });
 }
 
-fn video(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
+fn video(ui: &mut egui::Ui, s: &mut Settings, cx: &Context, action: &mut Option<Action>) {
     title(ui, "Video");
     group(ui, |ui| {
         ui.label(RichText::new("Stream quality").size(14.0));
@@ -194,6 +198,25 @@ fn video(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
             ui,
             "Right-click a tile to pin that camera to HD or SD regardless of this setting.",
         );
+    });
+    group(ui, |ui| {
+        ui.label(RichText::new("Pinned cameras").size(14.0));
+        ui.add_space(4.0);
+        if cx.pins.is_empty() {
+            help(ui, "None: every camera follows the stream quality setting.");
+        } else {
+            for (name, pin) in &cx.pins {
+                ui.label(format!("{name}: always {pin}"));
+            }
+            ui.add_space(4.0);
+            if ui
+                .button("Clear pins")
+                .on_hover_text("Let every camera follow the stream quality setting again")
+                .clicked()
+            {
+                *action = Some(Action::ClearPins);
+            }
+        }
     });
     group(ui, |ui| {
         ui.add_enabled_ui(!cx.hw_forced_off, |ui| {
@@ -262,7 +285,7 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
                 ui,
                 &mut a.list,
                 "Add to the alert list",
-                "Open the list with 🔔 in the toolbar; click an alert to watch it.",
+                "Open the list with the bell in the toolbar; click an alert to watch it.",
             );
             toggle(
                 ui,

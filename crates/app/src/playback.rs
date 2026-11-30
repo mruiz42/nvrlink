@@ -597,7 +597,10 @@ impl Playback {
     pub fn resume(&mut self) {
         let selected = self.selected.take();
         let p = self.position();
-        self.seek(p);
+        // The pipelines of any seek still loading are gone: restart right away.
+        self.seeking = None;
+        self.pending_seek = None;
+        self.seek_now(p);
         self.selected = selected;
     }
 
