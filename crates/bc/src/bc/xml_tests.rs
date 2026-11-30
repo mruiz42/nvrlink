@@ -1457,7 +1457,7 @@ impl ExtClone for Extension {
 			user_name: self.user_name.clone(),
 			token: self.token.clone(),
 			channel_id: self.channel_id,
-			chn_type: None,
+			chn_type: self.chn_type,
 			rf_id: self.rf_id,
 			check_pos: self.check_pos,
 			check_value: self.check_value,

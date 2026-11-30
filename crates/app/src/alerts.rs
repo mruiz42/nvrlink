@@ -124,6 +124,16 @@ impl Alerts {
         self.list.clear();
     }
 
+    /// End every alert still marked as going on (e.g. the alert connection was replaced,
+    /// so their ends will never be reported).
+    pub fn close_open(&mut self, at: i64) {
+        for a in &mut self.list {
+            if a.end.is_none() {
+                a.end = Some(at.max(a.start));
+            }
+        }
+    }
+
     /// Apply an edge for camera `key` (named `camera`). Returns the new alert when one
     /// is raised; an edge filtered out by the settings, an ending, or a restart within
     /// the cooldown (which reopens the previous alert) returns `None`.
@@ -259,6 +269,29 @@ struct Task {
     repaint: Repaint,
 }
 
+/// What the UI has been told is going on, per connection.
+#[derive(Default)]
+struct State {
+    /// (channel, kind) with a start edge sent and no end yet.
+    open: HashSet<(u8, Kind)>,
+    /// Device UTC offset, for timestamps.
+    offset: i64,
+    /// The session got as far as receiving alarm pushes.
+    connected: bool,
+}
+
+impl State {
+    fn apply(&mut self, edges: &[Edge]) {
+        for e in edges {
+            if e.active {
+                self.open.insert((e.channel, e.kind));
+            } else {
+                self.open.remove(&(e.channel, e.kind));
+            }
+        }
+    }
+}
+
 impl Task {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
@@ -286,8 +319,27 @@ impl Task {
 
     async fn run(self) {
         let mut backoff = Duration::from_secs(2);
+        let mut state = State::default();
         while !self.stopped() {
-            match self.session().await {
+            state.connected = false;
+            let r = self.session(&mut state).await;
+            // Whatever was going on can't be followed any more: end it, so the same
+            // camera and kind can alert again after reconnecting.
+            let now = clock::now_local(state.offset);
+            let ends: Vec<Edge> = state
+                .open
+                .drain()
+                .map(|(channel, kind)| Edge {
+                    channel,
+                    kind,
+                    active: false,
+                    at: now,
+                })
+                .collect();
+            if !self.send(ends) {
+                return;
+            }
+            match r {
                 Ok(()) => return, // stopped
                 Err(e) if pipeline::is_fatal(&e) => {
                     log::info!("alerts stopped: {e}");
@@ -295,6 +347,9 @@ impl Task {
                     return;
                 }
                 Err(e) => {
+                    if state.connected {
+                        backoff = Duration::from_secs(2); // it worked for a while
+                    }
                     log::info!("alerts: {e:#}; reconnecting in {backoff:?}");
                     self.set_source(Source::Connecting);
                 }
@@ -305,18 +360,24 @@ impl Task {
     }
 
     /// One connection's worth of following alerts. `Ok` only when stopped.
-    async fn session(&self) -> anyhow::Result<()> {
+    async fn session(&self, state: &mut State) -> anyhow::Result<()> {
         let cam = pipeline::connect(&self.opts).await?;
-        let offset = cam
+        state.offset = cam
             .get_time()
             .await
             .ok()
             .flatten()
             .map_or(0, |t| i64::from(t.offset().whole_seconds()));
+        let offset = state.offset;
         let mut pushes = cam.listen_alarms().await?;
+        state.connected = true;
         self.set_source(Source::Push);
         let mut tracker = Tracker::default();
+        // Motion-only starts to classify later: channel → (when, since).
         let mut classify: HashMap<u8, (Instant, i64)> = HashMap::new();
+        // AI kinds learnt from the event search that are still going on; they end with
+        // the channel's motion.
+        let mut classified: HashSet<(u8, Kind)> = HashSet::new();
         let mut got_push = false;
         let subscribed = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -338,12 +399,29 @@ impl Task {
                         .into_iter()
                         .filter(|u| self.channels.contains(&u.channel))
                         .collect();
-                    let edges = tracker.update(&wanted, now);
+                    let mut edges = tracker.update(&wanted, now);
+                    let mut extra = Vec::new();
                     for e in &edges {
                         if e.active && e.kind == Kind::Motion && tracker.motion_only(e.channel) {
                             classify.insert(e.channel, (Instant::now() + CLASSIFY_AFTER, now));
                         }
+                        if e.active && e.kind != Kind::Motion {
+                            // The push said what it is: no need to ask.
+                            classify.remove(&e.channel);
+                        }
+                        if !e.active && e.kind == Kind::Motion {
+                            classify.remove(&e.channel);
+                            classified.retain(|&(ch, kind)| {
+                                if ch != e.channel {
+                                    return true;
+                                }
+                                extra.push(Edge { channel: ch, kind, active: false, at: now });
+                                false
+                            });
+                        }
                     }
+                    edges.extend(extra);
+                    state.apply(&edges);
                     if !self.send(edges) {
                         return Ok(());
                     }
@@ -360,7 +438,22 @@ impl Task {
                         .collect();
                     for (ch, since) in due {
                         classify.remove(&ch);
-                        let edges = self.classify(&cam, offset, ch, since).await;
+                        let mut edges = Vec::new();
+                        for (kind, start, end) in self.classify(&cam, offset, ch, since).await {
+                            if state.open.contains(&(ch, kind)) {
+                                continue; // already known (from a push or earlier)
+                            }
+                            edges.push(Edge { channel: ch, kind, active: true, at: start });
+                            match end {
+                                Some(end) => {
+                                    edges.push(Edge { channel: ch, kind, active: false, at: end })
+                                }
+                                None => {
+                                    classified.insert((ch, kind));
+                                }
+                            }
+                        }
+                        state.apply(&edges);
                         if !self.send(edges) {
                             return Ok(());
                         }
@@ -371,36 +464,31 @@ impl Task {
     }
 
     /// What a motion-only event on `channel` since `since` was, from the event search:
-    /// start / end edges for the AI kinds found.
-    async fn classify(&self, cam: &BcCamera, offset: i64, channel: u8, since: i64) -> Vec<Edge> {
+    /// AI kinds with their start and, if over, end.
+    async fn classify(
+        &self,
+        cam: &BcCamera,
+        offset: i64,
+        channel: u8,
+        since: i64,
+    ) -> Vec<(Kind, i64, Option<i64>)> {
         let now = clock::now_local(offset);
         let found = cam
             .search_alarms_on(channel, to_xml(since - 30), to_xml(now))
             .await
             .unwrap_or_default();
-        let mut out = Vec::new();
+        let mut out: Vec<(Kind, i64, Option<i64>)> = Vec::new();
         for a in found {
             let (Some(s), Some(t)) = (&a.start_time, &a.alarm_type) else {
                 continue;
             };
             let kind = Kind::of(t);
-            if kind == Kind::Motion {
+            if kind == Kind::Motion || out.iter().any(|(k, _, _)| *k == kind) {
                 continue;
             }
             let start = from_xml(s).max(since - 30);
-            let end = a.end_time.as_ref().map(from_xml).unwrap_or(now);
-            out.push(Edge {
-                channel,
-                kind,
-                active: true,
-                at: start,
-            });
-            out.push(Edge {
-                channel,
-                kind,
-                active: false,
-                at: end,
-            });
+            let end = a.end_time.as_ref().map(from_xml).filter(|e| *e < now - 1);
+            out.push((kind, start, end));
         }
         out
     }
@@ -547,6 +635,17 @@ mod tests {
         assert_eq!(a.list()[0].start, 200, "newest first");
         a.mark_seen();
         assert_eq!(a.unseen(), 0);
+    }
+
+    #[test]
+    fn closing_open_alerts_lets_them_fire_again() {
+        let s = settings::Alerts::default();
+        let mut a = Alerts::default();
+        assert!(a.apply("k", "Cam", &edge(Kind::Person, true, 100), &s).is_some());
+        // The connection was replaced while the person was in view: no end ever came.
+        a.close_open(0);
+        assert_eq!(a.list()[0].end, Some(100));
+        assert!(a.apply("k", "Cam", &edge(Kind::Person, true, 500), &s).is_some());
     }
 
     #[test]

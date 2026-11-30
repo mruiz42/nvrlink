@@ -250,6 +250,9 @@ impl Playback {
     /// Seek, unless a previous seek is still loading: then remember `t` and apply it when
     /// video arrives (see [`Playback::settle`]).
     pub fn seek(&mut self, t: i64) {
+        // Moving the playhead by hand leaves the selected event behind (`select` sets it
+        // again after seeking).
+        self.selected = None;
         if self.is_seeking() {
             self.pending_seek = Some(t);
             return;
@@ -595,7 +598,10 @@ impl Playback {
         self.selected = None;
         self.pending_day = None;
         if self.day.is_some() {
-            self.seek(t);
+            // Straight there, replacing any seek still loading.
+            self.seeking = None;
+            self.pending_seek = None;
+            self.seek_now(t);
         } else {
             self.start_at = Some(t);
         }
@@ -603,9 +609,9 @@ impl Playback {
 
     /// Play `item` from just before it starts, and mark it selected.
     pub fn select(&mut self, item: &Item) {
+        self.seek(item.start - 2);
         self.selected = Some((item.key.clone(), item.start));
         self.scroll_to_selected = true;
-        self.seek(item.start - 2);
     }
 
     fn is_selected(&self, item: &Item) -> bool {

@@ -490,6 +490,8 @@ impl App {
             .collect();
         let Some(first) = live.first() else { return };
         let channels = live.iter().map(|o| o.channel).collect();
+        // A previous service's ongoing alerts will never get their end.
+        self.alerts.close_open(0);
         self.alert_service = Some(AlertService::start(
             (*first).clone(),
             channels,
@@ -622,10 +624,7 @@ impl App {
         if let Some(slot) = self.arrangement.slot_of(&a.key) {
             self.arrangement.page = slot / self.arrangement.per_page();
         }
-        self.enter_playback();
-        if let Some(pb) = &mut self.playback {
-            pb.open_at(a.start - 5);
-        }
+        self.enter_playback_at(Some(a.start - 5));
     }
 
     /// Stop everything and show the sign-in screen, with `error` above it.
@@ -725,14 +724,25 @@ impl App {
     }
 
     fn enter_playback(&mut self) {
+        self.enter_playback_at(None);
+    }
+
+    /// Switch to playback, at device-local time `at` or where playback was left.
+    fn enter_playback_at(&mut self, at: Option<i64>) {
         self.playback_on = true;
         if self.playback.is_none() {
             let cams = self.cameras();
             self.playback = Some(Playback::new(&cams, self.rt.handle(), self.repaint.clone()));
-        } else if let Some(pb) = &mut self.playback {
-            // Resume where we left off, with fresh pipelines.
-            let p = pb.position();
-            pb.seek(p);
+        }
+        let Some(pb) = &mut self.playback else { return };
+        match at {
+            Some(t) => pb.open_at(t),
+            None if pb.day.is_some() => {
+                // Resume where we left off, with fresh pipelines.
+                let p = pb.position();
+                pb.seek(p);
+            }
+            None => {}
         }
     }
 
@@ -858,6 +868,7 @@ impl App {
         let base = |k: &str| k.split(['#', '@']).next().unwrap_or("").to_owned();
         let replaced: HashSet<String> = wanted
             .keys()
+            .filter(|k| !k.contains('@'))
             .filter(|k| {
                 self.running
                     .get(*k)
@@ -957,7 +968,11 @@ impl App {
                 {
                     self.settings_open = !self.settings_open;
                 }
-                let unseen = self.alerts.unseen();
+                let unseen = if self.settings.alerts.list {
+                    self.alerts.unseen()
+                } else {
+                    0
+                };
                 let bell = if unseen > 0 {
                     egui::RichText::new(format!("🔔 {unseen}"))
                         .size(15.0)
@@ -977,14 +992,17 @@ impl App {
                     self.panel_open = !self.panel_open;
                 }
                 let playing = self
-                    .running
-                    .values()
-                    .filter(|r| r.tile.status().res.is_some())
+                    .visible_rows()
+                    .iter()
+                    .filter_map(|(k, _)| self.channel(k))
+                    .filter(|c| self.status_of(c).is_some_and(|s| s.res.is_some()))
                     .count();
+                let total = self.channels.len();
                 ui.label(format!(
-                    "{playing} playing · {} cameras",
-                    self.channels.len()
-                ));
+                    "{playing}/{total} {} playing",
+                    if total == 1 { "camera" } else { "cameras" }
+                ))
+                .on_hover_text("Cameras showing video / all cameras");
                 if !self.bandwidth.last.is_empty() {
                     ui.separator();
                     ui.monospace(format!("↓ {}", bitrate(self.bandwidth.total)))
@@ -1431,7 +1449,7 @@ impl eframe::App for App {
             ));
             return;
         }
-        if !ctx.egui_wants_keyboard_input() {
+        if !ctx.egui_wants_keyboard_input() && !self.settings_open {
             let (up, down) = ctx.input(|i| {
                 if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
                     self.arrangement.next_page();
@@ -1501,11 +1519,14 @@ impl eframe::App for App {
                 .default_size(260.0)
                 .show(ui, |ui| match (&mut self.playback, self.playback_on) {
                     (Some(pb), true) => pb.event_list(ui, &rows),
-                    _ => self.alert_list(ui),
+                    _ => {
+                        self.alert_list(ui);
+                        // Alerts count as seen once the pointer is over the list.
+                        if ui.ui_contains_pointer() {
+                            self.alerts.mark_seen();
+                        }
+                    }
                 });
-            if !self.playback_on {
-                self.alerts.mark_seen();
-            }
         }
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))
