@@ -12,10 +12,11 @@ little CPU.
 > by Reolink. "Reolink" is a trademark of its owner and is used only to describe
 > compatibility.
 
-## Features (v0.2.0)
+## Features (v0.3.0)
 
 - **Sign in from the window.** Optionally remember the password in your system keychain.
-- **Live grid** of every channel on an NVR (or a single camera).
+- **Live grid** of every channel on an NVR (or a single camera), with the camera names
+  from the recorder.
 - **Hardware decoding:** VA-API on Linux, VideoToolbox on macOS, D3D11VA on Windows, with
   automatic software fallback. Each tile shows which one it's using.
 - **Layouts:** 1, 2×2, 3×3, 4×4, 5×5, plus 1 large + 5, 1 large + 7, 2 large + 8 and
@@ -28,13 +29,17 @@ little CPU.
 - **Reconnects automatically**, and recognises empty NVR channels.
 - **Playback of recordings:** a calendar, a timeline per camera, every camera playing in
   sync, speeds up to 8×.
-- **Motion and AI events** (person, vehicle, animal, motion) on the timeline, with
-  filters and next / previous event.
+- **Motion and AI events** (person, vehicle, animal, motion) on the timeline and in a
+  clickable event list, with filters and ↑ / ↓ to step through them.
+- **Alerts** while nvrlink is open: the tile flashes, an alert list, desktop notifications
+  and an optional chime, filtered by kind and camera.
+- **Auto stream quality:** HD for large tiles, SD for small ones, or pin a camera to
+  either.
+- **Settings page** for the account, video, tile display and alerts.
 - **Incoming bandwidth** for the whole recorder and for each camera.
 - **Encrypted connections only** by default (🔒 on every tile).
 
-Not there yet: audio, PTZ, clip export, alerts and a settings page. See
-[Roadmap](#roadmap).
+Not there yet: audio, PTZ and clip export. See [Roadmap](#roadmap).
 
 ## Install
 
@@ -93,6 +98,7 @@ time.
 - Pick a layout from the toolbar.
 - Drag tiles to rearrange them, or drag a camera from the sidebar onto a tile.
 - Drop a tile on the sidebar, or right-click it, to remove it from the grid.
+- Right-click a tile to pin it to HD or SD.
 - **←** / **→** change page.
 
 **Playback:** press **⟲ Playback** in the toolbar.
@@ -103,7 +109,19 @@ time.
 - Coloured marks are events: red for a person, purple for a vehicle, orange for an animal,
   yellow for motion. The ■ buttons show or hide each kind, and ◀ Event / Event ▶ jump to
   the previous or next one.
+- **🔔** opens the event list: click an event to watch it, and **↑** / **↓** step
+  through them.
+- Playback has its own layout, 2×2 to start with, so the recorder isn't asked to play
+  back every camera at once.
 - **● Live** goes back to live view.
+
+**Alerts:** while nvrlink is open, a detection makes the camera's tile flash and adds it
+to the list behind **🔔**. Click an alert to watch it. Desktop notifications and a chime
+can be switched on or off, and alerts filtered by kind and camera, in **⚙ Settings →
+Alerts**. Plain motion is off by default.
+
+**Settings (⚙):** sign out, stream quality and hardware decoding, what tiles show, and
+alerts. Changes apply at once and are remembered.
 
 ### Command-line options
 
@@ -150,8 +168,8 @@ prompt.
 - **Use a strong, unique password.** The protocol's login can be brute-forced offline by
   someone who records it on your network. Keep port 9000 off the internet: use a trusted
   LAN or a VPN.
-- **Saved settings:** nvrlink keeps the address, user name, channel list and layout in
-  your OS's app-data folder.
+- **Saved settings:** nvrlink keeps the address, user name, channel list, layouts and
+  settings in your OS's app-data folder.
 - **No telemetry:** nvrlink connects only to the address you give it and makes no
   internet connections.
 - **Logs:**
@@ -185,11 +203,8 @@ cargo run -p nvrlink -- --file probe-out/Camera_1.h264 --file probe-out/Camera_2
 
 ## Roadmap
 
-- **0.3.0:**
-  - alerts
-  - an event list you can click through
-  - a settings page (stream quality, tile info, sign out)
-  - a cleaner interface
+- **0.3.1:** per-camera settings (stream quality, alerts and which kinds alert, per
+  camera).
 - **Later:**
   - live and playback audio
   - single-camera view with PTZ, digital zoom and snapshots

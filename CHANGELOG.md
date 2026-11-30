@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.3.0 (2026-11-30)
+
+Alerts, an event list, a settings page and real camera names. nvrlink is now something
+you can leave open.
+
+### Alerts
+- **Live alerts while nvrlink is open,** from the recorder's own motion and AI detection
+  (person, vehicle, animal, motion):
+  - the camera's tile flashes in the colour of what was seen
+  - an **alert list** behind the 🔔 toolbar button, with an unread count. Click an alert
+    to watch that moment in playback.
+  - a **desktop notification** (Notification Center, Windows toasts, Linux notifications)
+  - an optional **chime**, with a volume setting
+- **Filters per kind and per camera,** and a repeat delay per camera. Plain motion is off
+  by default, since trees, rain and headlights trigger it.
+- **Fast:** alerts follow the recorder's live pushes. When a push says only "motion", the
+  event search is asked from 2 s later what it was, so a person or vehicle alert arrives
+  within seconds. Recorders that don't push are checked every 5 s instead.
+
+### Playback
+- **Event list** in the right-hand panel: every event on the cameras shown, newest first,
+  with overlapping events of the same kind merged. Click one to watch it; **↑ / ↓** step
+  through them, and clicking an event on the timeline jumps to its start.
+- **Opens where every camera has footage:** five minutes ago, or earlier when a camera's
+  recordings don't reach that far yet. Before, such cameras showed "no more recordings".
+- **Smooth playback:** frames are shown at the pace of their timestamps. The recorder
+  sends playback in bursts, which used to show as stutter.
+- **Its own layout,** 2×2 by default and remembered separately from live view. Each
+  playback tile is a session the recorder reads from disk, so fewer at once keeps it
+  responsive.
+- A playback tile retries when the recorder refuses or drops it, staying in step with
+  the timeline.
+
+### Settings and video
+- **A settings page** behind ⚙ in the toolbar: account and sign-out, stream quality,
+  hardware decoding, what tiles show, alerts, and about. Changes apply at once and are
+  saved.
+- **Camera names and models** come from the recorder, in the sidebar, on tiles, on the
+  timeline and in alerts.
+- **Auto stream quality:** HD for large tiles (single view, the big tile of a "1 large"
+  layout), SD for small ones. Or choose all-SD or all-HD. Right-click a tile to pin that
+  camera to HD or SD.
+
+### Interface
+- A tidier toolbar: cameras, layouts and pages on the left, live / playback, then
+  bandwidth, the camera count, 🔔 and ⚙ on the right.
+- Tile names and stream details sit on a dark backing, so they stay readable on bright
+  video.
+- Tiles without video say what's happening: a spinner while connecting, or "No video"
+  with the reason.
+
+### Reliability
+- **Many cameras at once:** each tile opens its connection only when its sign-in turn
+  comes. Connections that waited idle to sign in were dropped by the recorder, so with
+  many cameras some tiles failed to stream.
+
+### For developers
+- `ci/make-test-clips.sh` generates test-pattern recordings, to work on the interface
+  without a recorder.
+- `RUST_LOG=nvrlink::pipeline=debug` logs how fast the recorder delivers playback video.
+
+Known limitations:
+- No audio yet, and no clip export.
+- The Windows build is produced by CI and hasn't been tested on real hardware yet.
+
 ## 0.2.0 (2026-11-30)
 
 Playback of recordings, and signing in from the window.
