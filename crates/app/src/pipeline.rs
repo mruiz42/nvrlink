@@ -227,7 +227,7 @@ pub struct LoginGuard {
     /// A stream failed: check the connection still answers before handing it out again
     /// (a network drop can leave a socket half-open, never reported as closed).
     suspect: AtomicBool,
-    /// The device's UTC offset in seconds (read at sign-in), for local times.
+    /// The device's UTC offset in seconds (read at sign-in; `i64::MIN` until then).
     offset: std::sync::atomic::AtomicI64,
     /// Accept devices that don't agree to AES (`--allow-unencrypted`).
     pub allow_weak: bool,
@@ -240,7 +240,7 @@ impl LoginGuard {
             rejected: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             suspect: AtomicBool::new(false),
-            offset: std::sync::atomic::AtomicI64::new(0),
+            offset: std::sync::atomic::AtomicI64::new(i64::MIN),
             allow_weak,
         })
     }
@@ -248,9 +248,9 @@ impl LoginGuard {
     pub fn rejected(&self) -> bool {
         self.rejected.load(Ordering::Relaxed)
     }
-    /// The device's UTC offset in seconds (0 until known).
-    pub fn offset(&self) -> i64 {
-        self.offset.load(Ordering::Relaxed)
+    /// The device's UTC offset in seconds, once read.
+    pub fn offset(&self) -> Option<i64> {
+        Some(self.offset.load(Ordering::Relaxed)).filter(|&o| o != i64::MIN)
     }
     /// Something on the connection failed: verify it before it is used again.
     pub fn suspect(&self) {
@@ -347,7 +347,8 @@ pub fn spawn(
     // the reader must keep draining them: it shares one connection with every other
     // stream, and a reader that waits holds them all up.
     let depth = match &source {
-        Source::Replay(_) => 600,
+        // About 40 s at 15 fps, more at higher speeds (the recorder sends faster then).
+        Source::Replay(o) => 600 * o.speed.clamp(1, 4) as usize,
         _ => 8,
     };
     let (tx, rx) = sync_channel::<Au>(depth);
@@ -693,13 +694,13 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     if o.guard.closed.load(Ordering::Relaxed) {
         return Err(SignedOut.into());
     }
-    // After a failure, a connection that no longer answers is replaced.
+    // After a failure, a connection that no longer answers at all is replaced. Any reply,
+    // even an error, shows it is alive; a busy recorder gets a generous wait.
     if o.guard.suspect.swap(false, Ordering::Relaxed)
         && let Some(cam) = conn.as_ref().filter(|c| !c.is_closed())
-        && !matches!(
-            tokio::time::timeout(Duration::from_secs(5), cam.version()).await,
-            Ok(Ok(_))
-        )
+        && tokio::time::timeout(Duration::from_secs(8), cam.version())
+            .await
+            .is_err()
     {
         log::info!("the recorder connection stopped answering; connecting again");
         let _ = cam.shutdown().await;
@@ -710,7 +711,7 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     }
     *conn = None;
     let cam = sign_in(o).await?;
-    if let Ok(Some(t)) = cam.get_time().await {
+    if let Ok(Ok(Some(t))) = tokio::time::timeout(Duration::from_secs(3), cam.get_time()).await {
         o.guard
             .offset
             .store(i64::from(t.offset().whole_seconds()), Ordering::Relaxed);
@@ -948,6 +949,22 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
     }
 }
 
+/// Queue `au` for the decoder, waiting at most half a second for room: a moment's wait
+/// rides out a burst, but this reader shares the connection with every other stream, so
+/// it must not hold it for long.
+async fn send_briefly(tx: &SyncSender<Au>, mut au: Au) -> Result<(), TrySendError<Au>> {
+    let until = Instant::now() + Duration::from_millis(500);
+    loop {
+        match tx.try_send(au) {
+            Err(TrySendError::Full(back)) if Instant::now() < until => {
+                au = back;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Playback audio: queued behind the video frames before it, so the decode thread passes
 /// it on as their time comes. Only at 1× and only for the camera being heard.
 fn replay_audio(tile: &Tile, tx: &SyncSender<Au>, speed: u32, codec: AudioCodec, data: Vec<u8>) {
@@ -1117,7 +1134,7 @@ async fn stream_replay(
             if need_key && !au.key {
                 continue;
             }
-            match tx.try_send(au) {
+            match send_briefly(tx, au).await {
                 Ok(()) => need_key = false,
                 Err(TrySendError::Full(_)) => {
                     log::debug!(

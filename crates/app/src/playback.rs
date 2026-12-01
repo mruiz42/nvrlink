@@ -559,9 +559,13 @@ impl Playback {
             let again = failed.is_some();
             {
                 let mut s = shared.lock().unwrap();
-                // Added to what earlier rounds found: a camera that answered then but
-                // not now keeps its days.
-                s.month_days.entry(month).or_default().extend(days);
+                // When every camera answered, this is the whole truth (footage can be
+                // overwritten); when some failed, keep what earlier rounds found for them.
+                if failed.is_some() {
+                    s.month_days.entry(month).or_default().extend(days);
+                } else {
+                    s.month_days.insert(month, days);
+                }
                 s.finished(&tag, failed);
             }
             repaint();
