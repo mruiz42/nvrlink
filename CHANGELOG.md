@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.1 (2026-11-30)
+
+Watching an event is one click, and each camera can have its own settings.
+
+### Playback
+- **Click an event, watch that camera:** clicking an event in the list, on the timeline,
+  or an alert plays that camera on its own, full size and in HD. One playback session
+  loads far more reliably than a grid of them.
+- **‹ Back to grid** (or Esc) returns to the playback layout at the same moment.
+- The event list shows the events of every camera in the layout, not only the page on
+  screen, and **↑ / ↓** switch camera as they step through them.
+
+### Settings
+- **Per-camera stream quality** under Video: Default, HD or SD for each camera (the same
+  choice as the tile's right-click menu).
+- **Per-camera alerts** under Alerts: switch a camera off, or give it its own choice of
+  kinds (for example vehicles only on a camera facing the road). Cameras without their
+  own choice follow "What to alert on".
+
+### Fixes
+- Playback resumes from where it was after a pause, a speed change or a layout change,
+  instead of jumping back to the last seek.
+- Arrow keys and Esc no longer act on playback while a menu is open.
+
 ## 0.3.0 (2026-11-30)
 
 Alerts, an event list, a settings page and real camera names. nvrlink is now something

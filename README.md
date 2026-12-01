@@ -12,7 +12,7 @@ little CPU.
 > by Reolink. "Reolink" is a trademark of its owner and is used only to describe
 > compatibility.
 
-## Features (v0.3.0)
+## Features (v0.3.1)
 
 - **Sign in from the window.** Optionally remember the password in your system keychain.
 - **Live grid** of every channel on an NVR (or a single camera), with the camera names
@@ -30,12 +30,14 @@ little CPU.
 - **Playback of recordings:** a calendar, a timeline per camera, every camera playing in
   sync, speeds up to 8×.
 - **Motion and AI events** (person, vehicle, animal, motion) on the timeline and in a
-  clickable event list, with filters and ↑ / ↓ to step through them.
+  clickable event list, with filters and ↑ / ↓ to step through them. Clicking an event
+  plays that camera on its own.
 - **Alerts** while nvrlink is open: the tile flashes, an alert list, desktop notifications
   and an optional chime, filtered by kind and camera.
 - **Auto stream quality:** HD for large tiles, SD for small ones, or pin a camera to
   either.
-- **Settings page** for the account, video, tile display and alerts.
+- **Settings page** for the account, video, tile display and alerts, with per-camera
+  stream quality and alert choices.
 - **Incoming bandwidth** for the whole recorder and for each camera.
 - **Encrypted connections only** by default (🔒 on every tile).
 
@@ -109,16 +111,18 @@ time.
 - Coloured marks are events: red for a person, purple for a vehicle, orange for an animal,
   yellow for motion. The ■ buttons show or hide each kind, and ◀ Event / Event ▶ jump to
   the previous or next one.
-- **🔔** opens the event list: click an event to watch it, and **↑** / **↓** step
-  through them.
+- **🔔** opens the event list: click an event to watch that camera on its own, and
+  **↑** / **↓** step through the events of every camera. **‹ Back to grid** (or Esc)
+  returns to the layout at the same moment.
 - Playback has its own layout, 2×2 to start with, so the recorder isn't asked to play
   back every camera at once.
 - **● Live** goes back to live view.
 
 **Alerts:** while nvrlink is open, a detection makes the camera's tile flash and adds it
-to the list behind **🔔**. Click an alert to watch it. Desktop notifications and a chime
-can be switched on or off, and alerts filtered by kind and camera, in **⚙ Settings →
-Alerts**. Plain motion is off by default.
+to the list behind **🔔**. Click an alert to watch that camera. Desktop notifications and a chime
+can be switched on or off, and alerts filtered by kind, in **⚙ Settings → Alerts**. Each
+camera can have alerts off or its own choice of kinds there too. Plain motion is off by
+default.
 
 **Settings (⚙):** sign out, stream quality and hardware decoding, what tiles show, and
 alerts. Changes apply at once and are remembered.
@@ -203,10 +207,8 @@ cargo run -p nvrlink -- --file probe-out/Camera_1.h264 --file probe-out/Camera_2
 
 ## Roadmap
 
-- **0.3.1:** per-camera settings (stream quality, alerts and which kinds alert, per
-  camera).
+- **0.4.0:** live and playback audio
 - **Later:**
-  - live and playback audio
   - single-camera view with PTZ, digital zoom and snapshots
   - clip export
   - two-way talk
