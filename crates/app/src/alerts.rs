@@ -449,7 +449,6 @@ impl Task {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             if self.stopped() {
-                let _ = cam.logout().await;
                 return Ok(());
             }
             tokio::select! {
@@ -498,6 +497,10 @@ impl Task {
                     }
                 }
                 _ = tick.tick() => {
+                    // A connection closed cleanly ends no subscription: notice it here.
+                    if cam.is_closed() {
+                        anyhow::bail!("connection closed");
+                    }
                     if !got_push && subscribed.elapsed() > PUSH_TIMEOUT {
                         self.set_source(Source::Polling);
                         return self.poll(&cam, offset, state).await;
@@ -577,7 +580,6 @@ impl Task {
         let mut first = true;
         loop {
             if self.stopped() {
-                let _ = cam.logout().await;
                 return Ok(());
             }
             let now = clock::now_local(offset);
@@ -619,7 +621,6 @@ impl Task {
             let wake = Instant::now() + POLL_EVERY;
             while Instant::now() < wake {
                 if self.stopped() {
-                    let _ = cam.logout().await;
                     return Ok(());
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;

@@ -2,6 +2,7 @@
 //! port-9000 protocol) feeding access units to a decode thread, which publishes the
 //! latest decoded frame for its tile.
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,6 +23,8 @@ pub struct Au {
     pub key: bool,
     pub codec: Option<Codec>,
     pub pts_us: Option<i64>,
+    /// Playback: device-local time of this frame, reported when it is shown.
+    pub pos: Option<i64>,
 }
 
 #[derive(Clone, Default)]
@@ -167,17 +170,22 @@ pub struct LiveOpts {
     pub password: Arc<String>,
     pub channel: u8,
     pub stream: StreamKind,
-    /// Shared by every connection of one signed-in session.
+    /// Shared by everything of one signed-in session (it holds the connection).
     pub guard: Arc<LoginGuard>,
 }
 
-/// Coordinates the logins of one session's many connections (one per tile and query).
+/// The one connection of a signed-in session, shared by every tile and query.
 ///
-/// Logins take turns, and once the device has rejected the password no connection tries
-/// again: Reolink devices lock the account after a few wrong attempts, and a dozen tiles
-/// reconnecting with a changed password would trigger that at once.
+/// Recorders accept only a few connections in total (7 on the test NVR, counting every
+/// app and device), so each tile having its own soon gets refused. Instead the session
+/// signs in once and hands out per-channel views of that connection
+/// (`BcCamera::for_channel`); it reconnects when the connection is gone.
+///
+/// Once the device has rejected the password nothing tries again: Reolink devices lock the
+/// account after a few wrong attempts.
 pub struct LoginGuard {
-    turn: tokio::sync::Mutex<()>,
+    /// Locked while connecting, so only one sign-in happens at a time.
+    conn: tokio::sync::Mutex<Option<Arc<BcCamera>>>,
     rejected: AtomicBool,
     /// Accept devices that don't agree to AES (`--allow-unencrypted`).
     pub allow_weak: bool,
@@ -186,7 +194,7 @@ pub struct LoginGuard {
 impl LoginGuard {
     pub fn new(allow_weak: bool) -> Arc<Self> {
         Arc::new(Self {
-            turn: tokio::sync::Mutex::new(()),
+            conn: tokio::sync::Mutex::new(None),
             rejected: AtomicBool::new(false),
             allow_weak,
         })
@@ -194,6 +202,13 @@ impl LoginGuard {
     /// The device rejected the user name or password: sign in again.
     pub fn rejected(&self) -> bool {
         self.rejected.load(Ordering::Relaxed)
+    }
+    /// Sign out and close the session's connection (signing out of the app).
+    pub async fn disconnect(&self) {
+        if let Some(cam) = self.conn.lock().await.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), cam.logout()).await;
+            let _ = cam.shutdown().await;
+        }
     }
 }
 
@@ -258,8 +273,15 @@ pub fn spawn(
     repaint: Repaint,
     rt: &tokio::runtime::Handle,
 ) {
-    // Small queue: live view should show the newest picture, never a backlog.
-    let (tx, rx) = sync_channel::<Au>(8);
+    // Live: a small queue, so it shows the newest picture, never a backlog. Playback: a
+    // deep one. The recorder sends recordings in bursts, ahead of when they're shown, and
+    // the reader must keep draining them: it shares one connection with every other
+    // stream, and a reader that waits holds them all up.
+    let depth = match &source {
+        Source::Replay(_) => 600,
+        _ => 8,
+    };
+    let (tx, rx) = sync_channel::<Au>(depth);
     // The recorder sends playback in bursts; show those frames at their own pace.
     // (Live view is shown as it arrives, and file replays are paced when read.)
     let pacer = match &source {
@@ -438,7 +460,15 @@ fn decode_loop(
     let mut seen_key = false;
     let mut errors = 0u32;
     let (mut fps_frames, mut fps_t0) = (0u32, Instant::now());
+    // Playback position of frames not shown yet, by timestamp (see `Au::pos`).
+    let mut positions: HashMap<i64, i64> = HashMap::new();
     while let Ok(au) = rx.recv() {
+        if let (Some(pts), Some(pos)) = (au.pts_us, au.pos) {
+            if positions.len() > 4096 {
+                positions.clear(); // timestamps that never came out of the decoder
+            }
+            positions.insert(pts, pos);
+        }
         if tile.stopped() {
             break;
         }
@@ -492,6 +522,9 @@ fn decode_loop(
                         if !wait_until(tile, due) {
                             return;
                         }
+                    }
+                    if let Some(pos) = f.pts_us.and_then(|p| positions.remove(&p)) {
+                        tile.status.lock().unwrap().pos = Some(pos);
                     }
                     *tile.latest.lock().unwrap() = Some(Arc::new(f));
                     repaint();
@@ -560,6 +593,7 @@ fn file_loop(
                 key,
                 codec: Some(codec),
                 pts_us: Some(us as i64),
+                pos: None,
             };
             off += len;
             if tile.stopped() || tx.send(au).is_err() {
@@ -569,12 +603,30 @@ fn file_loop(
     }
 }
 
+/// A view of the session's connection for `o.channel`, signing in first if there is no
+/// working connection. Views share the connection: never sign one out.
 pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     if o.guard.rejected() {
         return Err(Rejected.into());
     }
+    let mut conn = o.guard.conn.lock().await;
+    if o.guard.rejected() {
+        return Err(Rejected.into());
+    }
+    if let Some(cam) = conn.as_ref().filter(|c| !c.is_closed()) {
+        return Ok(cam.for_channel(o.channel).await);
+    }
+    *conn = None;
+    let cam = sign_in(o).await?;
+    let view = cam.for_channel(o.channel).await;
+    *conn = Some(Arc::new(cam));
+    Ok(view)
+}
+
+/// A new connection to the recorder, signed in.
+async fn sign_in(o: &LiveOpts) -> Result<BcCamera> {
     let opts = BcCameraOpt {
-        name: format!("ch{}", o.channel),
+        name: "recorder".to_owned(),
         channel_id: o.channel,
         addrs: vec![o.host],
         uid: None,
@@ -588,14 +640,6 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
         },
         debug: false,
     };
-    // One connection and login at a time, and none after a rejection (see `LoginGuard`).
-    // The connection is opened only once it is this tile's turn: opened earlier, it would
-    // sit idle and unauthenticated while other tiles sign in, and with many tiles the
-    // recorder drops it.
-    let _turn = o.guard.turn.lock().await;
-    if o.guard.rejected() {
-        return Err(Rejected.into());
-    }
     let cam = tokio::time::timeout(Duration::from_secs(15), BcCamera::new(&opts))
         .await
         .context("timed out connecting")?
@@ -618,12 +662,6 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
         Err(e @ bc::Error::WeakEncryption(_)) => Err(anyhow::Error::new(e).context(Unencrypted)),
         Err(e) => Err(anyhow::Error::new(e).context("sign-in did not complete")),
     }
-}
-
-/// Sign out and close: the recorder frees the session at once instead of keeping it until
-/// it times out (held sessions use up its connection slots).
-pub(crate) async fn close(cam: &BcCamera) {
-    let _ = tokio::time::timeout(Duration::from_secs(2), cam.logout()).await;
 }
 
 async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
@@ -697,9 +735,7 @@ enum Ended {
 
 async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ended> {
     let cam = connect(o).await?;
-    let ended = stream_live(&cam, tile, tx, o).await;
-    close(&cam).await;
-    ended
+    stream_live(&cam, tile, tx, o).await
 }
 
 async fn stream_live(
@@ -748,6 +784,7 @@ async fn stream_live(
             key,
             codec,
             pts_us: Some(us as i64),
+            pos: None,
         }) {
             Ok(()) => {
                 need_key = false;
@@ -798,8 +835,9 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
     }
 }
 
-/// Send an access unit, waiting (rather than dropping) when the decoder is behind: the
-/// device paces playback, and every frame of a recording should be shown.
+/// Send an access unit, waiting (rather than dropping) when the decoder's queue is full:
+/// every frame of a recording should be shown. The queue is deep (see `spawn`), so this
+/// rarely waits; when it does, the shared connection waits too.
 async fn send_paced(tile: &Tile, tx: &SyncSender<Au>, mut au: Au) -> bool {
     loop {
         match tx.try_send(au) {
@@ -824,9 +862,7 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64)
         tile.name,
         t0.elapsed().as_millis()
     );
-    let r = stream_replay(&cam, tile, tx, o, from, t0).await;
-    close(&cam).await;
-    r
+    stream_replay(&cam, tile, tx, o, from, t0).await
 }
 
 async fn stream_replay(
@@ -929,12 +965,9 @@ async fn stream_replay(
             if let Some(line) = rate.frame(us, Instant::now()) {
                 log::debug!("playback {} ({}x): {line}", tile.name, o.speed);
             }
-            if let Some((t, us0)) = base {
-                let pos = t + i64::from(us.wrapping_sub(us0) / 1_000_000) + offset;
-                tile.status.lock().unwrap().pos = Some(pos);
-                if pos > end + 2 {
-                    break;
-                }
+            let pos = base.map(|(t, us0)| t + i64::from(us.wrapping_sub(us0) / 1_000_000) + offset);
+            if pos.is_some_and(|p| p > end + 2) {
+                break;
             }
             let codec = Some(match vt {
                 VideoType::H264 => Codec::H264,
@@ -945,6 +978,7 @@ async fn stream_replay(
                 key,
                 codec,
                 pts_us: Some(i64::from(us)),
+                pos,
             };
             if !got_video {
                 got_video = true;

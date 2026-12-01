@@ -6,8 +6,9 @@
 //! playhead (see `App::sync_pipelines`).
 
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bc::bc_protocol::Recording;
 use eframe::egui::{
@@ -89,6 +90,61 @@ struct Shared {
     /// Days whose search found nothing on any camera.
     empty_days: BTreeSet<Day>,
     error: Option<String>,
+    /// Lookups that failed for some camera (by loading tag): fetched again after this.
+    retry_at: HashMap<String, Instant>,
+}
+
+impl Shared {
+    /// Whether the cached result of `tag` is incomplete and due to be fetched again.
+    fn due(&self, tag: &str) -> bool {
+        self.retry_at.get(tag).is_some_and(|t| Instant::now() >= *t)
+    }
+
+    /// A lookup ended: done loading; when some camera failed, show why and fetch it
+    /// again later, else clear an earlier failure.
+    fn finished(&mut self, tag: &str, failed: Option<anyhow::Error>) {
+        self.loading.remove(tag);
+        match failed {
+            Some(e) => {
+                self.error = Some(format!("{e:#}"));
+                self.retry_at
+                    .insert(tag.to_owned(), Instant::now() + LOOKUP_RETRY);
+            }
+            None => {
+                if self.retry_at.remove(tag).is_some() {
+                    self.error = None;
+                }
+            }
+        }
+    }
+}
+
+/// How long a lookup that failed for some camera waits before it is fetched again.
+const LOOKUP_RETRY: Duration = Duration::from_secs(10);
+
+/// `f` on a view of the session's connection for `opts`' camera, tried a few times: the
+/// recorder can be briefly busy or out of connections. A rejected password isn't retried.
+async fn retrying<T, F, Fut>(opts: &LiveOpts, mut f: F) -> anyhow::Result<T>
+where
+    F: FnMut(bc::bc_protocol::BcCamera) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    let mut wait = Duration::from_millis(500);
+    let mut attempt = 1;
+    loop {
+        let r = match pipeline::connect(opts).await {
+            Ok(cam) => f(cam).await,
+            Err(e) => Err(e),
+        };
+        match r {
+            Ok(v) => return Ok(v),
+            Err(e) if pipeline::is_fatal(&e) || attempt == 3 => return Err(e),
+            Err(e) => log::debug!("playback lookup: {e:#}; trying again"),
+        }
+        tokio::time::sleep(wait).await;
+        wait *= 2;
+        attempt += 1;
+    }
 }
 
 /// Where playback opens by default, given `now` and each camera's newest recording end
@@ -243,19 +299,34 @@ impl Playback {
             let opts = opts.clone();
             shared.lock().unwrap().loading.insert("clock".into());
             rt.spawn(async move {
-                let offset = match pipeline::connect(&opts).await {
-                    Ok(cam) => {
-                        let t = cam.get_time().await.ok().flatten();
-                        let _ = cam.logout().await;
-                        t.map_or(0, |t| i64::from(t.offset().whole_seconds()))
-                    }
-                    Err(e) => {
-                        shared.lock().unwrap().error = Some(format!("{e:#}"));
-                        0
+                // Keep trying until it works (nothing else can load without it), unless the
+                // password was rejected or playback has closed (only this task holds
+                // `shared` then).
+                let offset = loop {
+                    let r = retrying(&opts, |cam| async move {
+                        Ok(cam
+                            .get_time()
+                            .await?
+                            .map(|t| i64::from(t.offset().whole_seconds())))
+                    })
+                    .await;
+                    match r {
+                        // A device without a clock setting: treat it as UTC.
+                        Ok(o) => break o.unwrap_or(0),
+                        Err(e) => {
+                            let fatal = pipeline::is_fatal(&e);
+                            shared.lock().unwrap().error = Some(format!("{e:#}"));
+                            repaint();
+                            if fatal || Arc::strong_count(&shared) == 1 {
+                                return;
+                            }
+                            tokio::time::sleep(LOOKUP_RETRY).await;
+                        }
                     }
                 };
                 let mut s = shared.lock().unwrap();
                 s.offset = Some(offset);
+                s.error = None;
                 s.loading.remove("clock");
                 drop(s);
                 repaint();
@@ -464,7 +535,7 @@ impl Playback {
         let tag = format!("month {month:?}");
         {
             let mut s = self.shared.lock().unwrap();
-            if s.month_days.contains_key(&month) || s.loading.contains(&tag) {
+            if s.loading.contains(&tag) || (s.month_days.contains_key(&month) && !s.due(&tag)) {
                 return;
             }
             s.loading.insert(tag.clone());
@@ -474,20 +545,29 @@ impl Playback {
             let start = to_xml(month.start());
             let last = month.add_months(1).start() - 1;
             let mut days = BTreeSet::new();
+            let mut failed = None;
             for (_, opts) in &cams {
-                let Ok(cam) = pipeline::connect(opts).await else {
-                    continue;
-                };
-                if let Ok(d) = cam.record_days(start, to_xml(last)).await {
-                    days.extend(d.into_iter().map(|d| d as u8));
+                match retrying(opts, |cam| async move {
+                    Ok(cam.record_days(start, to_xml(last)).await?)
+                })
+                .await
+                {
+                    Ok(d) => days.extend(d.into_iter().map(|d| d as u8)),
+                    Err(e) => failed = Some(e),
                 }
-                let _ = cam.logout().await;
             }
-            let mut s = shared.lock().unwrap();
-            s.month_days.insert(month, days);
-            s.loading.remove(&tag);
-            drop(s);
+            let again = failed.is_some();
+            {
+                let mut s = shared.lock().unwrap();
+                s.month_days.insert(month, days);
+                s.finished(&tag, failed);
+            }
             repaint();
+            if again {
+                // Wake the UI to fetch it again (it may be idle).
+                tokio::time::sleep(LOOKUP_RETRY).await;
+                repaint();
+            }
         });
     }
 
@@ -495,20 +575,33 @@ impl Playback {
         let tag = format!("day {day:?}");
         {
             let mut s = self.shared.lock().unwrap();
-            if s.recordings.contains_key(&day) || s.loading.contains(&tag) {
+            if s.loading.contains(&tag) || (s.recordings.contains_key(&day) && !s.due(&tag)) {
                 return;
             }
             s.loading.insert(tag.clone());
-            s.recordings.insert(day, HashMap::new());
+            s.recordings.entry(day).or_default();
         }
         let (shared, cams, repaint) = (self.shared.clone(), cams.clone(), repaint.clone());
         rt.spawn(async move {
             let (from, to) = (to_xml(day.start()), to_xml(day.start() + 86_399));
+            let mut failed = None;
             for (key, opts) in &cams {
-                let Ok(cam) = pipeline::connect(opts).await else {
-                    continue;
+                let stream = opts.stream;
+                let found = retrying(opts, |cam| async move {
+                    let recs = cam.search_recordings(stream, from, to).await?;
+                    // Events are extra: a failed event search still shows the footage.
+                    let alarms = cam.search_alarms(from, to).await.ok();
+                    Ok((recs, alarms))
+                })
+                .await;
+                let (recs, alarms) = match found {
+                    Ok(v) => v,
+                    Err(e) => {
+                        failed = Some(e);
+                        continue;
+                    }
                 };
-                if let Ok(recs) = cam.search_recordings(opts.stream, from, to).await {
+                {
                     let mut s = shared.lock().unwrap();
                     s.recordings
                         .entry(day)
@@ -517,7 +610,7 @@ impl Playback {
                     drop(s);
                     repaint();
                 }
-                if let Ok(alarms) = cam.search_alarms(from, to).await {
+                if let Some(alarms) = alarms {
                     let events: Vec<Event> = alarms
                         .into_iter()
                         .filter_map(|a| {
@@ -537,19 +630,25 @@ impl Playback {
                         .insert(key.clone(), events);
                     repaint();
                 }
-                let _ = cam.logout().await;
             }
-            let mut s = shared.lock().unwrap();
-            s.loading.remove(&tag);
-            let none = s
-                .recordings
-                .get(&day)
-                .is_none_or(|m| m.values().all(Vec::is_empty));
-            if none {
-                s.empty_days.insert(day);
+            let again = failed.is_some();
+            {
+                let mut s = shared.lock().unwrap();
+                let none = s
+                    .recordings
+                    .get(&day)
+                    .is_none_or(|m| m.values().all(Vec::is_empty));
+                // A camera that couldn't be asked may have footage: not "no recordings".
+                if none && !again {
+                    s.empty_days.insert(day);
+                }
+                s.finished(&tag, failed);
             }
-            drop(s);
             repaint();
+            if again {
+                tokio::time::sleep(LOOKUP_RETRY).await;
+                repaint();
+            }
         });
     }
 

@@ -264,7 +264,6 @@ impl LoginForm {
                             .clamp(1, 64);
                         session.channels = (0..n as u8).collect();
                     }
-                    let _ = cam.logout().await;
                     Ok(session)
                 }
                 Err(e) => Err(friendly_error(&e)),

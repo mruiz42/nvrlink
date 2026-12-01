@@ -386,7 +386,6 @@ impl App {
                     Err(e) => log::debug!("camera name for channel {ch}: {e}"),
                 }
             }
-            let _ = cam.logout().await;
             *inbox.lock().unwrap() = Some(found);
             repaint();
         });
@@ -650,7 +649,9 @@ impl App {
 
     /// Stop everything and show the sign-in screen, with `error` above it.
     fn end_session(&mut self, error: Option<&str>) {
-        self.guard = None;
+        if let Some(g) = self.guard.take() {
+            self.rt.spawn(async move { g.disconnect().await });
+        }
         self.stop_alert_service();
         self.alerts.clear();
         self.flash.clear();
