@@ -28,3 +28,7 @@ rodio = { version = "=0.22.2", default-features = false, features = ["playback"]
 serde_json = "=1.0.154"
 env_logger = "=0.11.11"
 log = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+# Already in the tree (through tokio and others): log who sends a terminating signal.
+libc = "=0.2.191"

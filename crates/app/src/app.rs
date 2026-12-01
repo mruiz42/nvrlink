@@ -1215,6 +1215,7 @@ impl App {
         self.playback_on = true;
         if self.playback.is_none() {
             let cams = self.cameras();
+            log::info!("playback: opening ({} cameras)", cams.len());
             self.playback = Some(Playback::new(&cams, self.rt.handle(), self.repaint.clone()));
         }
         let Some(pb) = &mut self.playback else { return };
@@ -3571,6 +3572,7 @@ impl eframe::App for App {
     /// Stop every pipeline and give the decoders a moment to release the GPU before the
     /// window (and its graphics device) goes away.
     fn on_exit(&mut self) {
+        log::info!("window closing");
         self.stop_all();
     }
 }

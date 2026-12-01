@@ -268,7 +268,7 @@ fn main() -> Result<()> {
         requested: false,
     });
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "nvrlink",
         options,
         Box::new(move |cc| {
@@ -361,7 +361,13 @@ fn main() -> Result<()> {
             })))
         }),
     )
-    .map_err(|e| anyhow::anyhow!("{e}"))
+    .map_err(|e| anyhow::anyhow!("{e}"));
+    // Into the log file too: started from the Dock there is no terminal to show it.
+    match &result {
+        Ok(()) => log::info!("nvrlink exited normally"),
+        Err(e) => log::error!("nvrlink stopped with an error: {e:#}"),
+    }
+    result
 }
 
 #[cfg(test)]
