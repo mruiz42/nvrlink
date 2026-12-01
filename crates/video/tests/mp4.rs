@@ -9,12 +9,12 @@ use video::{Codec, Mp4Writer, ff};
 
 const FRAMES: usize = 30;
 
-fn make_clip(codec: Codec) -> Option<PathBuf> {
+fn make_clip(codec: Codec, tag: &str) -> Option<PathBuf> {
     let (enc, fmt) = match codec {
         Codec::H264 => ("libx264", "h264"),
         Codec::Hevc => ("libx265", "hevc"),
     };
-    let path = std::env::temp_dir().join(format!("nvrlink-mp4-{}-{fmt}.{fmt}", std::process::id()));
+    let path = std::env::temp_dir().join(format!("nvrlink-mp4-{}-{tag}.{fmt}", std::process::id()));
     let ok = Command::new("ffmpeg")
         .args([
             "-v",
@@ -55,7 +55,8 @@ const SILENT_FRAME: [u8; 13] = [
 ];
 
 fn write(codec: Codec, audio: bool) {
-    let Some(clip) = make_clip(codec) else {
+    // Tests run at the same time: each makes its own clip.
+    let Some(clip) = make_clip(codec, &format!("{codec:?}-{audio}")) else {
         eprintln!("skipping: ffmpeg/{codec:?} encoder not available");
         return;
     };
