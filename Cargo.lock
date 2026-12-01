@@ -2938,7 +2938,6 @@ dependencies = [
  "eframe",
  "env_logger",
  "keyring",
- "libc",
  "log",
  "notify-rust",
  "png",
