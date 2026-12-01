@@ -17,6 +17,8 @@ pub struct Settings {
     pub display: Display,
     pub alerts: Alerts,
     pub sound: Sound,
+    /// Sidebar groups (custom groups, folded groups).
+    pub groups: crate::groups::Groups,
 }
 
 /// Camera sound (the toolbar's speaker button). Kept across restarts.

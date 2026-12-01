@@ -16,6 +16,7 @@ use bc::bc_protocol::{Direction, StreamKind};
 
 use crate::alerts::{self, AlertService, Alerts};
 use crate::creds;
+use crate::groups;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Pin, Preset, pick_stream};
 use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session};
 use crate::notify::Notifier;
@@ -76,31 +77,58 @@ struct Connecting {
 }
 
 /// A device's state, for its sidebar group.
+#[derive(Clone)]
 enum DeviceState {
     Connected,
     Connecting,
-    /// Why it isn't signed in.
+    /// Why it couldn't sign in.
     Offline(String),
+    /// Remembered, not signed in.
+    SignedOut,
 }
 
-struct GroupHeader {
+/// A device as listed in the sidebar.
+struct SidebarDevice {
     info: Remembered,
     prefix: String,
     state: DeviceState,
 }
 
-/// A sidebar group: a device (None: cameras from files) and its cameras (indices into
-/// `channels`).
-struct SidebarSection {
-    header: Option<GroupHeader>,
-    channels: Vec<usize>,
-}
-
-enum DeviceAction {
-    Reconnect(Remembered),
+/// What a click in the sidebar asks for (applied after it is drawn).
+enum SideAction {
+    /// Sign in with the saved password, or open the sign-in window for it.
+    SignIn(Remembered),
+    /// Sign out (forgets the saved password); keeps it listed.
     SignOut(String),
+    /// Sign out and forget the device.
     Remove(String),
     Add,
+    /// Start naming a new group, optionally with this camera (key, name) in it.
+    NewGroup(Option<(String, String)>),
+    MoveTo {
+        key: String,
+        name: String,
+        group: usize,
+    },
+    Ungroup(String),
+    Rename(usize),
+    DeleteGroup(usize),
+    /// Name typed for a new group (with a camera) or for group `Some(i)`.
+    CommitName(Option<usize>, String, Option<(String, String)>),
+    /// The name field's text changed.
+    EditText(String),
+    CancelName,
+    Fold(groups::SectionId),
+}
+
+/// A group name being typed: a new group (`target: None`) or a rename.
+struct GroupEdit {
+    target: Option<usize>,
+    text: String,
+    /// The camera that goes into the new group.
+    with: Option<(String, String)>,
+    /// Give the field the keyboard on its first frame.
+    focus: bool,
 }
 
 /// How a device's cameras' keys start.
@@ -334,6 +362,8 @@ pub struct App {
     keychain_error: Option<String>,
     /// Ids keep growing across sessions so GPU textures never collide.
     next_id: u64,
+    /// A sidebar group name being typed.
+    group_edit: Option<GroupEdit>,
     /// Playback state (kept while switching back to live, so its caches survive).
     playback: Option<Playback>,
     playback_on: bool,
@@ -453,6 +483,7 @@ impl App {
             login_offered: Vec::new(),
             keychain_error: None,
             next_id,
+            group_edit: None,
             playback: None,
             playback_on: false,
             start_playback: init.start_playback,
@@ -507,7 +538,9 @@ impl App {
                     app.connecting.push(Connecting { info, rx });
                 }
             }
-            if !app.connecting.is_empty() {
+            // Remembered devices: the normal window, listing them in the sidebar (those
+            // without a saved password sign in from there).
+            if !app.known.is_empty() {
                 app.login = None;
             }
         }
@@ -529,6 +562,7 @@ impl App {
         {
             info.label = k.label.clone();
         }
+        info.channel_count = session.channels.len();
         let channels = session_channels(&session, self.next_id);
         self.next_id += channels.len() as u64;
         let keys: Vec<ChannelKey> = channels.iter().map(|c| c.key.clone()).collect();
@@ -627,10 +661,15 @@ impl App {
         }
     }
 
-    /// Nothing signed in or signing in (and no files): the sign-in screen, saying why the
-    /// saved devices couldn't sign in.
+    /// No devices at all (none remembered, none signed in, no files): the sign-in screen.
+    /// Remembered devices that aren't signed in stay in the sidebar instead, where they
+    /// sign in from.
     fn show_login_if_alone(&mut self) {
-        if !(self.devices.is_empty() && self.connecting.is_empty() && self.channels.is_empty()) {
+        if !(self.devices.is_empty()
+            && self.connecting.is_empty()
+            && self.channels.is_empty()
+            && self.known.is_empty())
+        {
             return;
         }
         let was_window = std::mem::take(&mut self.login_window);
@@ -811,13 +850,14 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        let devices: Vec<settings_ui::DeviceRow> = self
-            .devices
+        let listed = self.sidebar_devices();
+        let devices: Vec<settings_ui::DeviceRow> = listed
             .iter()
             .map(|d| settings_ui::DeviceRow {
                 prefix: d.prefix.clone(),
                 title: d.info.title(),
                 user: d.info.user.clone(),
+                signed_in: matches!(d.state, DeviceState::Connected),
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
@@ -879,9 +919,24 @@ impl App {
                 self.arrangement.pins.remove(&k);
             }
             Some(settings_ui::Action::SignOut(prefix)) => {
-                self.remove_device(&prefix, true, false);
+                self.side_action(SideAction::SignOut(prefix));
                 if self.login.is_some() {
                     self.settings_open = false;
+                }
+            }
+            Some(settings_ui::Action::Remove(prefix)) => {
+                self.side_action(SideAction::Remove(prefix));
+                if self.login.is_some() {
+                    self.settings_open = false;
+                }
+            }
+            Some(settings_ui::Action::SignIn(prefix)) => {
+                if let Some(d) = listed.into_iter().find(|d| d.prefix == prefix) {
+                    self.side_action(SideAction::SignIn(d.info));
+                    // The sign-in window (no saved password) shows over the cameras.
+                    if self.login.is_some() {
+                        self.settings_open = false;
+                    }
                 }
             }
             Some(settings_ui::Action::AddDevice) => {
@@ -1814,201 +1869,161 @@ impl App {
         }
     }
 
-    /// The sidebar's groups: signed-in devices, then ones signing in or offline, then
-    /// cameras from files.
-    fn sidebar_sections(&self) -> Vec<SidebarSection> {
-        let of = |prefix: &str| -> Vec<usize> {
-            self.channels
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.key.starts_with(prefix))
-                .map(|(i, _)| i)
-                .collect()
-        };
-        let mut out: Vec<SidebarSection> = self
-            .devices
-            .iter()
-            .map(|d| SidebarSection {
-                header: Some(GroupHeader {
-                    info: d.info.clone(),
-                    prefix: d.prefix.clone(),
-                    state: DeviceState::Connected,
-                }),
-                channels: of(&d.prefix),
-            })
-            .collect();
-        for c in &self.connecting {
-            out.push(SidebarSection {
-                header: Some(GroupHeader {
-                    info: c.info.clone(),
-                    prefix: device_prefix(&c.info.host, c.info.port),
-                    state: DeviceState::Connecting,
-                }),
-                channels: Vec::new(),
-            });
-        }
-        for k in &self.known {
-            let prefix = device_prefix(&k.host, k.port);
-            if let Some(why) = self.offline.get(&prefix) {
-                out.push(SidebarSection {
-                    header: Some(GroupHeader {
-                        info: k.clone(),
-                        prefix,
-                        state: DeviceState::Offline(why.clone()),
-                    }),
-                    channels: Vec::new(),
-                });
-            }
-        }
-        let files: Vec<usize> = self
+    /// Every device the sidebar lists, in a steady order (by name): signed in,
+    /// connecting, offline or signed out. None while replaying files.
+    fn sidebar_devices(&self) -> Vec<SidebarDevice> {
+        if self
             .channels
             .iter()
-            .enumerate()
-            .filter(|(_, c)| !matches!(c.source, Source::Live(_)))
-            .map(|(i, _)| i)
-            .collect();
-        if !files.is_empty() {
-            out.push(SidebarSection {
-                header: None,
-                channels: files,
-            });
+            .any(|c| !matches!(c.source, Source::Live(_)))
+        {
+            return Vec::new();
         }
+        let mut out: Vec<SidebarDevice> = Vec::new();
+        let mut add = |info: Remembered, state: DeviceState| {
+            let prefix = device_prefix(&info.host, info.port);
+            if !out.iter().any(|d| d.prefix == prefix) {
+                out.push(SidebarDevice {
+                    info,
+                    prefix,
+                    state,
+                });
+            }
+        };
+        for d in &self.devices {
+            add(d.info.clone(), DeviceState::Connected);
+        }
+        for c in &self.connecting {
+            add(c.info.clone(), DeviceState::Connecting);
+        }
+        for k in &self.known {
+            let state = match self.offline.get(&device_prefix(&k.host, k.port)) {
+                Some(why) => DeviceState::Offline(why.clone()),
+                None => DeviceState::SignedOut,
+            };
+            add(k.clone(), state);
+        }
+        out.sort_by_cached_key(|d| (d.info.title().to_lowercase(), d.prefix.clone()));
         out
     }
 
+    /// The sidebar's sections (see `groups`) for these devices.
+    fn sidebar_sections(&self, devices: &[SidebarDevice]) -> Vec<groups::Section> {
+        let cams_of = |prefix: &str| -> Vec<(String, String)> {
+            self.channels
+                .iter()
+                .filter(|c| c.key.starts_with(prefix))
+                .map(|c| (c.key.clone(), c.name.clone()))
+                .collect()
+        };
+        let input: Vec<groups::DeviceIn> = devices
+            .iter()
+            .map(|d| groups::DeviceIn {
+                prefix: d.prefix.clone(),
+                cameras: matches!(d.state, DeviceState::Connected).then(|| cams_of(&d.prefix)),
+                channel_count: d.info.channel_count,
+            })
+            .collect();
+        let files: Vec<(String, String)> = self
+            .channels
+            .iter()
+            .filter(|c| !matches!(c.source, Source::Live(_)))
+            .map(|c| (c.key.clone(), c.name.clone()))
+            .collect();
+        groups::layout(&self.settings.groups, &input, &files)
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
-        self.sidebar_rows.clear();
         self.sidebar_rect = Some(ui.max_rect());
+        // Group members keep their names for when their device is signed out.
+        let chans = &self.channels;
+        self.settings
+            .groups
+            .refresh_names(|k| chans.iter().find(|c| c.key == k).map(|c| c.name.as_str()));
         // Same header spacing as the alert and event panels on the right.
         ui.add_space(6.0);
         ui.horizontal(|ui| ui.strong("Cameras"));
         ui.add_space(4.0);
+        let devices = self.sidebar_devices();
+        let sections = self.sidebar_sections(&devices);
         let mut rows = Vec::new();
-        let mut device_action = None;
-        for section in self.sidebar_sections() {
-            if let Some(h) = &section.header {
-                ui.add_space(4.0);
-                let resp = ui
-                    .horizontal(|ui| {
-                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                        let color = match h.state {
-                            DeviceState::Connected => Color32::from_rgb(90, 200, 120),
-                            DeviceState::Connecting => Color32::from_rgb(230, 190, 80),
-                            DeviceState::Offline(_) => Color32::from_rgb(230, 100, 90),
-                        };
-                        ui.painter().circle_filled(dot.center(), 4.0, color);
-                        ui.strong(h.info.title());
-                        if matches!(h.state, DeviceState::Connecting) {
-                            ui.spinner();
-                        }
-                    })
-                    .response
-                    .interact(Sense::click());
-                let resp = match &h.state {
-                    DeviceState::Offline(why) => {
-                        ui.indent(("offline", &h.prefix), |ui| {
-                            ui.colored_label(ERROR_TEXT, why);
-                            if ui.small_button("Reconnect").clicked() {
-                                device_action = Some(DeviceAction::Reconnect(h.info.clone()));
-                            }
-                        });
-                        resp.on_hover_text("Right-click for more")
-                    }
-                    DeviceState::Connecting => resp.on_hover_text("Signing in…"),
-                    DeviceState::Connected => resp.on_hover_text(format!(
-                        "Signed in as {}. Right-click for more",
-                        h.info.user
-                    )),
-                };
-                resp.context_menu(|ui| {
-                    if !matches!(h.state, DeviceState::Connected)
-                        && ui.button("Reconnect").clicked()
-                    {
-                        device_action = Some(DeviceAction::Reconnect(h.info.clone()));
-                        ui.close();
-                    }
-                    if matches!(h.state, DeviceState::Connected)
-                        && ui
-                            .button("Sign out")
-                            .on_hover_text("Disconnect and forget its saved password")
-                            .clicked()
-                    {
-                        device_action = Some(DeviceAction::SignOut(h.prefix.clone()));
-                        ui.close();
-                    }
-                    if ui
-                        .button("Remove device")
-                        .on_hover_text("Sign out, and drop it and its cameras from nvrlink")
-                        .clicked()
-                    {
-                        device_action = Some(DeviceAction::Remove(h.prefix.clone()));
-                        ui.close();
-                    }
-                });
+        let mut side = Vec::new();
+        if self.group_edit.as_ref().is_some_and(|e| e.target.is_none()) {
+            self.group_name_editor(ui, &mut side);
+        }
+        for section in &sections {
+            ui.add_space(4.0);
+            let folded = self.settings.groups.is_collapsed(&section.id);
+            self.section_header(ui, section, &devices, folded, &mut side);
+            if folded {
+                continue;
             }
-            for &idx in &section.channels {
-                let ch = &self.channels[idx];
-                let st = self.status_of(ch);
-                let slot = self.arrangement.slot_of(&ch.key);
-                let payload = DragChannel {
-                    key: ch.key.clone(),
-                    from_slot: None,
-                };
-                let row = ui
-                    .dnd_drag_source(Id::unique(("sidebar", &ch.key)), payload, |ui| {
-                        ui.horizontal(|ui| {
-                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                4.0,
-                                status_color(st.as_ref()),
-                            );
-                            ui.label(&ch.name);
-                            let place = match slot {
-                                None => "not shown".to_owned(),
-                                Some(s) if self.arrangement.grid_page_count() > 1 => {
-                                    format!("page {}", s / self.arrangement.grid_per_page() + 1)
-                                }
-                                Some(_) => String::new(),
-                            };
-                            if !place.is_empty() {
-                                ui.weak(place);
+            ui.indent(("section", section.id.key()), |ui| {
+                for row in &section.rows {
+                    match row {
+                        groups::Row::Camera { key, name } => {
+                            let group = self.settings.groups.group_of(key);
+                            if let Some(r) =
+                                self.camera_row(ui, &section.id, key, name, group, None, &mut side)
+                            {
+                                rows.push(r);
                             }
-                        })
-                    })
-                    .response
-                    .on_hover_text({
-                        let state =
-                            st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
-                        match &ch.model {
-                            Some(m) => format!("{m}\n{state}"),
-                            None => state,
                         }
-                    });
-                rows.push(row.rect);
-            }
+                        groups::Row::Device { device, group } => {
+                            if let Some(r) =
+                                self.device_row(ui, &devices[*device], *group, &mut side)
+                            {
+                                rows.push(r);
+                            }
+                        }
+                    }
+                }
+                if section.rows.is_empty() {
+                    match section.header {
+                        groups::Header::Custom(_) => {
+                            ui.weak("Drag cameras here");
+                        }
+                        groups::Header::Device(d) if signed_out(&devices[d]) => {
+                            ui.weak("Double-click to sign in");
+                        }
+                        _ => {}
+                    }
+                }
+            });
         }
         self.sidebar_rows = rows;
         ui.add_space(8.0);
-        if self
+        let live = self
             .channels
             .iter()
-            .all(|c| matches!(c.source, Source::Live(_)))
-            && ui
-                .button("＋ Add device")
-                .on_hover_text("Sign in to another NVR or camera; its cameras join the grid")
+            .all(|c| matches!(c.source, Source::Live(_)));
+        ui.horizontal_wrapped(|ui| {
+            if live
+                && ui
+                    .button("+ Add device")
+                    .on_hover_text("Sign in to another NVR or camera; its cameras join the grid")
+                    .clicked()
+            {
+                side.push(SideAction::Add);
+            }
+            if ui
+                .button("+ Group")
+                .on_hover_text("A group of your own: drag cameras into it")
                 .clicked()
-        {
-            device_action = Some(DeviceAction::Add);
-        }
+            {
+                side.push(SideAction::NewGroup(None));
+            }
+        });
         ui.add_space(4.0);
-        ui.weak("Drag a camera onto a tile.\nDrop a tile here to remove it.");
-        match device_action {
-            Some(DeviceAction::Reconnect(info)) => self.reconnect(info),
-            Some(DeviceAction::SignOut(prefix)) => self.remove_device(&prefix, true, false),
-            Some(DeviceAction::Remove(prefix)) => self.remove_device(&prefix, true, true),
-            Some(DeviceAction::Add) => self.open_add_device(None, None),
-            None => {}
+        ui.weak(
+            "Drag a camera onto a tile.\nDrop a tile here to remove it.\nRight-click for more.",
+        );
+        // The name field takes the keyboard on its first frame only.
+        if let Some(e) = &mut self.group_edit {
+            e.focus = false;
+        }
+        for a in side {
+            self.side_action(a);
         }
         if self.playback_on
             && let Some(pb) = &mut self.playback
@@ -2036,6 +2051,332 @@ impl App {
             && let Some(slot) = p.from_slot
         {
             actions.push(Action::Remove(slot));
+        }
+    }
+
+    /// A section's header: fold arrow, then the group's name or the device.
+    fn section_header(
+        &self,
+        ui: &mut egui::Ui,
+        section: &groups::Section,
+        devices: &[SidebarDevice],
+        folded: bool,
+        side: &mut Vec<SideAction>,
+    ) {
+        let mut drop_into = None;
+        let resp = ui
+            .horizontal(|ui| {
+                let (_, arrow) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::click());
+                egui::collapsing_header::paint_default_icon(
+                    ui,
+                    if folded { 0.0 } else { 1.0 },
+                    &arrow,
+                );
+                if arrow.clicked() {
+                    side.push(SideAction::Fold(section.id.clone()));
+                }
+                match section.header {
+                    groups::Header::Custom(i) => {
+                        let editing = self
+                            .group_edit
+                            .as_ref()
+                            .is_some_and(|e| e.target == Some(i));
+                        if editing {
+                            self.group_name_field(ui, side);
+                        } else {
+                            let g = &self.settings.groups.custom[i];
+                            ui.strong(&g.name);
+                            ui.weak(g.members.len().to_string());
+                        }
+                        drop_into = Some(i);
+                    }
+                    groups::Header::Device(d) => device_line(ui, &devices[d], true),
+                    groups::Header::Devices => {
+                        ui.strong("Devices");
+                    }
+                    groups::Header::Files => {
+                        ui.strong("Files");
+                    }
+                }
+            })
+            .response
+            .interact(Sense::click());
+        match section.header {
+            groups::Header::Custom(i) => {
+                // Cameras dropped on a group's name join it.
+                if resp.dnd_hover_payload::<DragChannel>().is_some() {
+                    ui.painter().rect_stroke(
+                        resp.rect.expand(2.0),
+                        4.0,
+                        Stroke::new(2.0, ACCENT),
+                        StrokeKind::Outside,
+                    );
+                }
+                if let Some(p) = resp.dnd_release_payload::<DragChannel>()
+                    && let Some(g) = drop_into
+                {
+                    let name = self
+                        .channel(&p.key)
+                        .map_or(String::new(), |c| c.name.clone());
+                    side.push(SideAction::MoveTo {
+                        key: p.key.clone(),
+                        name,
+                        group: g,
+                    });
+                }
+                resp.on_hover_text("Drop a camera here to add it. Right-click for more")
+                    .context_menu(|ui| {
+                        if ui.button("Rename").clicked() {
+                            side.push(SideAction::Rename(i));
+                            ui.close();
+                        }
+                        if ui
+                            .button("Delete group")
+                            .on_hover_text("Its cameras go back to their devices")
+                            .clicked()
+                        {
+                            side.push(SideAction::DeleteGroup(i));
+                            ui.close();
+                        }
+                    });
+            }
+            groups::Header::Device(d) => {
+                let dev = &devices[d];
+                device_details(ui, dev, side);
+                device_hover(resp.clone(), dev);
+                if resp.double_clicked() && signed_out(dev) {
+                    side.push(SideAction::SignIn(dev.info.clone()));
+                }
+                resp.context_menu(|ui| device_menu(ui, dev, side));
+            }
+            groups::Header::Devices => {
+                resp.on_hover_text("Single cameras (not on a recorder)");
+            }
+            groups::Header::Files => {}
+        }
+    }
+
+    /// A camera in the list. Its device signed out: a grey row (it still shows where it
+    /// was put). `device`: the row is a single-camera device (adds the device's menu).
+    /// Returns the row's rect if it can be dragged.
+    #[allow(clippy::too_many_arguments)]
+    fn camera_row(
+        &self,
+        ui: &mut egui::Ui,
+        section: &groups::SectionId,
+        key: &str,
+        name: &str,
+        group: Option<usize>,
+        device: Option<&SidebarDevice>,
+        side: &mut Vec<SideAction>,
+    ) -> Option<Rect> {
+        let group_name = |g: Option<usize>| {
+            g.and_then(|g| self.settings.groups.custom.get(g))
+                .map(|g| g.name.clone())
+        };
+        let Some(ch) = self.channel(key) else {
+            let resp = ui
+                .horizontal(|ui| {
+                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot.center(), 4.0, Color32::from_gray(110));
+                    ui.add(egui::Label::new(egui::RichText::new(name).weak()).selectable(false));
+                })
+                .response
+                .interact(Sense::click());
+            let why = self
+                .waiting_text(key)
+                .unwrap_or_else(|| "Its device isn't signed in".to_owned());
+            resp.on_hover_text(why).context_menu(|ui| {
+                group_menu(ui, &self.settings.groups, key, name, group, side);
+            });
+            return None;
+        };
+        let st = self.status_of(ch);
+        let slot = self.arrangement.slot_of(&ch.key);
+        let payload = DragChannel {
+            key: ch.key.clone(),
+            from_slot: None,
+        };
+        let row = ui
+            .dnd_drag_source(
+                Id::unique(("sidebar", section.key(), &ch.key)),
+                payload,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 4.0, status_color(st.as_ref()));
+                        ui.add(egui::Label::new(&ch.name).selectable(false));
+                        let place = match slot {
+                            None => "not shown".to_owned(),
+                            Some(s) if self.arrangement.grid_page_count() > 1 => {
+                                format!("page {}", s / self.arrangement.grid_per_page() + 1)
+                            }
+                            Some(_) => String::new(),
+                        };
+                        if !place.is_empty() {
+                            ui.weak(place);
+                        }
+                        if device.is_some()
+                            && let Some(g) = group_name(group)
+                        {
+                            ui.weak(format!("· {g}"));
+                        }
+                    })
+                },
+            )
+            .response
+            .interact(Sense::click());
+        let rect = row.rect;
+        row.on_hover_text({
+            let state = st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
+            let mut t = match &ch.model {
+                Some(m) => format!("{m}\n{state}"),
+                None => state,
+            };
+            if let Some(d) = device {
+                t = format!("{}\nSigned in as {}\n{t}", d.info.title(), d.info.user);
+            }
+            t + "\nRight-click for more"
+        })
+        .context_menu(|ui| {
+            group_menu(ui, &self.settings.groups, key, &ch.name, group, side);
+            if let Some(d) = device {
+                ui.separator();
+                device_menu(ui, d, side);
+            }
+        });
+        Some(rect)
+    }
+
+    /// A single-camera device under Devices: its camera when signed in, else the device.
+    fn device_row(
+        &self,
+        ui: &mut egui::Ui,
+        d: &SidebarDevice,
+        group: Option<usize>,
+        side: &mut Vec<SideAction>,
+    ) -> Option<Rect> {
+        if matches!(d.state, DeviceState::Connected)
+            && let Some(ch) = self.channels.iter().find(|c| c.key.starts_with(&d.prefix))
+        {
+            return self.camera_row(
+                ui,
+                &groups::SectionId::Devices,
+                &ch.key,
+                &ch.name,
+                group,
+                Some(d),
+                side,
+            );
+        }
+        let resp = ui
+            .horizontal(|ui| device_line(ui, d, false))
+            .response
+            .interact(Sense::click());
+        device_details(ui, d, side);
+        device_hover(resp.clone(), d);
+        if resp.double_clicked() && signed_out(d) {
+            side.push(SideAction::SignIn(d.info.clone()));
+        }
+        resp.context_menu(|ui| device_menu(ui, d, side));
+        None
+    }
+
+    /// The name field for a new group (shown above the groups).
+    fn group_name_editor(&self, ui: &mut egui::Ui, side: &mut Vec<SideAction>) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| self.group_name_field(ui, side));
+    }
+
+    /// The text field of `group_edit`: Enter keeps the name, Escape cancels.
+    fn group_name_field(&self, ui: &mut egui::Ui, side: &mut Vec<SideAction>) {
+        let Some(e) = &self.group_edit else { return };
+        let mut text = e.text.clone();
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .hint_text("Group name")
+                .desired_width(120.0),
+        );
+        if e.focus {
+            resp.request_focus();
+        }
+        let (enter, esc) = ui.input(|i| {
+            (
+                i.key_pressed(egui::Key::Enter),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        if esc {
+            side.push(SideAction::CancelName);
+        } else if resp.lost_focus() || (enter && resp.has_focus()) {
+            side.push(SideAction::CommitName(e.target, text, e.with.clone()));
+        } else if text != e.text {
+            side.push(SideAction::EditText(text));
+        }
+    }
+
+    fn side_action(&mut self, a: SideAction) {
+        let g = &mut self.settings.groups;
+        match a {
+            SideAction::SignIn(info) => self.reconnect(info),
+            SideAction::SignOut(prefix) => self.remove_device(&prefix, true, false),
+            SideAction::Remove(prefix) => {
+                self.settings.groups.remove_device(&prefix);
+                self.remove_device(&prefix, true, true);
+            }
+            SideAction::Add => self.open_add_device(None, None),
+            SideAction::NewGroup(with) => {
+                self.group_edit = Some(GroupEdit {
+                    target: None,
+                    text: String::new(),
+                    with,
+                    focus: true,
+                });
+            }
+            SideAction::MoveTo { key, name, group } => g.move_to(&key, &name, group),
+            SideAction::Ungroup(key) => g.remove_member(&key),
+            SideAction::Rename(i) => {
+                if let Some(grp) = g.custom.get(i) {
+                    let text = grp.name.clone();
+                    // Unfolded, so the field shows.
+                    if g.is_collapsed(&groups::SectionId::Custom(text.clone())) {
+                        g.toggle_collapsed(&groups::SectionId::Custom(text.clone()));
+                    }
+                    self.group_edit = Some(GroupEdit {
+                        target: Some(i),
+                        text,
+                        with: None,
+                        focus: true,
+                    });
+                }
+            }
+            SideAction::DeleteGroup(i) => {
+                g.delete(i);
+                self.group_edit = None;
+            }
+            SideAction::EditText(text) => {
+                if let Some(e) = &mut self.group_edit {
+                    e.text = text;
+                }
+            }
+            SideAction::CommitName(target, text, with) => {
+                self.group_edit = None;
+                match target {
+                    Some(i) if !text.trim().is_empty() => g.rename(i, &text),
+                    Some(_) => {}
+                    None if text.trim().is_empty() => {}
+                    None => {
+                        let i = g.add(&text);
+                        if let Some((key, name)) = with {
+                            g.move_to(&key, &name, i);
+                        }
+                    }
+                }
+            }
+            SideAction::CancelName => self.group_edit = None,
+            SideAction::Fold(id) => g.toggle_collapsed(&id),
         }
     }
 
@@ -2401,6 +2742,142 @@ impl App {
             13.0,
             Color32::WHITE,
         );
+    }
+}
+
+/// A device's dot, name and state, in a horizontal row.
+fn device_line(ui: &mut egui::Ui, d: &SidebarDevice, strong: bool) {
+    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    let color = match d.state {
+        DeviceState::Connected => Color32::from_rgb(90, 200, 120),
+        DeviceState::Connecting => Color32::from_rgb(230, 190, 80),
+        DeviceState::Offline(_) => Color32::from_rgb(230, 100, 90),
+        DeviceState::SignedOut => Color32::from_gray(110),
+    };
+    ui.painter().circle_filled(dot.center(), 4.0, color);
+    let title = d.info.title();
+    let text = match (&d.state, strong) {
+        (DeviceState::SignedOut, _) => egui::RichText::new(title).weak(),
+        (_, true) => egui::RichText::new(title).strong(),
+        _ => egui::RichText::new(title),
+    };
+    ui.add(egui::Label::new(text).selectable(false));
+    match d.state {
+        DeviceState::Connecting => {
+            ui.spinner();
+        }
+        DeviceState::SignedOut => {
+            ui.weak("signed out");
+        }
+        _ => {}
+    }
+}
+
+/// Under an offline device: why, and a Reconnect button.
+fn device_details(ui: &mut egui::Ui, d: &SidebarDevice, side: &mut Vec<SideAction>) {
+    if let DeviceState::Offline(why) = &d.state {
+        ui.indent(("offline", &d.prefix), |ui| {
+            ui.colored_label(ERROR_TEXT, why);
+            if ui.small_button("Reconnect").clicked() {
+                side.push(SideAction::SignIn(d.info.clone()));
+            }
+        });
+    }
+}
+
+fn device_hover(resp: egui::Response, d: &SidebarDevice) {
+    resp.on_hover_text(match &d.state {
+        DeviceState::Connected => format!("Signed in as {}. Right-click for more", d.info.user),
+        DeviceState::Connecting => "Signing in…".to_owned(),
+        DeviceState::Offline(_) => "Right-click for more".to_owned(),
+        DeviceState::SignedOut => "Double-click or right-click to sign in".to_owned(),
+    });
+}
+
+/// Not signed in and not trying to: Sign in applies.
+fn signed_out(d: &SidebarDevice) -> bool {
+    matches!(d.state, DeviceState::SignedOut | DeviceState::Offline(_))
+}
+
+/// A device's right-click menu.
+fn device_menu(ui: &mut egui::Ui, d: &SidebarDevice, side: &mut Vec<SideAction>) {
+    if signed_out(d) {
+        let label = if matches!(d.state, DeviceState::Offline(_)) {
+            "Reconnect"
+        } else {
+            "Sign in"
+        };
+        if ui
+            .button(label)
+            .on_hover_text(if d.info.saved_password {
+                "With the saved password"
+            } else {
+                "Enter the password"
+            })
+            .clicked()
+        {
+            side.push(SideAction::SignIn(d.info.clone()));
+            ui.close();
+        }
+    }
+    if matches!(d.state, DeviceState::Connected)
+        && ui
+            .button("Sign out")
+            .on_hover_text("Disconnect and forget its saved password")
+            .clicked()
+    {
+        side.push(SideAction::SignOut(d.prefix.clone()));
+        ui.close();
+    }
+    if ui
+        .button("Remove device")
+        .on_hover_text("Sign out, and drop it and its cameras from nvrlink")
+        .clicked()
+    {
+        side.push(SideAction::Remove(d.prefix.clone()));
+        ui.close();
+    }
+}
+
+/// A camera's group items: move to a group, a new group, or out of its group.
+fn group_menu(
+    ui: &mut egui::Ui,
+    groups: &groups::Groups,
+    key: &str,
+    name: &str,
+    current: Option<usize>,
+    side: &mut Vec<SideAction>,
+) {
+    ui.menu_button("Move to group", |ui| {
+        for (i, g) in groups.custom.iter().enumerate() {
+            if Some(i) != current && ui.button(&g.name).clicked() {
+                side.push(SideAction::MoveTo {
+                    key: key.to_owned(),
+                    name: name.to_owned(),
+                    group: i,
+                });
+                ui.close();
+            }
+        }
+        if !groups.custom.is_empty() {
+            ui.separator();
+        }
+        if ui.button("New group…").clicked() {
+            side.push(SideAction::NewGroup(Some((
+                key.to_owned(),
+                name.to_owned(),
+            ))));
+            ui.close();
+        }
+    });
+    if let Some(i) = current
+        && ui
+            .button(format!("Remove from {}", groups.custom[i].name))
+            .on_hover_text("Back to its device's list")
+            .clicked()
+    {
+        side.push(SideAction::Ungroup(key.to_owned()));
+        ui.close();
     }
 }
 
@@ -2927,7 +3404,8 @@ impl eframe::App for App {
                 });
             }
         }
-        if self.sidebar {
+        // Nothing signed in: the sidebar is where devices sign in, so it always shows.
+        if self.sidebar || self.devices.is_empty() {
             egui::Panel::left("cameras")
                 .resizable(true)
                 .default_size(200.0)

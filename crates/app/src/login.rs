@@ -40,6 +40,10 @@ pub struct Remembered {
     /// The device's name, once known (shown in the device list).
     #[serde(default)]
     pub label: String,
+    /// Channels it had when last signed in (0: not known yet). One means a single
+    /// camera, listed under Devices in the sidebar; more, an NVR with a group of its own.
+    #[serde(default)]
+    pub channel_count: usize,
 }
 
 impl Default for Remembered {
@@ -52,6 +56,7 @@ impl Default for Remembered {
             saved_password: false,
             last_sign_in: 0,
             label: String::new(),
+            channel_count: 0,
         }
     }
 }
@@ -92,6 +97,9 @@ pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered) {
         let old = devices.remove(i);
         if r.label.is_empty() {
             r.label = old.label;
+        }
+        if r.channel_count == 0 {
+            r.channel_count = old.channel_count;
         }
     }
     devices.insert(0, r);
@@ -218,6 +226,7 @@ impl Session {
             saved_password: false,
             last_sign_in: creds::now_secs(),
             label: String::new(),
+            channel_count: self.channels.len(),
         }
     }
 }

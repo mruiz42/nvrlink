@@ -50,7 +50,7 @@ impl Section {
 
 /// What the page needs to know about the app.
 pub struct Context<'a> {
-    /// The signed-in devices.
+    /// The devices: signed in, then remembered ones.
     pub devices: &'a [DeviceRow],
     /// Showing recordings from files (no devices).
     pub files_only: bool,
@@ -62,12 +62,13 @@ pub struct Context<'a> {
     pub alert_status: Vec<String>,
 }
 
-/// A signed-in device, under Account.
+/// A device under Account (signed in or remembered).
 pub struct DeviceRow {
     /// How its cameras' keys start (identifies it).
     pub prefix: String,
     pub title: String,
     pub user: String,
+    pub signed_in: bool,
 }
 
 /// One camera in the per-camera lists.
@@ -83,6 +84,10 @@ pub enum Action {
     Close,
     /// Sign out of the device with this key prefix (forgets its saved password).
     SignOut(String),
+    /// Sign in to a remembered device (key prefix).
+    SignIn(String),
+    /// Sign out of a device and forget it (key prefix).
+    Remove(String),
     /// Open the Add device window.
     AddDevice,
     /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
@@ -190,19 +195,34 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
             return;
         }
         if cx.devices.is_empty() {
-            ui.label("No devices signed in.");
+            ui.label("No devices yet.");
         }
         for d in cx.devices {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&d.title).size(14.0));
-                ui.weak(format!("as {}", d.user));
+                if d.signed_in {
+                    ui.weak(format!("as {}", d.user));
+                } else {
+                    ui.weak("signed out");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
-                        .button("Sign out")
-                        .on_hover_text("Disconnect this device and forget its saved password")
+                        .button("Remove")
+                        .on_hover_text("Sign out, and drop it and its cameras from nvrlink")
                         .clicked()
                     {
-                        *action = Some(Action::SignOut(d.prefix.clone()));
+                        *action = Some(Action::Remove(d.prefix.clone()));
+                    }
+                    if d.signed_in {
+                        if ui
+                            .button("Sign out")
+                            .on_hover_text("Disconnect this device and forget its saved password")
+                            .clicked()
+                        {
+                            *action = Some(Action::SignOut(d.prefix.clone()));
+                        }
+                    } else if ui.button("Sign in").clicked() {
+                        *action = Some(Action::SignIn(d.prefix.clone()));
                     }
                 });
             });
