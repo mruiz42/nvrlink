@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.5.0 (unreleased)
+
+Save clips, several devices at once, and pan/tilt.
+
+### Save clips
+- **From playback:** mark a start and an end (I / O, or the buttons) and choose
+  **Save clip**, or right-click an event. Without marks, a minute around the playhead
+  is saved.
+- **From live:** Save clip › last 30 s, 2 min or 5 min of the selected camera.
+- Clips download from the recorder in HD, many times faster than real time, and are
+  saved as MP4 (H.264/H.265 and AAC as recorded, no re-encoding) to `Movies/nvrlink`
+  (`Videos/nvrlink` on Windows and Linux).
+- One clip at a time, with progress, **Cancel** and **Show** in the toolbar.
+
+### Several devices at once
+- Sign in to more than one recorder or camera: **+ Add device** in the sidebar or in
+  Settings › Devices. Saved devices with a saved password connect at start.
+- The sidebar has a group per recorder and puts single cameras (an E1 Pro, say) together
+  under **Devices**. Groups fold.
+- **Signed-out devices stay listed.** Double-click or right-click one to sign in; with
+  devices remembered, nvrlink opens on its normal window rather than the sign-in screen.
+- One device refusing its password or going offline leaves the others alone.
+- **One timeline in your computer's time zone.** Every device's footage, events, alerts
+  and clip names line up, whatever zone each device is set to.
+
+### Pan and tilt
+- A camera that can move gets a pad on its picture in the single-camera view: hold an
+  arrow (or an arrow key) to move, let go to stop. A speed slider and a **Presets** menu
+  (go to a preset, save the current position) sit beside it.
+
+### Playback
+- Opens on the **selected camera alone**, whatever layout was used last time.
+- On today, the event list covers the **last 24 hours**, so the evening's events don't
+  vanish at midnight.
+
+### Fixes
+- Opening playback could freeze the window (today's event list locked its data twice).
+
+### Diagnostics
+- nvrlink keeps a log: `~/Library/Logs/nvrlink` (macOS), `%LOCALAPPDATA%\nvrlink\logs`
+  (Windows), `~/.local/state/nvrlink` (Linux). It records crashes with a backtrace and
+  who asked it to quit; the previous run is kept as `nvrlink.prev.log`.
+
 ## 0.4.0 (2026-12-01)
 
 Sound, a proper single-camera view, and connections that hold up.
