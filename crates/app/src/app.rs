@@ -12,7 +12,7 @@ use eframe::egui::{
 use eframe::egui_wgpu;
 use video::HwMode;
 
-use bc::bc_protocol::StreamKind;
+use bc::bc_protocol::{Direction, StreamKind};
 
 use crate::alerts::{self, AlertService, Alerts};
 use crate::creds;
@@ -283,6 +283,11 @@ pub struct App {
     snapshot: Option<SnapshotNotice>,
     /// Clips being saved (downloads from the recorder), shown in the toolbar.
     clips: crate::clips::Clips,
+    /// Pan/tilt of the live camera shown alone (if it has it).
+    ptz: Option<crate::ptz::Ptz>,
+    ptz_speed: f32,
+    /// The name typed for a new preset.
+    preset_name: String,
     /// Channel ids whose GPU texture holds a frame.
     has_video: HashSet<u64>,
     arrangement: Arrangement,
@@ -460,6 +465,9 @@ impl App {
             focus_frame: None,
             snapshot: None,
             clips: Default::default(),
+            ptz: None,
+            ptz_speed: crate::ptz::DEFAULT_SPEED,
+            preset_name: String::new(),
             has_video: HashSet::new(),
             arrangement: init.arrangement,
             storage_key: init.storage_key,
@@ -1569,6 +1577,7 @@ impl App {
                     } else {
                         ui.weak("Scroll to zoom");
                     }
+                    self.ptz_toolbar(ui);
                 }
                 // Live: save the last moments of the selected camera.
                 if !self.playback_on && self.clip_target(None).is_some() {
@@ -1712,6 +1721,83 @@ impl App {
                 }
             });
         });
+    }
+
+    /// PTZ follows the live camera shown alone: started when one is shown, stopped (and
+    /// any move stopped) otherwise.
+    fn sync_ptz(&mut self) {
+        let want = (self.arrangement.is_focused() && !self.playback_on)
+            .then(|| self.arrangement.focus.clone())
+            .flatten()
+            .and_then(|k| match &self.channel(&k)?.source {
+                Source::Live(o) => Some((k.clone(), o.clone())),
+                _ => None,
+            });
+        match (want, &self.ptz) {
+            (Some((k, _)), Some(p)) if p.key == k => {}
+            (Some((k, o)), _) => {
+                self.ptz = Some(crate::ptz::Ptz::start(
+                    self.rt.handle(),
+                    self.repaint.clone(),
+                    k,
+                    o,
+                ));
+            }
+            (None, _) => self.ptz = None,
+        }
+    }
+
+    /// The camera shown alone pans and tilts.
+    fn ptz_ready(&self) -> bool {
+        !self.playback_on && self.ptz.as_ref().is_some_and(|p| p.available())
+    }
+
+    /// Toolbar controls for PTZ: speed and presets.
+    fn ptz_toolbar(&mut self, ui: &mut egui::Ui) {
+        if !self.ptz_ready() {
+            return;
+        }
+        ui.separator();
+        ui.label("Pan/tilt");
+        ui.add_sized(
+            vec2(70.0, 18.0),
+            egui::Slider::new(&mut self.ptz_speed, 1.0..=64.0).show_value(false),
+        )
+        .on_hover_text("Speed (hold an arrow on the picture, or an arrow key, to move)");
+        let Some(p) = &mut self.ptz else { return };
+        let presets = p.presets();
+        ui.menu_button("Presets ▾", |ui| {
+            if presets.is_empty() {
+                ui.weak("No presets yet");
+            }
+            for (id, name) in &presets {
+                if ui.button(name).clicked() {
+                    p.goto(*id);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name)
+                        .hint_text("Name")
+                        .desired_width(110.0),
+                );
+                let name = self.preset_name.trim().to_owned();
+                if ui
+                    .add_enabled(!name.is_empty(), egui::Button::new("Save here"))
+                    .on_hover_text("Save where the camera points now as a preset")
+                    .clicked()
+                {
+                    p.save(name);
+                    self.preset_name.clear();
+                    ui.close();
+                }
+            });
+        });
+        if let Some(e) = p.error() {
+            ui.colored_label(ERROR_TEXT, "PTZ failed").on_hover_text(e);
+        }
     }
 
     /// What a slot shows for a camera of a device that isn't signed in: "Connecting to …"
@@ -2038,6 +2124,33 @@ impl App {
                 let res = self.status_of(c).and_then(|s| s.res);
                 let aspect = res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
                 self.zoom_input(ui, &resp, fit(rect, aspect));
+                if self.ptz_ready() {
+                    // Hold an arrow on the pad, or an arrow key, to move; let go to stop.
+                    let pad = ptz_pad(ui, rect);
+                    let keys = ui.input(|i| {
+                        if !i.focused {
+                            return None;
+                        }
+                        [
+                            (egui::Key::ArrowLeft, Direction::Left),
+                            (egui::Key::ArrowRight, Direction::Right),
+                            (egui::Key::ArrowUp, Direction::Up),
+                            (egui::Key::ArrowDown, Direction::Down),
+                        ]
+                        .into_iter()
+                        .find(|(k, _)| i.key_down(*k))
+                        .map(|(_, d)| d)
+                    });
+                    let typing = ui.ctx().egui_wants_keyboard_input();
+                    let dir = pad.or(if typing { None } else { keys });
+                    let speed = self.ptz_speed;
+                    if let Some(p) = &mut self.ptz {
+                        p.hold(dir, speed);
+                    }
+                    if dir.is_some() {
+                        ui.ctx().request_repaint();
+                    }
+                }
             }
 
             // Dim the tile that is being dragged away.
@@ -2434,6 +2547,72 @@ fn speaker(painter: &egui::Painter, c: egui::Pos2, scale: f32, on: bool, stroke:
 }
 
 /// Largest rect with the given aspect ratio centred inside `outer`.
+/// The pan/tilt pad in the lower right of the camera shown alone: the arrow held down.
+fn ptz_pad(ui: &mut egui::Ui, tile: Rect) -> Option<Direction> {
+    let cell = 30.0;
+    let size = cell * 3.0;
+    let pad = Rect::from_min_size(tile.max - vec2(size + 16.0, size + 40.0), vec2(size, size));
+    let p = ui.painter().clone();
+    p.circle_filled(pad.center(), size / 2.0, Color32::from_black_alpha(110));
+    let mut held = None;
+    for (d, (col, row)) in [
+        (Direction::Up, (1.0, 0.0)),
+        (Direction::Left, (0.0, 1.0)),
+        (Direction::Right, (2.0, 1.0)),
+        (Direction::Down, (1.0, 2.0)),
+    ] {
+        let r = Rect::from_min_size(pad.min + vec2(col * cell, row * cell), vec2(cell, cell));
+        let resp = ui
+            .interact(
+                r,
+                Id::unique(("ptz", format!("{d:?}"))),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let down = resp.is_pointer_button_down_on();
+        if down {
+            held = Some(d);
+        }
+        let c = r.center();
+        let k = cell * 0.28;
+        let pts = match d {
+            Direction::Up => [
+                c + vec2(0.0, -k),
+                c + vec2(-k, k * 0.7),
+                c + vec2(k, k * 0.7),
+            ],
+            Direction::Down => [
+                c + vec2(0.0, k),
+                c + vec2(k, -k * 0.7),
+                c + vec2(-k, -k * 0.7),
+            ],
+            Direction::Left => [
+                c + vec2(-k, 0.0),
+                c + vec2(k * 0.7, k),
+                c + vec2(k * 0.7, -k),
+            ],
+            _ => [
+                c + vec2(k, 0.0),
+                c + vec2(-k * 0.7, -k),
+                c + vec2(-k * 0.7, k),
+            ],
+        };
+        let color = if down {
+            ACCENT
+        } else if resp.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_gray(200)
+        };
+        p.add(egui::Shape::convex_polygon(
+            pts.to_vec(),
+            color,
+            Stroke::NONE,
+        ));
+    }
+    held
+}
+
 fn fit(outer: Rect, aspect: f32) -> Rect {
     let (w, h) = (outer.width(), outer.height());
     let size = if w / h > aspect {
@@ -2668,11 +2847,17 @@ impl eframe::App for App {
             && !self.settings_open
             && !egui::Popup::is_any_open(&ctx)
         {
+            // The arrows turn a pan/tilt camera shown alone instead.
+            let arrows = !self.ptz_ready();
             let (up, down) = ctx.input(|i| {
-                if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
+                if (arrows && i.key_pressed(egui::Key::ArrowRight))
+                    || i.key_pressed(egui::Key::PageDown)
+                {
                     self.arrangement.next_page();
                 }
-                if i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::PageUp) {
+                if (arrows && i.key_pressed(egui::Key::ArrowLeft))
+                    || i.key_pressed(egui::Key::PageUp)
+                {
                     self.arrangement.prev_page();
                 }
                 (
@@ -2716,6 +2901,7 @@ impl eframe::App for App {
         if !self.flash.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        self.sync_ptz();
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         if self.settings_open {
             self.settings_page(ui);

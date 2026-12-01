@@ -12,6 +12,7 @@ mod login;
 mod notify;
 mod pipeline;
 mod playback;
+mod ptz;
 mod render;
 mod settings;
 mod settings_ui;
