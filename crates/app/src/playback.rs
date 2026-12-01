@@ -184,6 +184,8 @@ pub struct Playback {
     pub paused: bool,
     /// Bumped on every seek / speed change / resume: pipelines are keyed by it.
     pub generation: u64,
+    /// The presentation clock of this generation's tiles (new with each generation).
+    pub clock: Arc<pipeline::PlayClock>,
     /// Visible part of the day on the timeline: (start offset in s, length in s).
     view: (f32, f32),
     /// Position reported by the tiles this frame (kept while paused).
@@ -279,6 +281,7 @@ impl Playback {
             speed: 1,
             paused: false,
             generation: 0,
+            clock: pipeline::PlayClock::new(1),
             view: (0.0, 86_400.0),
             last_pos: None,
             last_seen: None,
@@ -425,6 +428,7 @@ impl Playback {
         self.last_pos = None;
         self.last_seen = None;
         self.generation += 1;
+        self.clock = pipeline::PlayClock::new(self.speed);
         let day = Day::from_local(t);
         if self.day != Some(day) {
             self.day = Some(day);

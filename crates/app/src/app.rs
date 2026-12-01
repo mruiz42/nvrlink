@@ -840,10 +840,13 @@ impl App {
                     .copied()
                     .unwrap_or(false)
             });
+        // Faster than 1x, Auto plays SD: the recorder can't send a 4K stream several
+        // times faster than real time, and the tile would fall behind the others.
+        let fast = self.playback_on && self.playback.as_ref().is_some_and(|p| p.speed > 1);
         pick_stream(
             self.settings.video.resolution,
             self.arrangement.pins.get(key).copied(),
-            big,
+            big && !fast,
         )
     }
 
@@ -1044,6 +1047,7 @@ impl App {
                         // page change, an HD/SD switch).
                         from: pb.position(),
                         speed: pb.speed,
+                        clock: pb.clock.clone(),
                     })
                 }
                 (Source::Live(o), _, _) => Source::Live(LiveOpts {

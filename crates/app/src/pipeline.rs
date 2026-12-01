@@ -25,7 +25,8 @@ pub struct Au {
     pub key: bool,
     pub codec: Option<Codec>,
     pub pts_us: Option<i64>,
-    /// Playback: device-local time of this frame, reported when it is shown.
+    /// Playback: device-local time of this frame in ms (see `clock`), reported when it
+    /// is shown.
     pub pos: Option<i64>,
     /// Set for camera audio (playback sends it through the decode queue to keep it in
     /// step with the paced video); `key` and `codec` don't apply then.
@@ -83,6 +84,9 @@ pub struct Tile {
     audio: Mutex<Option<Feed>>,
     /// The camera has sent audio (some have the microphone off).
     has_audio: AtomicBool,
+    /// Playback fell too far behind the shared clock: the reader should start again at
+    /// the clock's position.
+    behind: AtomicBool,
 }
 
 impl Tile {
@@ -101,6 +105,7 @@ impl Tile {
             retry_now: tokio::sync::Notify::new(),
             audio: Mutex::new(None),
             has_audio: AtomicBool::new(false),
+            behind: AtomicBool::new(false),
         })
     }
     /// Make this camera heard (`Some`) or not.
@@ -329,6 +334,8 @@ pub struct ReplayOpts {
     pub live: LiveOpts,
     pub from: i64,
     pub speed: u32,
+    /// Shared by every tile of this playback run, so they show the same moment.
+    pub clock: Arc<PlayClock>,
 }
 
 #[derive(Clone)]
@@ -364,8 +371,8 @@ pub fn spawn(
     let (tx, rx) = sync_channel::<Au>(depth);
     // The recorder sends playback in bursts; show those frames at their own pace.
     // (Live view is shown as it arrives, and file replays are paced when read.)
-    let pacer = match &source {
-        Source::Replay(o) => Some(Pacer::new(o.speed)),
+    let clock = match &source {
+        Source::Replay(o) => Some(o.clock.clone()),
         _ => None,
     };
     {
@@ -373,7 +380,7 @@ pub fn spawn(
         std::thread::Builder::new()
             .name(format!("decode-{}", tile.id))
             .spawn(move || {
-                decode_loop(&tile, rx, hw, &repaint, pacer);
+                decode_loop(&tile, rx, hw, &repaint, clock);
                 tile.decoder_done.store(true, Ordering::Release);
             })
             .expect("spawn decode thread");
@@ -398,53 +405,47 @@ pub fn spawn(
     }
 }
 
-/// Presentation clock for playback: when to show each frame, from the camera's
-/// timestamps, so frames that arrive in a burst still appear evenly spaced.
-struct Pacer {
+/// The presentation clock of one playback run, shared by all its tiles so they show the
+/// same moment. Positions are device-local milliseconds. The first frame any tile shows
+/// starts it; from then on a frame is shown when the clock reaches its position, so a
+/// tile whose frames arrive late catches up instead of drifting behind the others.
+pub struct PlayClock {
     speed: u32,
-    /// (wall time, media time in µs) that the clock counts from.
-    anchor: Option<(Instant, i64)>,
-    /// Media time of the latest frame, in µs, unwrapped.
-    media: i64,
-    /// The latest frame's raw 32-bit µs counter.
-    last: Option<u32>,
+    /// (wall time, position in ms) the clock counts from, once started.
+    anchor: Mutex<Option<(Instant, i64)>>,
 }
 
-impl Pacer {
-    /// A frame this late is shown at once and the clock restarts from it, so the frames
-    /// after a delivery gap keep their spacing instead of rushing to catch up.
-    const SLIP: Duration = Duration::from_millis(100);
-    /// A larger jump between frames (a gap in the recording, a seek) restarts the clock.
-    const MAX_STEP_US: i64 = 5_000_000;
-
-    fn new(speed: u32) -> Self {
-        Self {
+impl PlayClock {
+    pub fn new(speed: u32) -> Arc<Self> {
+        Arc::new(Self {
             speed: speed.max(1),
-            anchor: None,
-            media: 0,
-            last: None,
+            anchor: Mutex::new(None),
+        })
+    }
+
+    /// When to show a frame at `pos_ms` (starting the clock if it hasn't started).
+    fn due(&self, pos_ms: i64, now: Instant) -> Instant {
+        let (t0, p0) = *self.anchor.lock().unwrap().get_or_insert((now, pos_ms));
+        let ahead = (pos_ms - p0) as f64 / f64::from(self.speed) / 1000.0;
+        if ahead >= 0.0 {
+            t0 + Duration::from_secs_f64(ahead)
+        } else {
+            t0.checked_sub(Duration::from_secs_f64(-ahead))
+                .unwrap_or(t0)
         }
     }
 
-    /// When to show the frame with timestamp `us` that is ready at `now`.
-    fn due(&mut self, us: u32, now: Instant) -> Instant {
-        // The counter wraps every ~71 minutes; a backwards step reads as a huge one.
-        let step = self.last.map(|l| i64::from(us.wrapping_sub(l)));
-        self.last = Some(us);
-        match step {
-            Some(d) if d <= Self::MAX_STEP_US => self.media += d,
-            _ => self.anchor = None,
-        }
-        let (t0, m0) = *self.anchor.get_or_insert((now, self.media));
-        let offset = (self.media - m0) / i64::from(self.speed);
-        let due = t0 + Duration::from_micros(offset.max(0) as u64);
-        if now > due + Self::SLIP {
-            self.anchor = Some((now, self.media));
-            return now;
-        }
-        due
+    /// The clock's position at `now`, once started.
+    fn position_ms(&self, now: Instant) -> Option<i64> {
+        let (t0, p0) = (*self.anchor.lock().unwrap())?;
+        let played = now.saturating_duration_since(t0).as_secs_f64() * f64::from(self.speed);
+        Some(p0 + (played * 1000.0) as i64)
     }
 }
+
+/// A playback tile further behind the clock than this starts again at the clock's position
+/// (its recorder can't deliver fast enough, e.g. 4K at 4x).
+const BEHIND_MS: i64 = 5_000;
 
 /// Diagnostics for playback: how much video the recorder delivers per second of wall
 /// time. Below the playback speed, playback has to freeze while it waits for more.
@@ -475,7 +476,8 @@ impl DeliveryRate {
     fn frame(&mut self, us: u32, now: Instant) -> Option<String> {
         if let Some(l) = self.last_us {
             let d = i64::from(us.wrapping_sub(l));
-            if d <= Pacer::MAX_STEP_US {
+            // A larger jump (a gap in the recording) isn't delivered video.
+            if d <= 5_000_000 {
                 self.media_us += d;
             }
         }
@@ -526,7 +528,7 @@ fn decode_loop(
     rx: Receiver<Au>,
     hw: HwMode,
     repaint: &Repaint,
-    mut pacer: Option<Pacer>,
+    clock: Option<Arc<PlayClock>>,
 ) {
     // Create the decoder up front (assuming H.264; swapped if the stream says otherwise):
     // opening a hardware device can take a second, which must not happen while frames queue.
@@ -542,13 +544,27 @@ fn decode_loop(
     let (mut fps_frames, mut fps_t0) = (0u32, Instant::now());
     // Playback position of frames not shown yet, by timestamp (see `Au::pos`).
     let mut positions: HashMap<i64, i64> = HashMap::new();
+    // Fell behind the clock: drop frames until a key frame near it (the reader starts
+    // again there).
+    let mut catching_up = false;
     while let Ok(au) = rx.recv() {
         // Playback audio, in turn after the frames before it were shown.
         if let Some(codec) = au.audio {
-            if let Some(f) = &*tile.audio.lock().unwrap() {
+            if !catching_up && let Some(f) = &*tile.audio.lock().unwrap() {
                 f.send(codec, au.data);
             }
             continue;
+        }
+        if catching_up {
+            let now_ms = clock.as_ref().and_then(|c| c.position_ms(Instant::now()));
+            let near = match (au.pos, now_ms) {
+                (Some(p), Some(n)) => p >= n - 1_000,
+                _ => true,
+            };
+            if !au.key || !near {
+                continue;
+            }
+            catching_up = false;
         }
         if let (Some(pts), Some(pos)) = (au.pts_us, au.pos) {
             if positions.len() > 4096 {
@@ -603,15 +619,25 @@ fn decode_loop(
                         "software"
                     });
                     drop(s);
-                    if let (Some(p), Some(pts)) = (pacer.as_mut(), f.pts_us) {
-                        // The camera's µs counter is 32 bits; Au carries it widened.
-                        let due = p.due(pts as u32, Instant::now());
-                        if !wait_until(tile, due) {
+                    let pos = f.pts_us.and_then(|p| positions.remove(&p));
+                    if let (Some(c), Some(pos)) = (&clock, pos) {
+                        let now = Instant::now();
+                        if c.position_ms(now).is_some_and(|n| n - pos > BEHIND_MS) {
+                            log::debug!(
+                                "playback {}: {} s behind, starting again at the clock",
+                                tile.name,
+                                (c.position_ms(now).unwrap_or(pos) - pos) / 1000
+                            );
+                            tile.behind.store(true, Ordering::Relaxed);
+                            catching_up = true;
+                            break;
+                        }
+                        if !wait_until(tile, c.due(pos, now)) {
                             return;
                         }
                     }
-                    if let Some(pos) = f.pts_us.and_then(|p| positions.remove(&p)) {
-                        tile.status.lock().unwrap().pos = Some(pos);
+                    if let Some(pos) = pos {
+                        tile.status.lock().unwrap().pos = Some(pos.div_euclid(1000));
                     }
                     *tile.latest.lock().unwrap() = Some(Arc::new(f));
                     repaint();
@@ -1185,10 +1211,20 @@ async fn stream_replay(
         let mut rate = DeliveryRate::new();
         // (Unix seconds, µs counter) of the last key frame, to place P-frames in time.
         let mut base: Option<(i64, u32)> = None;
+        // Set when this tile fell too far behind the shared clock: where to start again.
+        let mut resync: Option<i64> = None;
         loop {
             if tile.stopped() {
                 let _ = stream.shutdown().await;
                 return Ok(());
+            }
+            if tile.behind.swap(false, Ordering::Relaxed)
+                && let Some(ms) = o.clock.position_ms(Instant::now())
+            {
+                // What is queued is out of date now.
+                backlog = Backlog::default();
+                resync = Some(ms.div_euclid(1000));
+                break;
             }
             if !backlog.feed(tx) {
                 let _ = stream.shutdown().await;
@@ -1230,8 +1266,9 @@ async fn stream_replay(
             if let Some(line) = rate.frame(us, Instant::now()) {
                 log::debug!("playback {} ({}x): {line}", tile.name, o.speed);
             }
-            let pos = base.map(|(t, us0)| t + i64::from(us.wrapping_sub(us0) / 1_000_000) + offset);
-            if pos.is_some_and(|p| p > end + 2) {
+            let pos =
+                base.map(|(t, us0)| (t + offset) * 1000 + i64::from(us.wrapping_sub(us0) / 1_000));
+            if pos.is_some_and(|p| p > (end + 2) * 1000) {
                 break;
             }
             let codec = Some(match vt {
@@ -1263,8 +1300,8 @@ async fn stream_replay(
             }
         }
         let _ = stream.shutdown().await;
-        // Continue with whatever comes after this recording.
-        at = end.max(at + 1);
+        // Continue with whatever comes after this recording, or where the clock is.
+        at = resync.unwrap_or_else(|| end.max(at + 1));
     }
     // No more recordings: let the decoder show what is left (no stream is open now, so
     // waiting holds up nothing else).
@@ -1281,53 +1318,19 @@ async fn stream_replay(
 mod tests {
     use super::*;
 
-    const FRAME: u32 = 66_666; // 15 fps
-
     #[test]
-    fn pacer_spreads_a_burst_by_timestamps() {
+    fn the_clock_starts_with_the_first_frame_and_runs_at_its_speed() {
         let t0 = Instant::now();
-        let mut p = Pacer::new(1);
-        // Five frames arriving at the same instant.
-        let due: Vec<_> = (0..5).map(|i| p.due(i * FRAME, t0) - t0).collect();
-        for (i, d) in due.iter().enumerate() {
-            assert_eq!(d.as_micros(), u128::from(i as u32 * FRAME));
-        }
-    }
-
-    #[test]
-    fn pacer_speed_shortens_spacing() {
-        let t0 = Instant::now();
-        let mut p = Pacer::new(4);
-        p.due(0, t0);
-        assert_eq!((p.due(4 * FRAME, t0) - t0).as_micros(), u128::from(FRAME));
-    }
-
-    #[test]
-    fn pacer_slips_after_a_delivery_gap() {
-        let t0 = Instant::now();
-        let mut p = Pacer::new(1);
-        p.due(0, t0);
-        // The next frame is a second late: shown at once…
-        let late = t0 + Duration::from_secs(1);
-        assert_eq!(p.due(FRAME, late), late);
-        // …and the ones after it keep their spacing from there.
-        assert_eq!(
-            p.due(2 * FRAME, late) - late,
-            Duration::from_micros(FRAME.into())
-        );
-    }
-
-    #[test]
-    fn pacer_handles_counter_wrap_and_jumps() {
-        let t0 = Instant::now();
-        let mut p = Pacer::new(1);
-        p.due(u32::MAX - 10, t0);
-        // Wrapping forward by one frame is a normal step.
-        let d = p.due(FRAME - 11, t0) - t0;
-        assert_eq!(d.as_micros(), u128::from(FRAME));
-        // A jump of a minute restarts the clock: shown now.
-        let later = t0 + Duration::from_millis(70);
-        assert_eq!(p.due(FRAME + 60_000_000, later), later);
+        let c = PlayClock::new(4);
+        assert_eq!(c.position_ms(t0), None, "not started");
+        // The first frame anywhere starts it.
+        assert_eq!(c.due(10_000, t0), t0);
+        // Another tile's frame 2 s later in the recording is due 0.5 s later at 4x.
+        assert_eq!(c.due(12_000, t0), t0 + Duration::from_millis(500));
+        // A late frame is due already: shown at once, the clock doesn't move.
+        let later = t0 + Duration::from_secs(1);
+        assert!(c.due(11_000, later) < later);
+        assert_eq!(c.position_ms(later), Some(14_000));
     }
 
     fn opts(guard: Arc<LoginGuard>) -> LiveOpts {
