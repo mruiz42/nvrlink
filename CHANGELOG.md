@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.0 (unreleased)
+## 0.4.0 (2026-12-01)
 
 Sound, a proper single-camera view, and connections that hold up.
 
@@ -42,6 +42,12 @@ Sound, a proper single-camera view, and connections that hold up.
   showing no recordings until playback is reopened.
 - `nvrlink-probe connections` and `nvrlink-probe shared` test how many connections a
   device accepts and whether one connection can carry several cameras.
+
+### Fixes
+- macOS: an alert's notification no longer opens a "Where is use_default?" dialog.
+
+**Upgrading:** update every computer running nvrlink. Older versions use a connection
+per camera and can take all of the recorder's connections on their own.
 
 ## 0.3.1 (2026-11-30)
 

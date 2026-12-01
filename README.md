@@ -12,7 +12,7 @@ little CPU.
 > by Reolink. "Reolink" is a trademark of its owner and is used only to describe
 > compatibility.
 
-## Features (v0.3.1)
+## Features (v0.4.0)
 
 - **Sign in from the window.** Optionally remember the password in your system keychain.
 - **Live grid** of every channel on an NVR (or a single camera), with the camera names
