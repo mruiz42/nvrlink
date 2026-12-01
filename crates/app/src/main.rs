@@ -13,6 +13,8 @@ mod playback;
 mod render;
 mod settings;
 mod settings_ui;
+mod snapshot;
+mod zoom;
 
 use std::net::IpAddr;
 use std::path::PathBuf;

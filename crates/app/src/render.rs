@@ -14,6 +14,8 @@ struct Uniforms {
     row_b: vec4<f32>,
     // x: 1.0 when the framebuffer is sRGB (output must be linear)
     flags: vec4<f32>,
+    // Part of the picture shown (digital zoom): x, y, width, height in texture space.
+    view: vec4<f32>,
 };
 
 @group(0) @binding(0) var y_tex: texture_2d<f32>;
@@ -33,7 +35,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VOut {
     let y = f32(i & 2u);
     var o: VOut;
     o.pos = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
-    o.uv = vec2<f32>(x, y);
+    o.uv = u.view.xy + vec2<f32>(x, y) * u.view.zw;
     return o;
 }
 
@@ -63,11 +65,15 @@ fn fs_main(in: VOut) -> @location(0) vec4<f32> {
 struct Uniforms {
     rows: [[f32; 4]; 3],
     flags: [f32; 4],
+    view: [f32; 4],
 }
+
+/// The whole picture (no zoom), as [x, y, width, height] in texture space.
+pub const FULL_VIEW: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 /// Rows of the YUV → RGB transform (coefficients on Y, Cb, Cr plus a constant offset),
 /// with the limited-range expansion folded in.
-fn color_rows(color: ColorSpace, full_range: bool) -> [[f32; 4]; 3] {
+pub(crate) fn color_rows(color: ColorSpace, full_range: bool) -> [[f32; 4]; 3] {
     let (kr, kb) = match color {
         ColorSpace::Bt601 => (0.299f32, 0.114f32),
         ColorSpace::Bt709 => (0.2126, 0.0722),
@@ -100,6 +106,8 @@ struct GpuTile {
     uv: wgpu::Texture,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// Uniforms last written (the view changes without a new frame).
+    u: Uniforms,
 }
 
 /// Shared GPU state, stored in egui-wgpu's callback resources.
@@ -141,7 +149,7 @@ impl VideoRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -265,10 +273,16 @@ impl VideoRenderer {
                     uv,
                     uniforms,
                     bind_group,
+                    u: Uniforms {
+                        rows: [[0.0; 4]; 3],
+                        flags: [0.0; 4],
+                        view: FULL_VIEW,
+                    },
                 },
             );
         }
-        let t = &self.tiles[&id];
+        let srgb = self.srgb_target;
+        let t = self.tiles.get_mut(&id).expect("just created");
         let write = |texture: &wgpu::Texture, data: &[u8], bytes_per_row: u32, w: u32, h: u32| {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -298,11 +312,19 @@ impl VideoRenderer {
             f.chroma_width(),
             f.chroma_height(),
         );
-        let u = Uniforms {
-            rows: color_rows(f.color, f.full_range),
-            flags: [if self.srgb_target { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
-        };
-        queue.write_buffer(&t.uniforms, 0, bytemuck::bytes_of(&u));
+        t.u.rows = color_rows(f.color, f.full_range);
+        t.u.flags = [if srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+        queue.write_buffer(&t.uniforms, 0, bytemuck::bytes_of(&t.u));
+    }
+
+    /// Show `view` of the tile's picture (digital zoom), if it changed.
+    fn set_view(&mut self, queue: &wgpu::Queue, id: u64, view: [f32; 4]) {
+        if let Some(t) = self.tiles.get_mut(&id)
+            && t.u.view != view
+        {
+            t.u.view = view;
+            queue.write_buffer(&t.uniforms, 0, bytemuck::bytes_of(&t.u));
+        }
     }
 
     /// Free the GPU resources of tiles that no longer exist.
@@ -316,6 +338,8 @@ impl VideoRenderer {
 pub struct VideoCallback {
     pub tile: u64,
     pub new_frame: Option<Arc<Frame>>,
+    /// Part of the picture to show ([`FULL_VIEW`] unless zoomed).
+    pub view: [f32; 4],
 }
 
 impl egui_wgpu::CallbackTrait for VideoCallback {
@@ -327,8 +351,11 @@ impl egui_wgpu::CallbackTrait for VideoCallback {
         _encoder: &mut wgpu::CommandEncoder,
         resources: &mut egui_wgpu::CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
-        if let (Some(f), Some(r)) = (&self.new_frame, resources.get_mut::<VideoRenderer>()) {
-            r.upload(device, queue, self.tile, f);
+        if let Some(r) = resources.get_mut::<VideoRenderer>() {
+            if let Some(f) = &self.new_frame {
+                r.upload(device, queue, self.tile, f);
+            }
+            r.set_view(queue, self.tile, self.view);
         }
         Vec::new()
     }

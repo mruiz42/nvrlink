@@ -2940,6 +2940,7 @@ dependencies = [
  "keyring",
  "log",
  "notify-rust",
+ "png",
  "rodio",
  "serde",
  "serde_json",

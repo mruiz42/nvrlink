@@ -41,6 +41,13 @@ pub struct Channel {
     pub id: u64,
 }
 
+/// Where a snapshot went, for the toolbar.
+struct SnapshotNotice {
+    /// Filled in by the saving thread: the file, or why it failed.
+    result: Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>,
+    shown_until: Instant,
+}
+
 struct Running {
     tile: Arc<Tile>,
     hidden_since: Option<Instant>,
@@ -195,6 +202,14 @@ pub struct App {
     running: HashMap<ChannelKey, Running>,
     /// The pipeline whose camera is heard now.
     heard: Option<Arc<Tile>>,
+    /// Digital zoom of the camera shown alone (reset when another camera is shown).
+    zoom: crate::zoom::Zoom,
+    zoom_for: Option<ChannelKey>,
+    /// The picture of the camera shown alone, for a snapshot: (camera name, frame,
+    /// playback position if any).
+    focus_frame: Option<(String, Arc<video::Frame>, Option<i64>)>,
+    /// A snapshot being saved or just saved (shown in the toolbar for a while).
+    snapshot: Option<SnapshotNotice>,
     /// Channel ids whose GPU texture holds a frame.
     has_video: HashSet<u64>,
     arrangement: Arrangement,
@@ -312,6 +327,10 @@ impl App {
             channels: init.channels,
             running: HashMap::new(),
             heard: None,
+            zoom: Default::default(),
+            zoom_for: None,
+            focus_frame: None,
+            snapshot: None,
             has_video: HashSet::new(),
             arrangement: init.arrangement,
             storage_key: init.storage_key,
@@ -890,6 +909,98 @@ impl App {
         }
     }
 
+    /// Save the picture of the camera shown alone, on a background thread (a 4K PNG
+    /// takes a moment).
+    fn take_snapshot(&mut self) {
+        let Some((name, frame, pos)) = self.focus_frame.clone() else {
+            return;
+        };
+        // The moment in the recording, else the recorder's time now.
+        let when = pos.unwrap_or_else(|| match (&self.alert_service, &self.playback) {
+            (Some(a), _) => a.now_local(),
+            (None, Some(pb)) => crate::clock::now_local(pb.offset().unwrap_or(0)),
+            _ => crate::clock::now_local(0),
+        });
+        let dir = crate::snapshot::pictures_dir().join("nvrlink");
+        let result = Arc::new(std::sync::Mutex::new(None));
+        let out = result.clone();
+        let repaint = self.repaint.clone();
+        std::thread::spawn(move || {
+            let path = crate::snapshot::unique_path(&dir, &crate::snapshot::file_name(&name, when));
+            let r = crate::snapshot::save(&frame, &path)
+                .map(|()| path)
+                .map_err(|e| format!("{e:#}"));
+            if let Err(e) = &r {
+                log::warn!("snapshot: {e}");
+            }
+            *out.lock().unwrap() = Some(r);
+            repaint();
+        });
+        self.snapshot = Some(SnapshotNotice {
+            result,
+            shown_until: Instant::now() + Duration::from_secs(8),
+        });
+    }
+
+    /// "Snapshot saved" with a button to show the file, for a few seconds.
+    fn snapshot_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(n) = &self.snapshot else { return };
+        if Instant::now() > n.shown_until {
+            self.snapshot = None;
+            return;
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        ui.separator();
+        match &*n.result.lock().unwrap() {
+            None => {
+                ui.weak("Saving snapshot…");
+            }
+            Some(Ok(path)) => {
+                ui.label("Snapshot saved")
+                    .on_hover_text(path.display().to_string());
+                if ui.small_button("Show").clicked() {
+                    crate::snapshot::reveal(path);
+                }
+            }
+            Some(Err(e)) => {
+                ui.colored_label(ERROR_TEXT, "Snapshot failed")
+                    .on_hover_text(e);
+            }
+        }
+    }
+
+    /// Scroll to zoom and drag to move, on the camera shown alone (`resp` is its tile,
+    /// `video` where its picture is drawn).
+    fn zoom_input(&mut self, ui: &egui::Ui, resp: &egui::Response, video: Rect) {
+        let at = |p: egui::Pos2| {
+            [
+                ((p.x - video.min.x) / video.width()).clamp(0.0, 1.0),
+                ((p.y - video.min.y) / video.height()).clamp(0.0, 1.0),
+            ]
+        };
+        if let Some(p) = resp.hover_pos() {
+            // Mouse wheel / two-finger scroll, and trackpad pinch.
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let factor = pinch * (scroll * 0.0025).exp();
+            if (factor - 1.0).abs() > 1e-4 {
+                self.zoom.zoom_at(factor, at(p));
+            }
+        }
+        if self.zoom.is_zoomed() {
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                self.zoom.pan([d.x / video.width(), d.y / video.height()]);
+            }
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(if resp.dragged() {
+                    CursorIcon::Grabbing
+                } else {
+                    CursorIcon::Grab
+                });
+            }
+        }
+    }
+
     fn status_of(&self, ch: &Channel) -> Option<TileStatus> {
         self.status(&self.run_ref(ch).1)
     }
@@ -1047,7 +1158,26 @@ impl App {
                     {
                         self.arrangement.unfocus();
                     }
+                    if ui
+                        .add_enabled(self.focus_frame.is_some(), egui::Button::new("Snapshot"))
+                        .on_hover_text("Save this picture at full resolution to Pictures/nvrlink")
+                        .clicked()
+                    {
+                        self.take_snapshot();
+                    }
+                    if self.zoom.is_zoomed() {
+                        if ui
+                            .button(format!("{:.1}× · Reset", self.zoom.scale))
+                            .on_hover_text("Show the whole picture (scroll to zoom, drag to move)")
+                            .clicked()
+                        {
+                            self.zoom = Default::default();
+                        }
+                    } else {
+                        ui.weak("Scroll to zoom");
+                    }
                 }
+                self.snapshot_notice(ui);
             }
             if self
                 .channels
@@ -1318,6 +1448,12 @@ impl App {
                 );
             }
 
+            if focused && let Some(c) = key.as_deref().and_then(|k| self.channel(k)) {
+                let res = self.status_of(c).and_then(|s| s.res);
+                let aspect = res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
+                self.zoom_input(ui, &resp, fit(rect, aspect));
+            }
+
             // Dim the tile that is being dragged away.
             if dragging.as_ref().is_some_and(|d| d.from_slot == Some(slot)) {
                 ui.painter()
@@ -1377,6 +1513,12 @@ impl App {
             self.has_video.insert(id);
         }
         let res = st.as_ref().and_then(|s| s.res);
+        // Shown alone: zoomable, and its picture is kept for a snapshot.
+        let alone = self.arrangement.is_focused();
+        if alone && let Some(f) = &new_frame {
+            let pos = st.as_ref().and_then(|s| s.pos).filter(|_| self.playback_on);
+            self.focus_frame = Some((name.to_owned(), f.clone(), pos));
+        }
         if self.has_video.contains(&id) {
             let aspect = res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
             painter.add(egui_wgpu::Callback::new_paint_callback(
@@ -1384,6 +1526,11 @@ impl App {
                 VideoCallback {
                     tile: id,
                     new_frame,
+                    view: if alone {
+                        self.zoom.view()
+                    } else {
+                        crate::render::FULL_VIEW
+                    },
                 },
             ));
         }
@@ -1542,6 +1689,7 @@ impl App {
                 VideoCallback {
                     tile: gid,
                     new_frame: None,
+                    view: crate::render::FULL_VIEW,
                 },
             ));
         }
@@ -2007,6 +2155,17 @@ impl eframe::App for App {
             self.arrangement.visible().into_iter().flatten().collect();
         self.sync_pipelines(&visible);
         self.sync_sound();
+        // Zoom and the kept picture belong to the camera shown alone.
+        let alone = self
+            .arrangement
+            .is_focused()
+            .then(|| self.arrangement.focus.clone())
+            .flatten();
+        if alone != self.zoom_for {
+            self.zoom = Default::default();
+            self.focus_frame = None;
+            self.zoom_for = alone;
+        }
         self.bandwidth.sample(&self.running);
         // The playhead follows the first camera on screen that reports a position.
         if self.playback_on {
