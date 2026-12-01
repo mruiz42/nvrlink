@@ -187,10 +187,6 @@ pub struct Arrangement {
     /// Cameras pinned to one stream regardless of the resolution setting.
     #[serde(default)]
     pub pins: HashMap<ChannelKey, Pin>,
-    /// Playback keeps its own, smaller layout: every playback tile is a separate session
-    /// the recorder has to read from disk, and a full grid of them overloads it.
-    #[serde(default = "default_playback_preset")]
-    pub playback_preset: String,
     /// While in playback: the live layout to return to.
     #[serde(default)]
     pub live_preset: Option<String>,
@@ -201,12 +197,6 @@ pub struct Arrangement {
     /// The camera clicked last in the grid (outlined; its sound plays). Never saved.
     #[serde(skip)]
     selected: Option<ChannelKey>,
-}
-
-/// One camera: playing several recordings at once is heavy for a recorder, especially
-/// faster than 1x. More is one click away in the toolbar.
-fn default_playback_preset() -> String {
-    "1".to_owned()
 }
 
 /// A camera's stream, pinned from the tile's menu.
@@ -237,7 +227,6 @@ impl Arrangement {
             slots: keys.iter().cloned().map(Some).collect(),
             page: 0,
             pins: HashMap::new(),
-            playback_preset: default_playback_preset(),
             live_preset: None,
             focus: None,
             selected: None,
@@ -405,20 +394,24 @@ impl Arrangement {
         self.trim();
     }
 
-    /// Switch to the playback layout, remembering the live one.
+    /// Switch to playback, remembering the live layout. Playback always opens on one
+    /// camera, the selected one (else the first): every playback tile is a separate
+    /// session the recorder reads from disk, and many at once (above all faster than 1x)
+    /// overload it. More is one click away in the toolbar.
     pub fn enter_playback(&mut self) {
         if self.live_preset.is_none() {
+            let selected = self.selected().and_then(|k| self.slot_of(k));
             self.live_preset = Some(self.preset.clone());
-            let p = self.playback_preset.clone();
-            self.set_preset(&p);
+            self.set_preset("1");
+            self.page = selected.unwrap_or(0);
+            self.trim();
         }
     }
 
-    /// Back to the live layout, remembering the playback one.
+    /// Back to the live layout.
     pub fn leave_playback(&mut self) {
         self.unfocus();
         if let Some(live) = self.live_preset.take() {
-            self.playback_preset = self.preset.clone();
             self.set_preset(&live);
         }
     }
@@ -564,7 +557,10 @@ mod tests {
         a.leave_playback();
         assert_eq!(a.preset, "9", "live layout restored");
         a.enter_playback();
-        assert_eq!(a.preset, "4", "playback layout remembered");
+        assert_eq!(
+            a.preset, "1",
+            "always one camera, whatever was used last time"
+        );
         // Entering twice must not overwrite the saved live layout.
         a.enter_playback();
         a.leave_playback();
@@ -644,10 +640,27 @@ mod tests {
     }
 
     #[test]
-    fn old_saves_get_the_playback_default() {
+    fn playback_opens_on_the_selected_camera() {
+        let mut a = Arrangement::new(&keys(7));
+        a.set_preset("9");
+        a.select("c4");
+        a.enter_playback();
+        assert_eq!(a.visible(), vec![Some("c4".to_owned())]);
+        let mut b = Arrangement::new(&keys(7));
+        b.enter_playback();
+        assert_eq!(
+            b.visible(),
+            vec![Some("c0".to_owned())],
+            "none selected: the first"
+        );
+    }
+
+    #[test]
+    fn old_saves_with_a_playback_layout_still_load() {
         let a: Arrangement =
-            serde_json::from_str(r#"{"preset":"9","slots":["c0"],"page":0}"#).unwrap();
-        assert_eq!(a.playback_preset, "1");
+            serde_json::from_str(r#"{"preset":"9","slots":["c0"],"page":0,"playback_preset":"4"}"#)
+                .unwrap();
+        assert_eq!(a.preset, "9");
         assert_eq!(a.live_preset, None);
     }
 

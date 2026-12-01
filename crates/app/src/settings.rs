@@ -17,7 +17,7 @@ pub struct Settings {
     pub display: Display,
     pub alerts: Alerts,
     pub sound: Sound,
-    /// Sidebar groups (custom groups, folded groups).
+    /// Which sidebar groups are folded.
     pub groups: crate::groups::Groups,
 }
 
