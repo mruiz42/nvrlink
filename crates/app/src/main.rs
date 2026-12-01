@@ -7,7 +7,9 @@ mod clips;
 mod clock;
 mod creds;
 mod fetch;
+mod groups;
 mod layout;
+mod logfile;
 mod login;
 mod notify;
 mod pipeline;
@@ -197,7 +199,7 @@ fn file_channel(path: &std::path::Path) -> Result<(String, String, Source)> {
 fn main() -> Result<()> {
     // First, while this is the only thread (see the function).
     clock::init_display_offset();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    logfile::init();
     let args = parse_args()?;
     let rt = tokio::runtime::Runtime::new()?;
 
