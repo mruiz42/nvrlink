@@ -39,7 +39,7 @@ jobs:
           cp -r packaging/aur/nvrlink-bin /home/builder/pkg
           chown -R builder /home/builder/pkg
           cd /home/builder/pkg
-          sudo -u builder makepkg -f --noconfirm
+          sudo -u builder makepkg -f --noconfirm --nodeps  # repackaging only; runtime deps are for users
           sudo -u builder makepkg --printsrcinfo > .SRCINFO
 
       - name: Push to the AUR
