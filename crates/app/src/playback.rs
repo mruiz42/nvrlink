@@ -296,6 +296,26 @@ pub fn recent_items(
     items
 }
 
+/// A device's recordings (its own local times) as display times, keeping those that
+/// touch display day `day`.
+fn to_display_recordings(recs: Vec<Recording>, shift: i64, day: Day) -> Vec<Recording> {
+    let (a, b) = (day.start(), day.start() + 86_399);
+    let mut out: Vec<Recording> = recs
+        .into_iter()
+        .map(|mut r| {
+            if shift != 0 {
+                r.start = to_xml(from_xml(&r.start) - shift);
+                r.end = to_xml(from_xml(&r.end) - shift);
+            }
+            r
+        })
+        .filter(|r| from_xml(&r.end) >= a && from_xml(&r.start) <= b)
+        .collect();
+    out.sort_by_key(|r| from_xml(&r.start));
+    out.dedup_by(|x, y| x.name == y.name && from_xml(&x.start) == from_xml(&y.start));
+    out
+}
+
 /// The camera list the background queries need: key and how to connect.
 pub type Cameras = Vec<(ChannelKey, LiveOpts)>;
 
@@ -357,8 +377,11 @@ impl Playback {
                         }
                     }
                 };
+                // The timeline runs in the display zone (the computer's; this device's if
+                // that couldn't be read). Each camera's lookups convert from its own.
+                crate::clock::adopt_display_offset(offset);
                 let mut s = shared.lock().unwrap();
-                s.offset = Some(offset);
+                s.offset = Some(crate::clock::display_offset());
                 s.error = None;
                 s.loading.remove("clock");
                 drop(s);
@@ -644,7 +667,6 @@ impl Playback {
         }
         let (shared, cams, repaint) = (self.shared.clone(), cams.clone(), repaint.clone());
         rt.spawn(async move {
-            let (from, to) = (to_xml(day.start()), to_xml(day.start() + 86_399));
             let mut failed = None;
             for (key, opts) in &cams {
                 let stream = opts.stream;
@@ -652,12 +674,45 @@ impl Playback {
                 let found = retrying(opts, |cam| {
                     let guard = guard.clone();
                     async move {
-                        // Searches take turns with playback set-ups on the connection.
-                        let _turn = guard.replay_turn().await;
-                        let recs = cam.search_recordings(stream, from, to).await?;
-                        // Events are extra: a failed event search still shows the footage.
-                        let alarms = cam.search_alarms(from, to).await.ok();
-                        Ok((recs, alarms))
+                        // The device's own days covering this display day (two when its
+                        // clock is in another zone).
+                        let shift = pipeline::shift(&guard, &cam).await?;
+                        let (a, b) = (day.start() + shift, day.start() + 86_399 + shift);
+                        let mut recs = Vec::new();
+                        let mut alarms = Some(Vec::new());
+                        let mut d = Day::from_local(a);
+                        while d.start() <= b {
+                            let (from, to) = (to_xml(d.start()), to_xml(d.start() + 86_399));
+                            // Searches take turns with playback set-ups on the connection.
+                            let _turn = guard.replay_turn().await;
+                            recs.extend(cam.search_recordings(stream, from, to).await?);
+                            // Events are extra: a failed event search still shows the
+                            // footage.
+                            match (cam.search_alarms(from, to).await.ok(), &mut alarms) {
+                                (Some(found), Some(all)) => all.extend(found),
+                                _ => alarms = None,
+                            }
+                            d = d.add_days(1);
+                        }
+                        Ok((
+                            to_display_recordings(recs, shift, day),
+                            alarms.map(|al| {
+                                al.into_iter()
+                                    .filter_map(|a| {
+                                        let s = from_xml(a.start_time.as_ref()?) - shift;
+                                        let e = from_xml(a.end_time.as_ref()?) - shift;
+                                        Some(Event {
+                                            start: s,
+                                            end: e,
+                                            kind: Kind::of(a.alarm_type.as_deref().unwrap_or("")),
+                                        })
+                                    })
+                                    .filter(|ev| {
+                                        ev.end >= day.start() && ev.start <= day.start() + 86_399
+                                    })
+                                    .collect::<Vec<Event>>()
+                            }),
+                        ))
                     }
                 })
                 .await;
@@ -677,17 +732,7 @@ impl Playback {
                     drop(s);
                     repaint();
                 }
-                if let Some(alarms) = alarms {
-                    let events: Vec<Event> = alarms
-                        .into_iter()
-                        .filter_map(|a| {
-                            Some(Event {
-                                start: from_xml(a.start_time.as_ref()?),
-                                end: from_xml(a.end_time.as_ref()?),
-                                kind: Kind::of(a.alarm_type.as_deref().unwrap_or("")),
-                            })
-                        })
-                        .collect();
+                if let Some(events) = alarms {
                     shared
                         .lock()
                         .unwrap()
@@ -1172,7 +1217,7 @@ impl Playback {
             }
             if marked
                 && ui
-                    .small_button("✕")
+                    .small_button("×")
                     .on_hover_text("Clear the marks")
                     .clicked()
             {

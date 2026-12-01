@@ -53,8 +53,60 @@ struct Running {
     hidden_since: Option<Instant>,
 }
 
-/// Where the background name lookup leaves its result: channel → (name, model).
-type NamesInbox = Arc<std::sync::Mutex<Option<HashMap<u8, (String, Option<String>)>>>>;
+/// What the background name lookup finds: channel → (name, model), and the device's own
+/// name.
+type Names = (HashMap<u8, (String, Option<String>)>, Option<String>);
+/// Where the background name lookup leaves its result.
+type NamesInbox = Arc<std::sync::Mutex<Option<Names>>>;
+
+/// A signed-in device (an NVR or a camera) and what runs for it.
+struct Device {
+    info: Remembered,
+    guard: Arc<pipeline::LoginGuard>,
+    /// "host:port/": how its cameras' keys start.
+    prefix: String,
+    alert_service: Option<AlertService>,
+    names: Option<NamesInbox>,
+}
+
+/// A saved device signing in in the background (at start, or Reconnect).
+struct Connecting {
+    info: Remembered,
+    rx: std::sync::mpsc::Receiver<login::SignInResult>,
+}
+
+/// A device's state, for its sidebar group.
+enum DeviceState {
+    Connected,
+    Connecting,
+    /// Why it isn't signed in.
+    Offline(String),
+}
+
+struct GroupHeader {
+    info: Remembered,
+    prefix: String,
+    state: DeviceState,
+}
+
+/// A sidebar group: a device (None: cameras from files) and its cameras (indices into
+/// `channels`).
+struct SidebarSection {
+    header: Option<GroupHeader>,
+    channels: Vec<usize>,
+}
+
+enum DeviceAction {
+    Reconnect(Remembered),
+    SignOut(String),
+    Remove(String),
+    Add,
+}
+
+/// How a device's cameras' keys start.
+pub fn device_prefix(host: &str, port: u16) -> String {
+    format!("{host}:{port}/")
+}
 
 /// Drag-and-drop payload: a camera, and the slot it was dragged out of (None = sidebar).
 #[derive(Clone)]
@@ -86,22 +138,30 @@ pub struct ArrangeOpts {
     pub page: Option<usize>,
 }
 
-/// The saved arrangement for `storage_key`, reconciled with the cameras that exist now.
+/// The saved arrangement for `storage_key` (else `fallback`, an older key to carry over),
+/// reconciled with `keys` when the cameras are known now (files; devices reconcile one by
+/// one as they connect).
 pub fn load_arrangement(
     storage: Option<&dyn eframe::Storage>,
     storage_key: &str,
-    keys: &[ChannelKey],
+    keys: Option<&[ChannelKey]>,
+    fallback: Option<&str>,
     o: &ArrangeOpts,
 ) -> Arrangement {
     let saved = if o.fresh {
         None
     } else {
-        storage.and_then(|s| eframe::get_value::<Arrangement>(s, storage_key))
+        storage.and_then(|s| {
+            eframe::get_value::<Arrangement>(s, storage_key)
+                .or_else(|| fallback.and_then(|f| eframe::get_value::<Arrangement>(s, f)))
+        })
     };
-    let mut a = saved.unwrap_or_else(|| Arrangement::new(keys));
+    let mut a = saved.unwrap_or_else(|| Arrangement::new(keys.unwrap_or(&[])));
     // Saved during playback: the app starts in live view.
     a.leave_playback();
-    a.reconcile(keys);
+    if let Some(k) = keys {
+        a.reconcile(k);
+    }
     if let Some(l) = &o.layout {
         a.set_preset(l);
     }
@@ -117,7 +177,7 @@ pub fn session_channels(s: &Session, first_id: u64) -> Vec<Channel> {
         .iter()
         .enumerate()
         .map(|(i, &ch)| Channel {
-            key: format!("{}:{}/ch{ch}", s.host, s.port),
+            key: format!("{}ch{ch}", device_prefix(&s.host.to_string(), s.port)),
             name: format!("Channel {}", ch + 1),
             model: None,
             source: Source::Live(s.live_opts(ch)),
@@ -126,17 +186,26 @@ pub fn session_channels(s: &Session, first_id: u64) -> Vec<Channel> {
         .collect()
 }
 
-pub fn session_storage_key(s: &Session) -> String {
-    format!("arrangement:{}:{}", s.host, s.port)
+/// Where the arrangement of every device's cameras is kept.
+pub const ARRANGEMENT_KEY: &str = "arrangement";
+
+/// Where 0.4 and earlier kept a device's arrangement (read once to carry it over).
+pub fn old_storage_key(host: &str, port: u16) -> String {
+    format!("arrangement:{host}:{port}")
 }
 
 pub struct Init {
     pub channels: Vec<Channel>,
     pub arrangement: Arrangement,
     pub storage_key: String,
-    /// Show the sign-in screen first.
+    /// Show the sign-in screen first (unless saved devices connect by themselves).
     pub login: Option<LoginForm>,
-    pub arrange_opts: ArrangeOpts,
+    /// Devices signed in to before (no passwords), most recent first.
+    pub known: Vec<Remembered>,
+    /// Signed in from the command line.
+    pub session: Option<Session>,
+    /// `--host` was given: show the form for it rather than connecting saved devices.
+    pub host_override: bool,
     pub connect_opts: ConnectOpts,
     /// Switch to playback as soon as there are cameras.
     pub start_playback: bool,
@@ -222,12 +291,9 @@ pub struct App {
     /// The right-hand panel: alerts in live view, the event list in playback.
     panel_open: bool,
     alerts: Alerts,
-    alert_service: Option<AlertService>,
     notifier: Notifier,
     /// Tiles flashing for an alert: camera → (kind, until).
     flash: HashMap<ChannelKey, (playback::Kind, Instant)>,
-    /// Camera names and models arriving from the device (channel → name, model).
-    names: Option<NamesInbox>,
     settings: Settings,
     /// The Settings page is shown instead of the cameras.
     settings_open: bool,
@@ -246,10 +312,19 @@ pub struct App {
     login: Option<LoginForm>,
     /// Connection details to remember (no password); set after an in-app sign-in.
     remembered: Option<Remembered>,
-    arrange_opts: ArrangeOpts,
     connect_opts: ConnectOpts,
-    /// The guard of the signed-in session: tells when the device rejected the password.
-    guard: Option<Arc<crate::pipeline::LoginGuard>>,
+    /// Signed-in devices.
+    devices: Vec<Device>,
+    /// Saved devices signing in in the background.
+    connecting: Vec<Connecting>,
+    /// Devices that couldn't sign in (prefix → why), shown in the sidebar.
+    offline: HashMap<String, String>,
+    /// Every device signed in to before, most recent first (saved; no passwords).
+    known: Vec<Remembered>,
+    /// The sign-in form is a window over the app (adding a device).
+    login_window: bool,
+    /// The devices the form was offered (to notice ones forgotten from it).
+    login_offered: Vec<Remembered>,
     /// Couldn't save the password to the keychain (shown in the toolbar until dismissed).
     keychain_error: Option<String>,
     /// Ids keep growing across sessions so GPU textures never collide.
@@ -299,6 +374,55 @@ impl Bandwidth {
     }
 }
 
+/// Ask a device for each channel's camera name and model, and its own name, in the
+/// background.
+fn fetch_names(
+    rt: &tokio::runtime::Handle,
+    repaint: Repaint,
+    opts: LiveOpts,
+    channels: Vec<u8>,
+) -> NamesInbox {
+    let inbox: NamesInbox = Arc::default();
+    let out = inbox.clone();
+    rt.spawn(async move {
+        let cam = match pipeline::connect(&opts).await {
+            Ok(c) => c,
+            Err(e) => {
+                log::info!("camera names: {e:#}");
+                return;
+            }
+        };
+        let mut found = HashMap::new();
+        for &ch in &channels {
+            match cam.channel_info(ch).await {
+                Ok(info) if !info.name.trim().is_empty() => {
+                    found.insert(ch, (info.name.trim().to_owned(), info.model));
+                }
+                Ok(_) => {}
+                Err(e) => log::debug!("camera name for channel {ch}: {e}"),
+            }
+        }
+        // The device's own name. A camera on its own (not behind a recorder) has no
+        // channel info: its device name is the camera's name.
+        let device = match cam.version().await {
+            Ok(v) => Some((v.name.trim().to_owned(), v.model)),
+            Err(e) => {
+                log::debug!("device name: {e}");
+                None
+            }
+        };
+        if channels.len() == 1
+            && found.is_empty()
+            && let Some((name, model)) = device.clone().filter(|(n, _)| !n.is_empty())
+        {
+            found.insert(channels[0], (name, model));
+        }
+        *out.lock().unwrap() = Some((found, device.map(|(n, _)| n)));
+        repaint();
+    });
+    inbox
+}
+
 /// "850 kbit/s" / "2.4 Mbit/s"
 fn bitrate(bps: f64) -> String {
     // Compare the rounded value, so 999.7 kbit/s reads "1.0 Mbit/s", not "1000 kbit/s".
@@ -315,13 +439,13 @@ impl App {
         let mut app = Self {
             login: init.login,
             remembered: None,
-            arrange_opts: init.arrange_opts,
             connect_opts: init.connect_opts,
-            // Signed in from the command line: the channels carry the session's guard.
-            guard: init.channels.iter().find_map(|c| match &c.source {
-                Source::Live(o) => Some(o.guard.clone()),
-                _ => None,
-            }),
+            devices: Vec::new(),
+            connecting: Vec::new(),
+            offline: HashMap::new(),
+            known: init.known,
+            login_window: false,
+            login_offered: Vec::new(),
             keychain_error: None,
             next_id,
             playback: None,
@@ -340,10 +464,8 @@ impl App {
             arrangement: init.arrangement,
             storage_key: init.storage_key,
             sidebar: init.sidebar,
-            names: None,
             panel_open: init.panel_open,
             alerts: Alerts::default(),
-            alert_service: None,
             notifier: Notifier::new(),
             flash: HashMap::new(),
             settings: init.settings,
@@ -360,76 +482,313 @@ impl App {
             sidebar_rect: None,
             rt: init.rt,
         };
-        // Signed in from the command line: look up the camera names now.
-        app.fetch_names();
+        if let Some(s) = init.session {
+            // Signed in from the command line.
+            let info = s.remembered("");
+            app.add_device(s, info);
+        } else if app.login.is_some() && !init.host_override {
+            // Saved devices with a saved password connect by themselves; the sign-in form
+            // is only for when there are none.
+            for info in app.known.clone() {
+                if let Some(rx) = login::sign_in_saved(
+                    app.rt.handle(),
+                    app.repaint.clone(),
+                    &info,
+                    app.connect_opts,
+                ) {
+                    app.connecting.push(Connecting { info, rx });
+                }
+            }
+            if !app.connecting.is_empty() {
+                app.login = None;
+            }
+        }
+        if let Some(f) = app.login.take() {
+            app.login_offered = app.known.clone();
+            app.login = Some(f.with_devices(app.known.clone()));
+        }
         app
     }
 
-    fn start_session(&mut self, session: Session, storage: Option<&dyn eframe::Storage>) {
-        self.channels = session_channels(&session, self.next_id);
-        self.next_id += self.channels.len() as u64;
-        self.storage_key = session_storage_key(&session);
-        self.guard = Some(session.guard.clone());
-        let keys: Vec<ChannelKey> = self.channels.iter().map(|c| c.key.clone()).collect();
-        self.arrangement = load_arrangement(storage, &self.storage_key, &keys, &self.arrange_opts);
-        self.login = None;
-        self.fetch_names();
+    /// A device signed in: add its cameras (replacing it if it was there already).
+    fn add_device(&mut self, session: Session, mut info: Remembered) {
+        let prefix = device_prefix(&session.host.to_string(), session.port);
+        if self.devices.iter().any(|d| d.prefix == prefix) {
+            self.remove_device(&prefix, false, false);
+        }
+        if let Some(k) = self.known.iter().find(|k| k.same_device(&info))
+            && info.label.is_empty()
+        {
+            info.label = k.label.clone();
+        }
+        let channels = session_channels(&session, self.next_id);
+        self.next_id += channels.len() as u64;
+        let keys: Vec<ChannelKey> = channels.iter().map(|c| c.key.clone()).collect();
+        let names = Some(fetch_names(
+            self.rt.handle(),
+            self.repaint.clone(),
+            session.live_opts(0),
+            session.channels.clone(),
+        ));
+        self.channels.extend(channels);
+        self.arrangement.reconcile_device(&prefix, &keys);
+        self.offline.remove(&prefix);
+        self.connecting.retain(|c| !c.info.same_device(&info));
+        login::upsert(&mut self.known, info.clone());
+        self.remembered = Some(info.clone());
+        self.devices.push(Device {
+            info,
+            guard: session.guard.clone(),
+            prefix,
+            alert_service: None,
+            names,
+        });
+        self.reset_playback();
     }
 
-    /// Ask the device for each channel's camera name and model in the background.
-    fn fetch_names(&mut self) {
-        let Some(opts) = self.channels.iter().find_map(|c| match &c.source {
-            Source::Live(o) => Some(o.clone()),
-            _ => None,
-        }) else {
-            return;
-        };
-        let channels: Vec<u8> = self
-            .channels
-            .iter()
-            .filter_map(|c| match &c.source {
-                Source::Live(o) => Some(o.channel),
-                _ => None,
-            })
-            .collect();
-        let inbox: NamesInbox = Arc::default();
-        self.names = Some(inbox.clone());
-        let repaint = self.repaint.clone();
-        self.rt.spawn(async move {
-            let cam = match pipeline::connect(&opts).await {
-                Ok(c) => c,
-                Err(e) => {
-                    log::info!("camera names: {e:#}");
-                    return;
-                }
-            };
-            let mut found = HashMap::new();
-            for ch in channels {
-                match cam.channel_info(ch).await {
-                    Ok(info) if !info.name.trim().is_empty() => {
-                        found.insert(ch, (info.name.trim().to_owned(), info.model));
-                    }
-                    Ok(_) => {}
-                    Err(e) => log::debug!("camera name for channel {ch}: {e}"),
+    /// Stop and disconnect a device. `forget_password`: delete its saved password (Sign
+    /// out); `forget_device`: drop it from the device list and the layout too.
+    fn remove_device(&mut self, prefix: &str, forget_password: bool, forget_device: bool) {
+        if let Some(i) = self.devices.iter().position(|d| d.prefix == prefix) {
+            let mut d = self.devices.remove(i);
+            if let Some(svc) = d.alert_service.take() {
+                self.alerts.close_open(svc.now_local());
+            }
+            // Its pipelines stop now (before the connection closes under them).
+            for (k, r) in &self.running {
+                if k.starts_with(prefix) {
+                    r.tile.stop();
                 }
             }
-            *inbox.lock().unwrap() = Some(found);
-            repaint();
+            self.running.retain(|k, _| !k.starts_with(prefix));
+            let gone: HashSet<u64> = self
+                .channels
+                .iter()
+                .filter(|c| c.key.starts_with(prefix))
+                .flat_map(|c| [c.id, c.id + playback::ID_BASE])
+                .collect();
+            self.has_video.retain(|id| !gone.contains(id));
+            if let Some(r) = self
+                .render_state
+                .renderer
+                .write()
+                .callback_resources
+                .get_mut::<VideoRenderer>()
+            {
+                r.retain(|id| !gone.contains(&id));
+            }
+            self.channels.retain(|c| !c.key.starts_with(prefix));
+            self.flash.retain(|k, _| !k.starts_with(prefix));
+            if self.heard.as_ref().is_some_and(|t| t.stopped()) {
+                self.heard = None;
+            }
+            let g = d.guard.clone();
+            self.rt.spawn(async move { g.disconnect().await });
+        }
+        self.connecting
+            .retain(|c| device_prefix(&c.info.host, c.info.port) != prefix);
+        for k in &mut self.known {
+            if device_prefix(&k.host, k.port) == prefix && forget_password {
+                k.forget_password();
+            }
+        }
+        if let Some(r) = &mut self.remembered
+            && device_prefix(&r.host, r.port) == prefix
+            && forget_password
+        {
+            r.saved_password = false;
+        }
+        if forget_device {
+            self.known
+                .retain(|k| device_prefix(&k.host, k.port) != prefix);
+            self.arrangement.remove_device(prefix);
+            self.offline.remove(prefix);
+        }
+        self.reset_playback();
+        self.show_login_if_alone();
+    }
+
+    /// Playback follows the cameras: start it again when devices come or go.
+    fn reset_playback(&mut self) {
+        if self.playback.take().is_some() && self.playback_on {
+            self.playback_on = false;
+            self.arrangement.leave_playback();
+            if !self.cameras().is_empty() {
+                self.enter_playback();
+            }
+        }
+    }
+
+    /// Nothing signed in or signing in (and no files): the sign-in screen, saying why the
+    /// saved devices couldn't sign in.
+    fn show_login_if_alone(&mut self) {
+        if !(self.devices.is_empty() && self.connecting.is_empty() && self.channels.is_empty()) {
+            return;
+        }
+        let was_window = std::mem::take(&mut self.login_window);
+        if self.login.is_some() && !was_window {
+            return;
+        }
+        let why = self.known.iter().find_map(|k| {
+            let e = self.offline.get(&device_prefix(&k.host, k.port))?;
+            Some(format!("{}: {e}", k.title()))
+        });
+        let r = self
+            .remembered
+            .clone()
+            .or_else(|| self.known.first().cloned())
+            .unwrap_or_default();
+        self.login_offered = self.known.clone();
+        let form = LoginForm::new(r, self.connect_opts).with_devices(self.known.clone());
+        self.login = Some(match why {
+            Some(e) => form.with_error(e),
+            None => form,
         });
     }
 
-    /// Apply camera names once they have arrived.
+    /// The Add device window (`prefill`: a device to sign in to again, with `error`).
+    fn open_add_device(&mut self, prefill: Option<Remembered>, error: Option<String>) {
+        let offered: Vec<Remembered> = self
+            .known
+            .iter()
+            .filter(|k| {
+                !self
+                    .devices
+                    .iter()
+                    .any(|d| d.prefix == device_prefix(&k.host, k.port))
+            })
+            .cloned()
+            .collect();
+        let mut r = prefill.unwrap_or_default();
+        // The window never signs in by itself.
+        r.saved_password = false;
+        let mut form = LoginForm::new(r, self.connect_opts)
+            .compact()
+            .with_devices(offered.clone());
+        if let Some(e) = error {
+            form = form.with_error(e);
+        }
+        self.login_offered = offered;
+        self.login = Some(form);
+        self.login_window = true;
+    }
+
+    /// Sign in to a saved device again (its saved password), or open the form for it.
+    fn reconnect(&mut self, info: Remembered) {
+        match login::sign_in_saved(
+            self.rt.handle(),
+            self.repaint.clone(),
+            &info,
+            self.connect_opts,
+        ) {
+            Some(rx) => {
+                self.offline.remove(&device_prefix(&info.host, info.port));
+                self.connecting.push(Connecting { info, rx });
+            }
+            None => self.open_add_device(Some(info), None),
+        }
+    }
+
+    /// Saved devices that finished signing in (or failed), and devices that rejected the
+    /// password while signed in.
+    fn poll_devices(&mut self) {
+        let mut done = Vec::new();
+        for (i, c) in self.connecting.iter().enumerate() {
+            match c.rx.try_recv() {
+                Ok(r) => done.push((i, Some(r))),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => done.push((i, None)),
+            }
+        }
+        for (i, r) in done.into_iter().rev() {
+            let mut c = self.connecting.remove(i);
+            let prefix = device_prefix(&c.info.host, c.info.port);
+            match r {
+                Some(Ok(session)) => {
+                    c.info.last_sign_in = creds::now_secs();
+                    self.add_device(session, c.info);
+                }
+                Some(Err((e, rejected))) => {
+                    if rejected {
+                        // The saved password no longer works: delete it (and never try it
+                        // again: devices lock the account after a few wrong passwords).
+                        for k in &mut self.known {
+                            if k.same_device(&c.info) {
+                                k.forget_password();
+                            }
+                        }
+                        if let Some(r) = &mut self.remembered
+                            && r.same_device(&c.info)
+                        {
+                            r.saved_password = false;
+                        }
+                    }
+                    self.offline.insert(prefix, e);
+                }
+                None => {
+                    self.offline
+                        .insert(prefix, "Signing in was interrupted".to_owned());
+                }
+            }
+        }
+        // A device that rejects the password (changed while signed in?) stops trying:
+        // sign in to it again; the others carry on.
+        let rejected: Vec<Remembered> = self
+            .devices
+            .iter()
+            .filter(|d| d.guard.rejected())
+            .map(|d| d.info.clone())
+            .collect();
+        for info in rejected {
+            let prefix = device_prefix(&info.host, info.port);
+            self.remove_device(&prefix, true, false);
+            let msg = "The device rejected the password (was it changed?). Please sign in again.";
+            self.offline.insert(prefix, msg.to_owned());
+            if self.login.is_none() {
+                self.open_add_device(Some(info), Some(msg.to_owned()));
+            }
+        }
+        if self.connecting.is_empty() {
+            self.show_login_if_alone();
+        }
+    }
+
+    /// Apply camera names once they have arrived (and the devices' own names).
     fn take_names(&mut self) {
-        let Some(found) = self.names.as_ref().and_then(|n| n.lock().unwrap().take()) else {
-            return;
-        };
-        self.names = None;
-        for c in &mut self.channels {
-            if let Source::Live(o) = &c.source
-                && let Some((name, model)) = found.get(&o.channel)
-            {
-                c.name = name.clone();
-                c.model = model.clone();
+        for d in &mut self.devices {
+            let Some((found, label)) = d.names.as_ref().and_then(|n| n.lock().unwrap().take())
+            else {
+                continue;
+            };
+            d.names = None;
+            let single = self
+                .channels
+                .iter()
+                .filter(|c| c.key.starts_with(&d.prefix))
+                .count()
+                == 1;
+            for c in &mut self.channels {
+                if let Source::Live(o) = &c.source
+                    && c.key.starts_with(&d.prefix)
+                    && let Some((name, model)) = found.get(&o.channel)
+                {
+                    c.name = name.clone();
+                    c.model = model.clone();
+                }
+            }
+            // A camera on its own is called by its camera's name; a recorder by its own.
+            let label = if single {
+                found.get(&0).map(|(n, _)| n.clone()).or(label)
+            } else {
+                label
+            };
+            if let Some(l) = label.filter(|l| !l.is_empty()) {
+                d.info.label = l.clone();
+                for k in &mut self.known {
+                    if k.same_device(&d.info) {
+                        k.label = l.clone();
+                    }
+                }
             }
         }
     }
@@ -444,10 +803,16 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        let account = self.channels.iter().find_map(|c| match &c.source {
-            Source::Live(o) => Some(format!("{} @ {}:{}", o.user, o.host, o.port)),
-            _ => None,
-        });
+        let devices: Vec<settings_ui::DeviceRow> = self
+            .devices
+            .iter()
+            .map(|d| settings_ui::DeviceRow {
+                prefix: d.prefix.clone(),
+                title: d.info.title(),
+                user: d.info.user.clone(),
+            })
+            .collect();
+        let files_only = self.devices.is_empty() && !self.channels.is_empty();
         let cameras: Vec<settings_ui::Camera> = self
             .channels
             .iter()
@@ -460,13 +825,20 @@ impl App {
             })
             .collect();
         let cx = settings_ui::Context {
-            account,
+            devices: &devices,
+            files_only,
             cameras: &cameras,
             hw_forced_off: matches!(self.hw, HwMode::Off),
             alert_status: {
                 let mut v = Vec::new();
-                if let Some(svc) = &self.alert_service {
-                    v.push(format!("Alerts: {}", svc.source().label()));
+                for d in &self.devices {
+                    if let Some(svc) = &d.alert_service {
+                        v.push(if self.devices.len() > 1 {
+                            format!("Alerts from {}: {}", d.info.title(), svc.source().label())
+                        } else {
+                            format!("Alerts: {}", svc.source().label())
+                        });
+                    }
                 }
                 let h = self.notifier.health();
                 if let Some(e) = h.notify_error {
@@ -498,67 +870,72 @@ impl App {
             Some(settings_ui::Action::Pin(k, None)) => {
                 self.arrangement.pins.remove(&k);
             }
-            Some(settings_ui::Action::SignOut) => {
+            Some(settings_ui::Action::SignOut(prefix)) => {
+                self.remove_device(&prefix, true, false);
+                if self.login.is_some() {
+                    self.settings_open = false;
+                }
+            }
+            Some(settings_ui::Action::AddDevice) => {
                 self.settings_open = false;
-                self.sign_out();
+                self.open_add_device(None, None);
             }
             None => {}
         }
     }
 
-    /// Stop everything and go back to the sign-in screen.
-    fn sign_out(&mut self) {
-        self.end_session(None);
-    }
-
-    /// Start or stop the alert service to match the settings and the session.
+    /// Start or stop each device's alert service to match the settings.
     fn sync_alert_service(&mut self) {
-        let want = self.settings.alerts.enabled && self.guard.is_some();
-        if !want {
+        if !self.settings.alerts.enabled {
             self.stop_alert_service();
             return;
         }
-        if self.alert_service.is_some() {
-            return;
+        for d in &mut self.devices {
+            if d.alert_service.is_some() {
+                continue;
+            }
+            let live: Vec<&LiveOpts> = self
+                .channels
+                .iter()
+                .filter(|c| c.key.starts_with(&d.prefix))
+                .filter_map(|c| match &c.source {
+                    Source::Live(o) => Some(o),
+                    _ => None,
+                })
+                .collect();
+            let Some(first) = live.first() else { continue };
+            let channels = live.iter().map(|o| o.channel).collect();
+            d.alert_service = Some(AlertService::start(
+                (*first).clone(),
+                channels,
+                self.rt.handle(),
+                self.repaint.clone(),
+            ));
         }
-        let live: Vec<&LiveOpts> = self
-            .channels
-            .iter()
-            .filter_map(|c| match &c.source {
-                Source::Live(o) => Some(o),
-                _ => None,
-            })
-            .collect();
-        let Some(first) = live.first() else { return };
-        let channels = live.iter().map(|o| o.channel).collect();
-        self.alert_service = Some(AlertService::start(
-            (*first).clone(),
-            channels,
-            self.rt.handle(),
-            self.repaint.clone(),
-        ));
     }
 
     /// Stop following alerts; whatever was going on is marked as ended now.
     fn stop_alert_service(&mut self) {
         // Apply what already arrived, then end whatever is still going on.
         self.process_alerts();
-        if let Some(svc) = self.alert_service.take() {
-            self.alerts.close_open(svc.now_local());
+        for d in &mut self.devices {
+            if let Some(svc) = d.alert_service.take() {
+                self.alerts.close_open(svc.now_local());
+            }
         }
     }
 
     /// New alert edges: update the list, then flash, notify and chime as set up.
     fn process_alerts(&mut self) {
-        let Some(service) = &self.alert_service else {
-            return;
-        };
-        for e in service.drain() {
-            let Some(ch) = self
-                .channels
-                .iter()
-                .find(|c| matches!(&c.source, Source::Live(o) if o.channel == e.channel))
-            else {
+        let mut edges = Vec::new();
+        for d in &self.devices {
+            if let Some(svc) = &d.alert_service {
+                edges.extend(svc.drain().into_iter().map(|e| (d.prefix.clone(), e)));
+            }
+        }
+        for (prefix, e) in edges {
+            let key = format!("{prefix}ch{}", e.channel);
+            let Some(ch) = self.channels.iter().find(|c| c.key == key) else {
                 continue;
             };
             let s = &self.settings.alerts;
@@ -582,6 +959,23 @@ impl App {
             }
         }
         self.flash.retain(|_, (_, until)| Instant::now() < *until);
+    }
+
+    /// Alert sources that aren't live pushes ("polling", "connecting…"), per device.
+    fn alert_sources(&self) -> Vec<String> {
+        self.devices
+            .iter()
+            .filter_map(|d| {
+                let svc = d.alert_service.as_ref()?;
+                (svc.source() != alerts::Source::Push).then(|| {
+                    if self.devices.len() > 1 {
+                        format!("{}: {}", d.info.title(), svc.source().label())
+                    } else {
+                        format!("Alerts: {}", svc.source().label())
+                    }
+                })
+            })
+            .collect()
     }
 
     /// The live alert list (right panel). Click an alert to watch it in playback.
@@ -608,10 +1002,8 @@ impl App {
             ui.weak("The alert list is off. Turn it on in Settings under Alerts.");
             return;
         }
-        if let Some(svc) = &self.alert_service
-            && svc.source() != alerts::Source::Push
-        {
-            ui.weak(format!("Alerts: {}", svc.source().label()));
+        for line in self.alert_sources() {
+            ui.weak(line);
         }
         if self.alerts.list().is_empty() {
             ui.weak("Nothing detected since nvrlink started.");
@@ -672,47 +1064,6 @@ impl App {
         // Playback has its own layout: switch first, then show the camera alone.
         self.enter_playback_at(Some(a.start - 5));
         self.arrangement.focus_on(&a.key);
-    }
-
-    /// Stop everything and show the sign-in screen, with `error` above it.
-    fn end_session(&mut self, error: Option<&str>) {
-        // Stop everything first, then close the connection (`disconnect` also stops
-        // anything still queued for it from signing in again).
-        self.stop_alert_service();
-        self.clips.cancel_all();
-        self.alerts.clear();
-        self.flash.clear();
-        self.stop_all();
-        if let Some(g) = self.guard.take() {
-            self.rt.spawn(async move { g.disconnect().await });
-        }
-        self.running.clear();
-        self.has_video.clear();
-        if let Some(r) = self
-            .render_state
-            .renderer
-            .write()
-            .callback_resources
-            .get_mut::<VideoRenderer>()
-        {
-            r.retain(|_| false);
-        }
-        self.channels.clear();
-        self.playback = None;
-        if self.playback_on {
-            self.arrangement.leave_playback();
-        }
-        self.playback_on = false;
-        // Signing out also forgets the saved password.
-        if let Some(r) = &mut self.remembered {
-            r.forget_password();
-        }
-        let r = self.remembered.clone().unwrap_or_default();
-        let form = LoginForm::new(r, self.connect_opts);
-        self.login = Some(match error {
-            Some(e) => form.with_error(e),
-            None => form,
-        });
     }
 
     fn stop_all(&mut self) {
@@ -960,11 +1311,8 @@ impl App {
         let Some((name, frame, pos)) = self.focus_frame.clone() else {
             return;
         };
-        // The moment in the recording, else the recorder's time now.
-        // The recorder's clock (the session reads it once for everyone; UTC if the
-        // device never said).
-        let offset = self.guard.as_ref().and_then(|g| g.offset()).unwrap_or(0);
-        let when = pos.unwrap_or_else(|| crate::clock::now_local(offset));
+        // The moment in the recording, else now (display time, like the timeline).
+        let when = pos.unwrap_or_else(crate::clock::now_display);
         let dir = crate::snapshot::pictures_dir().join("nvrlink");
         let result = Arc::new(std::sync::Mutex::new(None));
         let out = result.clone();
@@ -1355,7 +1703,7 @@ impl App {
                 }
                 if let Some(e) = &self.keychain_error {
                     ui.separator();
-                    if ui.small_button("✕").on_hover_text("Dismiss").clicked() {
+                    if ui.small_button("×").on_hover_text("Dismiss").clicked() {
                         self.keychain_error = None;
                     } else {
                         ui.colored_label(Color32::from_rgb(255, 200, 120), "⚠ Password not saved")
@@ -1366,6 +1714,82 @@ impl App {
         });
     }
 
+    /// What a slot shows for a camera of a device that isn't signed in: "Connecting to …"
+    /// or "… is offline".
+    fn waiting_text(&self, key: &str) -> Option<String> {
+        let k = self
+            .known
+            .iter()
+            .find(|k| key.starts_with(&device_prefix(&k.host, k.port)))?;
+        if self.connecting.iter().any(|c| c.info.same_device(k)) {
+            Some(format!("Connecting to {}…", k.title()))
+        } else {
+            Some(format!("{} isn't signed in", k.title()))
+        }
+    }
+
+    /// The sidebar's groups: signed-in devices, then ones signing in or offline, then
+    /// cameras from files.
+    fn sidebar_sections(&self) -> Vec<SidebarSection> {
+        let of = |prefix: &str| -> Vec<usize> {
+            self.channels
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.key.starts_with(prefix))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let mut out: Vec<SidebarSection> = self
+            .devices
+            .iter()
+            .map(|d| SidebarSection {
+                header: Some(GroupHeader {
+                    info: d.info.clone(),
+                    prefix: d.prefix.clone(),
+                    state: DeviceState::Connected,
+                }),
+                channels: of(&d.prefix),
+            })
+            .collect();
+        for c in &self.connecting {
+            out.push(SidebarSection {
+                header: Some(GroupHeader {
+                    info: c.info.clone(),
+                    prefix: device_prefix(&c.info.host, c.info.port),
+                    state: DeviceState::Connecting,
+                }),
+                channels: Vec::new(),
+            });
+        }
+        for k in &self.known {
+            let prefix = device_prefix(&k.host, k.port);
+            if let Some(why) = self.offline.get(&prefix) {
+                out.push(SidebarSection {
+                    header: Some(GroupHeader {
+                        info: k.clone(),
+                        prefix,
+                        state: DeviceState::Offline(why.clone()),
+                    }),
+                    channels: Vec::new(),
+                });
+            }
+        }
+        let files: Vec<usize> = self
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !matches!(c.source, Source::Live(_)))
+            .map(|(i, _)| i)
+            .collect();
+        if !files.is_empty() {
+            out.push(SidebarSection {
+                header: None,
+                channels: files,
+            });
+        }
+        out
+    }
+
     fn sidebar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         self.sidebar_rows.clear();
         self.sidebar_rect = Some(ui.max_rect());
@@ -1374,46 +1798,132 @@ impl App {
         ui.horizontal(|ui| ui.strong("Cameras"));
         ui.add_space(4.0);
         let mut rows = Vec::new();
-        for ch in &self.channels {
-            let st = self.status_of(ch);
-            let slot = self.arrangement.slot_of(&ch.key);
-            let payload = DragChannel {
-                key: ch.key.clone(),
-                from_slot: None,
-            };
-            let row = ui
-                .dnd_drag_source(Id::unique(("sidebar", &ch.key)), payload, |ui| {
-                    ui.horizontal(|ui| {
+        let mut device_action = None;
+        for section in self.sidebar_sections() {
+            if let Some(h) = &section.header {
+                ui.add_space(4.0);
+                let resp = ui
+                    .horizontal(|ui| {
                         let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot.center(), 4.0, status_color(st.as_ref()));
-                        ui.label(&ch.name);
-                        let place = match slot {
-                            None => "not shown".to_owned(),
-                            Some(s) if self.arrangement.grid_page_count() > 1 => {
-                                format!("page {}", s / self.arrangement.grid_per_page() + 1)
-                            }
-                            Some(_) => String::new(),
+                        let color = match h.state {
+                            DeviceState::Connected => Color32::from_rgb(90, 200, 120),
+                            DeviceState::Connecting => Color32::from_rgb(230, 190, 80),
+                            DeviceState::Offline(_) => Color32::from_rgb(230, 100, 90),
                         };
-                        if !place.is_empty() {
-                            ui.weak(place);
+                        ui.painter().circle_filled(dot.center(), 4.0, color);
+                        ui.strong(h.info.title());
+                        if matches!(h.state, DeviceState::Connecting) {
+                            ui.spinner();
                         }
                     })
-                })
-                .response
-                .on_hover_text({
-                    let state =
-                        st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
-                    match &ch.model {
-                        Some(m) => format!("{m}\n{state}"),
-                        None => state,
+                    .response
+                    .interact(Sense::click());
+                let resp = match &h.state {
+                    DeviceState::Offline(why) => {
+                        ui.indent(("offline", &h.prefix), |ui| {
+                            ui.colored_label(ERROR_TEXT, why);
+                            if ui.small_button("Reconnect").clicked() {
+                                device_action = Some(DeviceAction::Reconnect(h.info.clone()));
+                            }
+                        });
+                        resp.on_hover_text("Right-click for more")
+                    }
+                    DeviceState::Connecting => resp.on_hover_text("Signing in…"),
+                    DeviceState::Connected => resp.on_hover_text(format!(
+                        "Signed in as {}. Right-click for more",
+                        h.info.user
+                    )),
+                };
+                resp.context_menu(|ui| {
+                    if !matches!(h.state, DeviceState::Connected)
+                        && ui.button("Reconnect").clicked()
+                    {
+                        device_action = Some(DeviceAction::Reconnect(h.info.clone()));
+                        ui.close();
+                    }
+                    if matches!(h.state, DeviceState::Connected)
+                        && ui
+                            .button("Sign out")
+                            .on_hover_text("Disconnect and forget its saved password")
+                            .clicked()
+                    {
+                        device_action = Some(DeviceAction::SignOut(h.prefix.clone()));
+                        ui.close();
+                    }
+                    if ui
+                        .button("Remove device")
+                        .on_hover_text("Sign out, and drop it and its cameras from nvrlink")
+                        .clicked()
+                    {
+                        device_action = Some(DeviceAction::Remove(h.prefix.clone()));
+                        ui.close();
                     }
                 });
-            rows.push(row.rect);
+            }
+            for &idx in &section.channels {
+                let ch = &self.channels[idx];
+                let st = self.status_of(ch);
+                let slot = self.arrangement.slot_of(&ch.key);
+                let payload = DragChannel {
+                    key: ch.key.clone(),
+                    from_slot: None,
+                };
+                let row = ui
+                    .dnd_drag_source(Id::unique(("sidebar", &ch.key)), payload, |ui| {
+                        ui.horizontal(|ui| {
+                            let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot.center(),
+                                4.0,
+                                status_color(st.as_ref()),
+                            );
+                            ui.label(&ch.name);
+                            let place = match slot {
+                                None => "not shown".to_owned(),
+                                Some(s) if self.arrangement.grid_page_count() > 1 => {
+                                    format!("page {}", s / self.arrangement.grid_per_page() + 1)
+                                }
+                                Some(_) => String::new(),
+                            };
+                            if !place.is_empty() {
+                                ui.weak(place);
+                            }
+                        })
+                    })
+                    .response
+                    .on_hover_text({
+                        let state =
+                            st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
+                        match &ch.model {
+                            Some(m) => format!("{m}\n{state}"),
+                            None => state,
+                        }
+                    });
+                rows.push(row.rect);
+            }
         }
         self.sidebar_rows = rows;
         ui.add_space(8.0);
+        if self
+            .channels
+            .iter()
+            .all(|c| matches!(c.source, Source::Live(_)))
+            && ui
+                .button("＋ Add device")
+                .on_hover_text("Sign in to another NVR or camera; its cameras join the grid")
+                .clicked()
+        {
+            device_action = Some(DeviceAction::Add);
+        }
+        ui.add_space(4.0);
         ui.weak("Drag a camera onto a tile.\nDrop a tile here to remove it.");
+        match device_action {
+            Some(DeviceAction::Reconnect(info)) => self.reconnect(info),
+            Some(DeviceAction::SignOut(prefix)) => self.remove_device(&prefix, true, false),
+            Some(DeviceAction::Remove(prefix)) => self.remove_device(&prefix, true, true),
+            Some(DeviceAction::Add) => self.open_add_device(None, None),
+            None => {}
+        }
         if self.playback_on
             && let Some(pb) = &mut self.playback
         {
@@ -1474,12 +1984,17 @@ impl App {
             }) {
                 Some((id, name, run)) => self.draw_tile(ui, rect, id, &name, &run),
                 None => {
+                    // A camera of a device that isn't signed in (yet), or an empty slot.
+                    let text = key
+                        .as_deref()
+                        .and_then(|k| self.waiting_text(k))
+                        .unwrap_or_else(|| "Drag a camera here".to_owned());
                     let p = ui.painter();
                     p.rect_filled(rect, 0.0, Color32::from_gray(18));
                     p.text(
                         rect.center(),
                         Align2::CENTER_CENTER,
-                        "Drag a camera here",
+                        text,
                         FontId::proportional(13.0),
                         Color32::from_gray(90),
                     );
@@ -2054,58 +2569,98 @@ fn overlay_text(
     p.galley(rect.min, galley, color);
 }
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        if self.login.is_some() {
-            self.maybe_screenshot(&ctx);
-        }
-        if let Some(form) = &mut self.login {
-            let rt = self.rt.handle().clone();
-            let ev = egui::CentralPanel::default()
-                .show(ui, |ui| form.show(ui, &rt, &self.repaint))
-                .inner;
-            if let Some(LoginEvent::SignedIn {
-                session,
-                mut remembered,
-                remember,
-            }) = ev
-            {
-                if remember {
-                    match creds::save(
-                        &remembered.user,
-                        &remembered.host,
-                        remembered.port,
-                        &session.password,
-                    ) {
-                        Ok(()) => remembered.saved_password = true,
-                        Err(e) => {
-                            log::warn!("could not save the password to the keychain: {e}");
-                            self.keychain_error = Some(format!(
-                                "Couldn't save the password to the system keychain ({e}); \
-                                 you'll be asked for it next time."
-                            ));
-                        }
-                    }
-                } else {
-                    creds::forget(&remembered.user, &remembered.host, remembered.port);
-                }
-                self.remembered = Some(remembered);
-                self.start_session(session, frame.storage());
-                ctx.request_repaint();
-            } else {
-                // Keep password-state changes (expired / rejected) for the next save.
-                self.remembered = self.login.as_ref().map(|f| f.saved().clone());
+impl App {
+    /// Draw the sign-in form; keeps the device list and password state in step with it.
+    fn login_form(&mut self, ui: &mut egui::Ui) -> Option<LoginEvent> {
+        let rt = self.rt.handle().clone();
+        let form = self.login.as_mut()?;
+        let ev = form.show(ui, &rt, &self.repaint);
+        // Devices forgotten (×) in the form's list.
+        let still = form.devices().to_vec();
+        let offered = std::mem::take(&mut self.login_offered);
+        self.known.retain(|k| {
+            !offered.iter().any(|o| o.same_device(k)) || still.iter().any(|d| d.same_device(k))
+        });
+        for d in &still {
+            if let Some(k) = self.known.iter_mut().find(|k| k.same_device(d)) {
+                k.saved_password = d.saved_password;
             }
-            return;
         }
-        // The device rejected the password (changed while signed in?): every connection has
-        // stopped trying, so go back to the sign-in screen.
-        if self.guard.as_ref().is_some_and(|g| g.rejected()) {
-            self.end_session(Some(
-                "The device rejected the password (was it changed?). Please sign in again.",
-            ));
-            return;
+        self.login_offered = still;
+        // Keep password-state changes (expired / rejected) for the next save.
+        if ev.is_none() && !self.login_window {
+            self.remembered = Some(form.saved().clone());
+        }
+        ev
+    }
+
+    /// The form signed in: keep (or drop) the password, and add the device.
+    fn signed_in(&mut self, ev: LoginEvent) {
+        let LoginEvent::SignedIn {
+            session,
+            mut remembered,
+            remember,
+        } = ev;
+        if remember {
+            match creds::save(
+                &remembered.user,
+                &remembered.host,
+                remembered.port,
+                &session.password,
+            ) {
+                Ok(()) => remembered.saved_password = true,
+                Err(e) => {
+                    log::warn!("could not save the password to the keychain: {e}");
+                    self.keychain_error = Some(format!(
+                        "Couldn't save the password to the system keychain ({e}); \
+                         you'll be asked for it next time."
+                    ));
+                }
+            }
+        } else {
+            creds::forget(&remembered.user, &remembered.host, remembered.port);
+        }
+        self.login = None;
+        self.login_window = false;
+        self.add_device(session, remembered);
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_devices();
+        // The sign-in form: the whole window when nothing is signed in, else a window over
+        // the app (Add device).
+        if self.login.is_some() && !self.login_window {
+            self.maybe_screenshot(&ctx);
+            let ev = egui::CentralPanel::default()
+                .show(ui, |ui| self.login_form(ui))
+                .inner;
+            if let Some(ev) = ev {
+                self.signed_in(ev);
+                ctx.request_repaint();
+            }
+            if self.login.is_some() && !self.login_window {
+                return;
+            }
+        }
+        if self.login.is_some() && self.login_window {
+            let mut open = true;
+            let ev = egui::Window::new("Add device")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(&ctx, |ui| self.login_form(ui))
+                .and_then(|r| r.inner)
+                .flatten();
+            if let Some(ev) = ev {
+                self.signed_in(ev);
+            } else if !open {
+                self.login = None;
+                self.login_window = false;
+            }
         }
         // Keys that close an open menu (e.g. a tile's) don't also act on the grid. The
         // popup state is remembered from the last frame: this frame's menus aren't drawn yet.
@@ -2339,6 +2894,13 @@ impl eframe::App for App {
         eframe::set_value(storage, crate::settings::STORAGE_KEY, &self.settings);
         if let Some(r) = &self.remembered {
             eframe::set_value(storage, login::STORAGE_KEY, r);
+        }
+        if self
+            .channels
+            .iter()
+            .all(|c| matches!(c.source, Source::Live(_)))
+        {
+            eframe::set_value(storage, login::DEVICES_KEY, &self.known);
         }
     }
 

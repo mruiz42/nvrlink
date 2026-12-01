@@ -92,13 +92,6 @@ impl Clips {
         }
     }
 
-    /// Stop every save (signing out).
-    pub fn cancel_all(&self) {
-        for j in &self.jobs {
-            j.progress.cancel();
-        }
-    }
-
     /// Toolbar notice: the save in progress (with Cancel), how many wait, and the last
     /// one finished (with Show).
     pub fn notice(&mut self, ui: &mut egui::Ui) {
@@ -177,9 +170,9 @@ async fn save(
     progress: &Progress,
 ) -> anyhow::Result<PathBuf> {
     let cam = pipeline::connect(opts).await?;
-    let offset = pipeline::device_offset(&opts.guard, &cam)
-        .await?
-        .unwrap_or(0);
+    // The clip's times are display time (fetch converts to the device's).
+    pipeline::shift(&opts.guard, &cam).await?;
+    let offset = crate::clock::display_offset();
     let (from, to) = match span {
         Span::Range(a, b) => (a, b),
         Span::Last { secs, unix_at } => {

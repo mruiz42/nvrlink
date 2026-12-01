@@ -21,7 +21,7 @@ impl Section {
     /// From a `--open-settings` name.
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "account" => Section::Account,
+            "account" | "devices" => Section::Account,
             "video" => Section::Video,
             "display" => Section::Display,
             "alerts" => Section::Alerts,
@@ -39,7 +39,7 @@ impl Section {
     ];
     fn label(self) -> &'static str {
         match self {
-            Section::Account => "Account",
+            Section::Account => "Devices",
             Section::Video => "Video",
             Section::Display => "Display",
             Section::Alerts => "Alerts",
@@ -50,14 +50,24 @@ impl Section {
 
 /// What the page needs to know about the app.
 pub struct Context<'a> {
-    /// "user @ host:port", when signed in to a device.
-    pub account: Option<String>,
+    /// The signed-in devices.
+    pub devices: &'a [DeviceRow],
+    /// Showing recordings from files (no devices).
+    pub files_only: bool,
     /// The device's cameras, for the per-camera lists under Video and Alerts.
     pub cameras: &'a [Camera],
     /// Hardware decoding was turned off on the command line (`--hw off`).
     pub hw_forced_off: bool,
     /// Where alerts come from, and any notification / sound problems.
     pub alert_status: Vec<String>,
+}
+
+/// A signed-in device, under Account.
+pub struct DeviceRow {
+    /// How its cameras' keys start (identifies it).
+    pub prefix: String,
+    pub title: String,
+    pub user: String,
 }
 
 /// One camera in the per-camera lists.
@@ -71,7 +81,10 @@ pub struct Camera {
 
 pub enum Action {
     Close,
-    SignOut,
+    /// Sign out of the device with this key prefix (forgets its saved password).
+    SignOut(String),
+    /// Open the Add device window.
+    AddDevice,
     /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
     ClearPins,
     /// Pin a camera to HD or SD, or (`None`) let it follow the Stream quality setting.
@@ -170,27 +183,42 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, description: &str) {
 }
 
 fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
-    title(ui, "Account");
-    group(ui, |ui| match &cx.account {
-        Some(a) => {
-            ui.label("Signed in as");
-            ui.label(RichText::new(a).monospace().size(14.0));
-            ui.add_space(8.0);
-            if ui
-                .button("Sign out")
-                .on_hover_text("Disconnect, forget any saved password, and return to sign-in")
-                .clicked()
-            {
-                *action = Some(Action::SignOut);
-            }
-            help(
-                ui,
-                "Signing out also deletes the password saved in your system keychain.",
-            );
-        }
-        None => {
+    title(ui, "Devices");
+    group(ui, |ui| {
+        if cx.files_only {
             ui.label("Not signed in to a device (showing recordings from files).");
+            return;
         }
+        if cx.devices.is_empty() {
+            ui.label("No devices signed in.");
+        }
+        for d in cx.devices {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&d.title).size(14.0));
+                ui.weak(format!("as {}", d.user));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Sign out")
+                        .on_hover_text("Disconnect this device and forget its saved password")
+                        .clicked()
+                    {
+                        *action = Some(Action::SignOut(d.prefix.clone()));
+                    }
+                });
+            });
+        }
+        ui.add_space(8.0);
+        if ui
+            .button("Add device…")
+            .on_hover_text("Sign in to another NVR or camera; its cameras join the grid")
+            .clicked()
+        {
+            *action = Some(Action::AddDevice);
+        }
+        help(
+            ui,
+            "Signing out of a device also deletes its password saved in your system keychain.",
+        );
     });
 }
 

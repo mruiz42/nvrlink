@@ -253,7 +253,7 @@ impl Out {
     }
 }
 
-/// Download `from..=to` (local seconds) of `cam`'s channel in `stream` and save it as an
+/// Download `from..=to` (display local seconds) of `cam`'s channel in `stream` and save it as an
 /// MP4 at `path` (written beside it first, then renamed; removed if anything fails).
 pub async fn save_clip(
     cam: &BcCamera,
@@ -304,6 +304,9 @@ async fn download_into(
     out: &mut Out,
 ) -> Result<()> {
     let offset = device_offset(guard, cam).await?.unwrap_or(0);
+    // The range is display time; the device works in its own.
+    let shift = crate::pipeline::shift(guard, cam).await?;
+    let (from, to) = (from + shift, to + shift);
     // The recordings of each day the range touches.
     let mut recs = Vec::new();
     let mut day = Day::from_local(from);

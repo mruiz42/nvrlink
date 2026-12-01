@@ -194,6 +194,8 @@ fn file_channel(path: &std::path::Path) -> Result<(String, String, Source)> {
 }
 
 fn main() -> Result<()> {
+    // First, while this is the only thread (see the function).
+    clock::init_display_offset();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = parse_args()?;
     let rt = tokio::runtime::Runtime::new()?;
@@ -222,14 +224,14 @@ fn main() -> Result<()> {
         }),
         _ => None,
     };
-    let storage_key = match &env_session {
-        Some(s) => {
-            channels = app::session_channels(s, 0);
-            app::session_storage_key(s)
-        }
-        None => "arrangement:files".to_owned(),
+    // Files have their own arrangement; devices share one (see `app::ARRANGEMENT_KEY`).
+    let files = !channels.is_empty();
+    let storage_key = if files {
+        "arrangement:files".to_owned()
+    } else {
+        app::ARRANGEMENT_KEY.to_owned()
     };
-    let show_login = channels.is_empty();
+    let show_login = !files && env_session.is_none();
     let connect_opts = login::ConnectOpts {
         stream: args.stream.unwrap_or(StreamKind::Sub),
         allow_weak: args.allow_unencrypted,
@@ -275,13 +277,34 @@ fn main() -> Result<()> {
             let ctx = cc.egui_ctx.clone();
             let repaint: pipeline::Repaint = Arc::new(move || ctx.request_repaint());
 
-            let arrangement = app::load_arrangement(cc.storage, &storage_key, &keys, &arrange_opts);
+            let last: Option<login::Remembered> = cc
+                .storage
+                .and_then(|s| eframe::get_value(s, login::STORAGE_KEY));
+            // Devices signed in to before; from 0.4 and earlier, the one last connection.
+            let known: Vec<login::Remembered> = cc
+                .storage
+                .and_then(|s| eframe::get_value(s, login::DEVICES_KEY))
+                .unwrap_or_else(|| {
+                    last.iter()
+                        .filter(|r| !r.host.is_empty())
+                        .cloned()
+                        .collect()
+                });
+            // 0.4 kept one arrangement per device: carry the last device's over once.
+            let old_key = last
+                .as_ref()
+                .filter(|r| !r.host.is_empty())
+                .map(|r| app::old_storage_key(&r.host, r.port));
+            let arrangement = app::load_arrangement(
+                cc.storage,
+                &storage_key,
+                files.then_some(keys.as_slice()),
+                if files { None } else { old_key.as_deref() },
+                &arrange_opts,
+            );
             let login = show_login.then(|| {
                 // Last connection, overridden by any command-line options.
-                let mut r: login::Remembered = cc
-                    .storage
-                    .and_then(|s| eframe::get_value(s, login::STORAGE_KEY))
-                    .unwrap_or_default();
+                let mut r: login::Remembered = last.clone().unwrap_or_default();
                 if let Some(h) = args.host {
                     let h = h.to_string();
                     if h != r.host {
@@ -316,7 +339,9 @@ fn main() -> Result<()> {
                 arrangement,
                 storage_key,
                 login,
-                arrange_opts,
+                known,
+                session: env_session.clone(),
+                host_override: args.host.is_some(),
                 connect_opts,
                 start_playback: args.playback,
                 sidebar,

@@ -19,6 +19,10 @@ use crate::pipeline::{self, LiveOpts};
 
 /// Storage key for the last connection details (never the password).
 pub const STORAGE_KEY: &str = "last-connection";
+/// Storage key for every device signed in to (never passwords), most recent first.
+pub const DEVICES_KEY: &str = "devices";
+/// Most devices remembered.
+const MAX_DEVICES: usize = 12;
 
 /// What is remembered between launches.
 #[derive(Clone, Serialize, Deserialize)]
@@ -33,6 +37,9 @@ pub struct Remembered {
     /// Last successful sign-in (unix seconds), for the 14-day expiry.
     #[serde(default)]
     pub last_sign_in: u64,
+    /// The device's name, once known (shown in the device list).
+    #[serde(default)]
+    pub label: String,
 }
 
 impl Default for Remembered {
@@ -44,11 +51,31 @@ impl Default for Remembered {
             channels: String::new(),
             saved_password: false,
             last_sign_in: 0,
+            label: String::new(),
         }
     }
 }
 
 impl Remembered {
+    /// The same device (address and port).
+    pub fn same_device(&self, other: &Remembered) -> bool {
+        self.host == other.host && self.port == other.port
+    }
+
+    /// "Living room camera (192.0.2.25)", or just the address.
+    pub fn title(&self) -> String {
+        let addr = if self.port == 9000 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+        if self.label.is_empty() {
+            addr
+        } else {
+            format!("{} ({addr})", self.label)
+        }
+    }
+
     /// Delete the saved password (if any) from the credential store.
     pub fn forget_password(&mut self) {
         if self.saved_password {
@@ -56,6 +83,96 @@ impl Remembered {
             self.saved_password = false;
         }
     }
+}
+
+/// Put `r` first in the device list, replacing the same device (keeping its name if `r`
+/// has none).
+pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered) {
+    if let Some(i) = devices.iter().position(|d| d.same_device(&r)) {
+        let old = devices.remove(i);
+        if r.label.is_empty() {
+            r.label = old.label;
+        }
+    }
+    devices.insert(0, r);
+    devices.truncate(MAX_DEVICES);
+}
+
+/// What a background sign-in ends with: the session, or (message, password rejected).
+pub type SignInResult = Result<Session, (String, bool)>;
+
+/// Sign in to a device in the background (the form, or a saved device at start). `channels`
+/// None: every channel the device reports.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_in(
+    rt: &tokio::runtime::Handle,
+    repaint: pipeline::Repaint,
+    host: IpAddr,
+    port: u16,
+    user: String,
+    password: Arc<String>,
+    channels: Option<Vec<u8>>,
+    opts: ConnectOpts,
+) -> Receiver<SignInResult> {
+    let (tx, rx) = channel();
+    rt.spawn(async move {
+        let mut session = Session {
+            host,
+            port,
+            user,
+            password,
+            channels: channels.clone().unwrap_or_default(),
+            stream: opts.stream,
+            guard: pipeline::LoginGuard::new(opts.allow_weak),
+        };
+        let res = match pipeline::connect(&session.live_opts(0)).await {
+            Ok(cam) => {
+                if channels.is_none() {
+                    let n = cam
+                        .get_support()
+                        .await
+                        .ok()
+                        .and_then(|s| s.channel_num)
+                        .unwrap_or(1)
+                        .clamp(1, 64);
+                    session.channels = (0..n as u8).collect();
+                }
+                Ok(session)
+            }
+            Err(e) => Err(friendly_error(&e)),
+        };
+        let _ = tx.send(res);
+        repaint();
+    });
+    rx
+}
+
+/// Sign in to a remembered device with its saved password, if it has one that hasn't
+/// expired.
+pub fn sign_in_saved(
+    rt: &tokio::runtime::Handle,
+    repaint: pipeline::Repaint,
+    r: &Remembered,
+    opts: ConnectOpts,
+) -> Option<Receiver<SignInResult>> {
+    if !r.saved_password || creds::expired(r.last_sign_in, creds::now_secs()) {
+        return None;
+    }
+    let host = r.host.parse().ok()?;
+    let password = creds::load(&r.user, &r.host, r.port)?;
+    let channels = crate::parse_channels(&r.channels)
+        .ok()
+        .filter(|c| !c.is_empty());
+    Some(sign_in(
+        rt,
+        repaint,
+        host,
+        r.port,
+        r.user.clone(),
+        Arc::new(password),
+        channels,
+        opts,
+    ))
 }
 
 /// How to connect, from the command line: stream quality and whether to accept devices
@@ -100,6 +217,7 @@ impl Session {
             channels: channels.to_owned(),
             saved_password: false,
             last_sign_in: creds::now_secs(),
+            label: String::new(),
         }
     }
 }
@@ -115,7 +233,7 @@ pub struct LoginForm {
     remember: bool,
     error: Option<String>,
     notice: Option<String>,
-    pending: Option<Receiver<Result<Session, (String, bool)>>>,
+    pending: Option<Receiver<SignInResult>>,
     focus_password: bool,
     /// The saved connection this form was opened with.
     saved: Remembered,
@@ -123,6 +241,10 @@ pub struct LoginForm {
     using_saved: bool,
     /// Sign in with the saved password on the first frame.
     auto: bool,
+    /// Devices signed in to before, to pick from.
+    devices: Vec<Remembered>,
+    /// Shown in a window over the app (adding a device), not as the whole screen.
+    compact: bool,
 }
 
 pub enum LoginEvent {
@@ -160,7 +282,49 @@ impl LoginForm {
             saved: r,
             using_saved: false,
             auto,
+            devices: Vec::new(),
+            compact: false,
         }
+    }
+
+    /// For the Add device window: no big heading, and an empty form unless `r` is given.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    /// Offer these devices to pick from.
+    pub fn with_devices(mut self, devices: Vec<Remembered>) -> Self {
+        self.devices = devices;
+        self
+    }
+
+    /// The device list, as changed here (a device forgotten, a password expired).
+    pub fn devices(&self) -> &[Remembered] {
+        &self.devices
+    }
+
+    /// Fill the form from a remembered device; sign in at once if its password is saved.
+    fn pick(&mut self, mut r: Remembered) {
+        self.error = None;
+        self.notice = None;
+        if r.saved_password && creds::expired(r.last_sign_in, creds::now_secs()) {
+            r.forget_password();
+            self.notice =
+                Some("Your saved password expired after 14 days. Please sign in again.".into());
+        }
+        self.host = r.host.clone();
+        self.port = r.port.to_string();
+        self.user = r.user.clone();
+        self.channels = r.channels.clone();
+        self.password.clear();
+        self.remember = r.saved_password || r.last_sign_in == 0;
+        self.auto = r.saved_password;
+        self.focus_password = true;
+        if let Some(d) = self.devices.iter_mut().find(|d| d.same_device(&r)) {
+            d.saved_password = r.saved_password;
+        }
+        self.saved = r;
     }
 
     /// Show an error above the form (e.g. why the previous session ended).
@@ -238,39 +402,10 @@ impl LoginForm {
         };
         let password = Arc::new(password);
         let user = self.user.trim().to_owned();
-        let opts = self.opts;
-        let (tx, rx) = channel();
-        self.pending = Some(rx);
+        self.pending = Some(sign_in(
+            rt, repaint, host, port, user, password, channels, self.opts,
+        ));
         self.error = None;
-        rt.spawn(async move {
-            let mut session = Session {
-                host,
-                port,
-                user,
-                password,
-                channels: channels.clone().unwrap_or_default(),
-                stream: opts.stream,
-                guard: pipeline::LoginGuard::new(opts.allow_weak),
-            };
-            let res = match pipeline::connect(&session.live_opts(0)).await {
-                Ok(cam) => {
-                    if channels.is_none() {
-                        let n = cam
-                            .get_support()
-                            .await
-                            .ok()
-                            .and_then(|s| s.channel_num)
-                            .unwrap_or(1)
-                            .clamp(1, 64);
-                        session.channels = (0..n as u8).collect();
-                    }
-                    Ok(session)
-                }
-                Err(e) => Err(friendly_error(&e)),
-            };
-            let _ = tx.send(res);
-            repaint();
-        });
     }
 
     /// Draw the form. Returns an event once sign-in succeeded.
@@ -290,8 +425,13 @@ impl LoginForm {
                 Ok(Ok(session)) => {
                     let remembered = session.remembered(self.channels.trim());
                     self.pending = None;
-                    // Signing in as someone else (or elsewhere) drops the old saved password.
-                    if !self.using_saved && self.saved.saved_password {
+                    // A new password typed for the saved device replaces the saved one
+                    // (other devices keep theirs).
+                    if !self.using_saved
+                        && self.saved.saved_password
+                        && self.saved.host == session.host.to_string()
+                        && self.saved.port == session.port
+                    {
                         self.saved.forget_password();
                     }
                     event = Some(LoginEvent::SignedIn {
@@ -320,13 +460,60 @@ impl LoginForm {
         let pw_hint = if self.matches_saved() { "saved" } else { "" };
 
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            ui.add_space((ui.available_height() * 0.18).max(16.0));
-            ui.heading(RichText::new("nvrlink").size(28.0));
-            ui.weak("Sign in to your NVR or camera");
-            ui.add_space(16.0);
+            if self.compact {
+                ui.weak("The address of an NVR or camera on your network");
+                ui.add_space(8.0);
+            } else {
+                ui.add_space((ui.available_height() * 0.18).max(16.0));
+                ui.heading(RichText::new("nvrlink").size(28.0));
+                ui.weak("Sign in to your NVR or camera");
+                ui.add_space(16.0);
+            }
             let width = 300.0_f32.min(ui.available_width() - 32.0);
             let mut submit = false;
+            let mut picked = None;
+            let mut forget = None;
             ui.allocate_ui(vec2(width, 0.0), |ui| {
+                if !self.devices.is_empty() {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.label(RichText::new("Your devices").strong());
+                        for (i, d) in self.devices.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let current = d.same_device(&self.saved);
+                                let text = if d.saved_password {
+                                    format!("{} · password saved", d.title())
+                                } else {
+                                    d.title()
+                                };
+                                if ui
+                                    .add_sized(
+                                        [width - 30.0, 24.0],
+                                        egui::Button::selectable(current, text),
+                                    )
+                                    .on_hover_text(if d.saved_password {
+                                        "Connect (password saved)"
+                                    } else {
+                                        "Fill in this device's details"
+                                    })
+                                    .clicked()
+                                {
+                                    picked = Some(d.clone());
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Forget this device and its saved password")
+                                    .clicked()
+                                {
+                                    forget = Some(i);
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.weak("Or enter a device:");
+                    ui.add_space(6.0);
+                }
                 ui.add_enabled_ui(!busy, |ui| {
                     egui::Grid::new("login-grid")
                         .num_columns(2)
@@ -419,6 +606,16 @@ impl LoginForm {
                     "The password is kept in memory only and never saved."
                 });
             });
+            if let Some(i) = forget {
+                let mut d = self.devices.remove(i);
+                d.forget_password();
+                if d.same_device(&self.saved) {
+                    self.saved.saved_password = false;
+                }
+            }
+            if let Some(d) = picked {
+                self.pick(d);
+            }
             if submit && !busy {
                 self.submit(rt, repaint.clone());
             }

@@ -462,11 +462,71 @@ impl Arrangement {
         }
         self.trim();
     }
+
+    /// [`Arrangement::reconcile`] for one device's cameras (keys starting with `prefix`),
+    /// leaving every other device's alone: devices connect one by one, and one that is
+    /// slow or offline keeps its places.
+    pub fn reconcile_device(&mut self, prefix: &str, known: &[ChannelKey]) {
+        // The first cameras of a new layout: pick a grid that fits them.
+        let first = self.slots.iter().all(Option::is_none);
+        let mut seen = std::collections::HashSet::new();
+        for s in &mut self.slots {
+            if let Some(k) = s
+                && k.starts_with(prefix)
+                && (!known.contains(k) || !seen.insert(k.clone()))
+            {
+                *s = None;
+            }
+        }
+        for k in known {
+            if !seen.contains(k) {
+                match self.slots.iter().position(Option::is_none) {
+                    Some(free) => self.slots[free] = Some(k.clone()),
+                    None => self.slots.push(Some(k.clone())),
+                }
+            }
+        }
+        if first || preset(&self.preset).is_none() {
+            let cameras = self.slots.iter().flatten().count();
+            self.preset = default_preset_for(cameras).id.to_owned();
+        }
+        self.trim();
+    }
+
+    /// Forget one device's cameras (its keys start with `prefix`).
+    pub fn remove_device(&mut self, prefix: &str) {
+        for s in &mut self.slots {
+            if s.as_ref().is_some_and(|k| k.starts_with(prefix)) {
+                *s = None;
+            }
+        }
+        self.pins.retain(|k, _| !k.starts_with(prefix));
+        self.trim();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_reconcile_on_their_own() {
+        let mut a = Arrangement::new(&["a/ch0".to_owned(), "a/ch1".to_owned()]);
+        a.slots.push(Some("b/ch0".to_owned()));
+        // Device b connects with two cameras; a's are untouched.
+        a.reconcile_device("b/", &["b/ch0".to_owned(), "b/ch1".to_owned()]);
+        let all: Vec<_> = a.slots.iter().flatten().cloned().collect();
+        assert!(all.contains(&"a/ch0".to_owned()) && all.contains(&"a/ch1".to_owned()));
+        assert!(all.contains(&"b/ch1".to_owned()));
+        assert_eq!(all.iter().filter(|k| *k == "b/ch0").count(), 1);
+        // Device a now has only one camera: only its gone camera is cleared.
+        a.reconcile_device("a/", &["a/ch0".to_owned()]);
+        let all: Vec<_> = a.slots.iter().flatten().cloned().collect();
+        assert!(!all.contains(&"a/ch1".to_owned()));
+        assert!(all.contains(&"b/ch0".to_owned()));
+        a.remove_device("b/");
+        assert!(a.slots.iter().flatten().all(|k| k.starts_with("a/")));
+    }
 
     #[test]
     fn selection_follows_clicks_focus_and_removal() {

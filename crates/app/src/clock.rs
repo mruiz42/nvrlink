@@ -1,11 +1,43 @@
 //! Wall-clock arithmetic for playback.
 //!
-//! The NVR talks in device-local calendar times (`XmlTime`), while media frames carry Unix
-//! timestamps. Inside the app, playback positions are "local seconds": seconds since
-//! 1970-01-01 00:00 *device-local* time. `unix = local - offset`, where `offset` is the
-//! device's UTC offset in seconds (from its clock, see `BcCamera::get_time`).
+//! Devices talk in their own local calendar times (`XmlTime`), while media frames carry
+//! Unix timestamps. Inside the app, times are "local seconds": seconds since 1970-01-01
+//! 00:00 in the *display* time zone (the computer's), shared by every device, so cameras
+//! of different devices line up on one timeline. A device's own local time is the display
+//! time plus its `shift` (its UTC offset minus the display offset; 0 when both agree).
+
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use bc::bc::xml::XmlTime;
+
+/// The display UTC offset in seconds (`i64::MIN` until known).
+static DISPLAY: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// Read the computer's UTC offset. Call at the very start of `main`: on Unix the time zone
+/// can only be read safely while the process has a single thread.
+pub fn init_display_offset() {
+    if let Ok(o) = time::UtcOffset::current_local_offset() {
+        DISPLAY.store(i64::from(o.whole_seconds()), Ordering::Relaxed);
+    }
+}
+
+/// When the computer's zone couldn't be read, the first device's zone is used.
+pub fn adopt_display_offset(device: i64) {
+    let _ = DISPLAY.compare_exchange(i64::MIN, device, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The display UTC offset in seconds (UTC until known).
+pub fn display_offset() -> i64 {
+    match DISPLAY.load(Ordering::Relaxed) {
+        i64::MIN => 0,
+        o => o,
+    }
+}
+
+/// Display local seconds right now.
+pub fn now_display() -> i64 {
+    now_local(display_offset())
+}
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
 pub fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {

@@ -289,18 +289,25 @@ impl AlertService {
         }
     }
 
-    /// Edges received since the last call.
+    /// Edges received since the last call, in display time.
     pub fn drain(&self) -> Vec<Edge> {
-        self.rx.try_iter().collect()
+        let shift = self.offset.load(Ordering::Relaxed) - clock::display_offset();
+        self.rx
+            .try_iter()
+            .map(|mut e| {
+                e.at -= shift;
+                e
+            })
+            .collect()
     }
 
     pub fn source(&self) -> Source {
         *self.source.lock().unwrap()
     }
 
-    /// The device's local time now (as far as known).
+    /// The display time now.
     pub fn now_local(&self) -> i64 {
-        clock::now_local(self.offset.load(Ordering::Relaxed))
+        clock::now_display()
     }
 }
 
@@ -433,6 +440,7 @@ impl Task {
             .await?
             .unwrap_or(0);
         let offset = state.offset;
+        clock::adopt_display_offset(offset);
         self.offset.store(offset, Ordering::Relaxed);
         let mut pushes = cam.listen_alarms().await?;
         self.set_source(Source::Push);

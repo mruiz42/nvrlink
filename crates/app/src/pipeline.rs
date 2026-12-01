@@ -185,7 +185,7 @@ impl Tile {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
-    fn stopped(&self) -> bool {
+    pub(crate) fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
     }
     fn set_state(&self, state: impl Into<String>) {
@@ -839,12 +839,50 @@ pub(crate) async fn device_offset(guard: &LoginGuard, cam: &BcCamera) -> Result<
     Ok(o)
 }
 
+/// How far a device's local time is ahead of the display time, in seconds: device time =
+/// display time + shift. Learns the device's offset if it isn't known yet.
+pub(crate) async fn shift(guard: &LoginGuard, cam: &BcCamera) -> Result<i64> {
+    // A device without a clock setting works in UTC.
+    let o = device_offset(guard, cam).await?.unwrap_or(0);
+    crate::clock::adopt_display_offset(o);
+    Ok(o - crate::clock::display_offset())
+}
+
 /// The device's UTC offset from its clock (at most 10 s; a busy recorder is slow).
+///
+/// Worked out from the wall-clock time the device shows against the real time, not from
+/// the time zone it reports: some cameras (an E1 Pro) report a zone their calendar times
+/// don't use. Both clocks are normally set by NTP; a device that is badly off still gets
+/// the zone it reports.
 async fn read_offset(cam: &BcCamera) -> Result<Option<i64>> {
     let t = tokio::time::timeout(Duration::from_secs(10), cam.get_time())
         .await
         .context("the recorder didn't tell its time")??;
-    Ok(t.map(|t| i64::from(t.offset().whole_seconds())))
+    let Some(t) = t else { return Ok(None) };
+    let shown = crate::clock::days_from_civil(t.year(), u8::from(t.month()), t.day()) * 86_400
+        + i64::from(t.hour()) * 3600
+        + i64::from(t.minute()) * 60
+        + i64::from(t.second());
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let reported = i64::from(t.offset().whole_seconds());
+    let offset = offset_from_clock(shown, unix).unwrap_or(reported);
+    if offset != reported {
+        log::info!(
+            "device clock: reports UTC{reported:+} s but shows UTC{offset:+} s; using the shown time"
+        );
+    }
+    Ok(Some(offset))
+}
+
+/// The UTC offset a device's shown wall-clock time `shown` (as seconds of a calendar day
+/// count) implies at Unix time `unix`, to the nearest quarter hour; `None` if it is beyond
+/// any time zone (the device's clock is simply wrong).
+pub(crate) fn offset_from_clock(shown: i64, unix: i64) -> Option<i64> {
+    let q = 900;
+    let off = (shown - unix + q / 2).div_euclid(q) * q;
+    (-14 * 3600..=14 * 3600).contains(&off).then_some(off)
 }
 
 /// A new connection to the recorder, signed in.
@@ -1190,7 +1228,10 @@ async fn stream_replay(
     // Without it the search would ask for the wrong hours: fail and retry instead. (A
     // device that has no clock setting at all works in UTC.)
     let offset = device_offset(&o.live.guard, cam).await?.unwrap_or(0);
-    let mut at = from;
+    // `from` and the positions handed on are display time; the device searches and plays
+    // in its own.
+    let shift = shift(&o.live.guard, cam).await?;
+    let mut at = from + shift;
     let mut empty_days = 0;
     // Kept across recordings: the next one starts while the decoder is still showing the
     // end of this one.
@@ -1240,7 +1281,7 @@ async fn stream_replay(
         empty_days = 0;
         let start = at.max(from_xml(&rec.start));
         let end = from_xml(&rec.end);
-        tile.status.lock().unwrap().pos = Some(start);
+        tile.status.lock().unwrap().pos = Some(start - shift);
         tile.set_state("loading…");
         log::debug!(
             "playback {}: recording {}–{}, from {}",
@@ -1282,7 +1323,7 @@ async fn stream_replay(
                 // What is queued is out of date now. Start a little ahead: by the time the
                 // new stream's first frame arrives the clock has moved on.
                 backlog = Backlog::default();
-                resync = Some((ms + o.clock.startup_lead_ms()).div_euclid(1000));
+                resync = Some((ms + o.clock.startup_lead_ms()).div_euclid(1000) + shift);
                 break;
             }
             if !backlog.feed(tx) {
@@ -1330,6 +1371,7 @@ async fn stream_replay(
             if pos.is_some_and(|p| p > (end + 2) * 1000) {
                 break;
             }
+            let pos = pos.map(|p| p - shift * 1000);
             let codec = Some(match vt {
                 VideoType::H264 => Codec::H264,
                 VideoType::H265 => Codec::Hevc,
@@ -1569,6 +1611,22 @@ mod tests {
             attempt: 2,
         }));
         assert!(start.elapsed() >= Duration::from_millis(300));
+    }
+
+    #[test]
+    fn offsets_from_the_shown_clock() {
+        let unix = 1_764_547_863; // 2026-12-01 00:11:03 UTC
+        // Shows UTC (the E1 Pro case): 0, whatever zone it reports.
+        assert_eq!(offset_from_clock(unix + 2, unix), Some(0));
+        // Pacific, a few seconds slow.
+        assert_eq!(
+            offset_from_clock(unix - 8 * 3600 - 40, unix),
+            Some(-8 * 3600)
+        );
+        // India (+5:30), a minute fast.
+        assert_eq!(offset_from_clock(unix + 19_800 + 60, unix), Some(19_800));
+        // A clock days off: no zone explains it.
+        assert_eq!(offset_from_clock(unix + 3 * 86_400, unix), None);
     }
 
     #[test]
