@@ -8,8 +8,16 @@
 Both install a desktop entry and conflict with each other (`provides=nvrlink`).
 
 ## nvrlink-bin: new release
-1. In `nvrlink-bin/PKGBUILD`, set `pkgver` (and `pkgrel=1`).
-2. `updpkgsums`, then compare the archive's sum with the release's `.sha256` file.
+**Automatic:** publishing a GitHub release runs `.github/workflows/aur.yml`, which points
+the PKGBUILD at the release (`update-bin.sh`), builds it in an Arch container and pushes
+to the AUR. It needs the `AUR_SSH_KEY` repository secret. Re-run it for any tag from the
+Actions tab ("aur" → Run workflow). The PKGBUILD in this repo is only the template; it may
+lag behind the AUR's `pkgver`.
+
+**By hand:**
+1. `packaging/aur/update-bin.sh <version>` (sets `pkgver`, `pkgrel=1` and the checksum
+   from the release's `.sha256` file).
+2. `cd packaging/aur/nvrlink-bin`
 3. `makepkg -f` to test (`makepkg -si` to also install).
 4. `makepkg --printsrcinfo > .SRCINFO`
 5. Copy `PKGBUILD`, `.SRCINFO` and `nvrlink.desktop` into a clone of
