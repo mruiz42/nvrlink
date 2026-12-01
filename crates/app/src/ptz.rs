@@ -2,6 +2,10 @@
 //!
 //! Commands go through one queue per camera, in order (a Stop can't overtake the move it
 //! ends). Holding a direction sends one move; letting go sends Stop.
+//!
+//! The pad shows only when the camera says it can pan and tilt (the `control_rw` PTZ
+//! ability for its channel) or already has presets: an NVR answers the preset query for
+//! its fixed cameras too, and a dead pad would take the arrow keys away from paging.
 
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +22,7 @@ enum Cmd {
     Move(Direction, f32),
     Stop,
     Goto(u8),
-    Save(u8, String),
+    Save(String),
 }
 
 #[derive(Default)]
@@ -34,8 +38,10 @@ pub struct Ptz {
     pub key: ChannelKey,
     tx: UnboundedSender<Cmd>,
     state: Arc<Mutex<State>>,
-    /// The direction being held (a move was sent, a Stop is due).
-    moving: Option<Direction>,
+    /// The direction and speed being held (a move was sent, a Stop is due).
+    moving: Option<(Direction, f32)>,
+    /// `hold` was called since the last `release_if_unseen`: the pad is still drawn.
+    seen: bool,
 }
 
 impl Ptz {
@@ -52,19 +58,26 @@ impl Ptz {
         let st = state.clone();
         rt.spawn(async move {
             let mut cam: Option<BcCamera> = None;
-            // Its presets: they also tell whether it has PTZ at all.
             match camera(&mut cam, &opts).await {
-                Ok(c) => match c.get_ptz_preset().await {
-                    Ok(p) => {
-                        let mut s = st.lock().unwrap();
-                        s.available = Some(true);
-                        s.presets = presets(&p);
-                    }
-                    Err(e) => {
-                        log::debug!("ptz on {}: {e}", opts.channel);
-                        st.lock().unwrap().available = Some(false);
-                    }
-                },
+                Ok(c) => {
+                    let ability = match c.get_abilityinfo().await {
+                        Ok(info) => pans_and_tilts(&info, opts.channel),
+                        Err(e) => {
+                            log::debug!("ptz ability on {}: {e}", opts.channel);
+                            false
+                        }
+                    };
+                    let list = match c.get_ptz_preset().await {
+                        Ok(p) => presets(&p),
+                        Err(e) => {
+                            log::debug!("ptz presets on {}: {e}", opts.channel);
+                            Vec::new()
+                        }
+                    };
+                    let mut s = st.lock().unwrap();
+                    s.available = Some(ability || !list.is_empty());
+                    s.presets = list;
+                }
                 Err(e) => {
                     log::debug!("ptz on {}: {e:#}", opts.channel);
                     st.lock().unwrap().available = Some(false);
@@ -81,17 +94,15 @@ impl Ptz {
                     }
                 };
                 let r = match cmd {
-                    Cmd::Move(d, speed) => c.send_ptz(d, speed).await,
-                    Cmd::Stop => c.send_ptz(Direction::Stop, 0.0).await,
-                    Cmd::Goto(id) => c.moveto_ptz_preset(id).await,
-                    Cmd::Save(id, name) => match c.set_ptz_preset(id, name).await {
-                        Ok(()) => c.get_ptz_preset().await.map(|p| {
-                            st.lock().unwrap().presets = presets(&p);
-                        }),
-                        Err(e) => Err(e),
-                    },
+                    Cmd::Move(d, speed) => c.send_ptz(d, speed).await.map_err(|e| e.to_string()),
+                    Cmd::Stop => c
+                        .send_ptz(Direction::Stop, 0.0)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Cmd::Goto(id) => c.moveto_ptz_preset(id).await.map_err(|e| e.to_string()),
+                    Cmd::Save(name) => save_preset(c, name, &st).await,
                 };
-                st.lock().unwrap().error = r.err().map(|e| e.to_string());
+                st.lock().unwrap().error = r.err();
                 repaint();
             }
         });
@@ -100,6 +111,7 @@ impl Ptz {
             tx,
             state,
             moving: None,
+            seen: false,
         }
     }
 
@@ -116,36 +128,54 @@ impl Ptz {
         self.state.lock().unwrap().error.clone()
     }
 
-    /// Call every frame with the direction held now (None: nothing held).
+    /// Call every frame the pad is drawn with the direction held now (None: nothing
+    /// held). A new direction or speed sends a move; letting go sends Stop.
     pub fn hold(&mut self, dir: Option<Direction>, speed: f32) {
-        if dir == self.moving {
+        self.seen = true;
+        let want = dir.map(|d| (d, speed));
+        if want == self.moving {
             return;
         }
-        let _ = self.tx.send(match dir {
-            Some(d) => Cmd::Move(d, speed),
+        let _ = self.tx.send(match want {
+            Some((d, s)) => Cmd::Move(d, s),
             None => Cmd::Stop,
         });
-        self.moving = dir;
+        self.moving = want;
+    }
+
+    /// Call once per frame before drawing: stops a move when the pad wasn't drawn last
+    /// frame (Settings opened over it, say), so nothing is left holding the camera.
+    pub fn release_if_unseen(&mut self) {
+        if !self.seen && self.moving.is_some() {
+            let _ = self.tx.send(Cmd::Stop);
+            self.moving = None;
+        }
+        self.seen = false;
     }
 
     pub fn goto(&mut self, id: u8) {
-        self.hold(None, 0.0);
+        self.stop();
         let _ = self.tx.send(Cmd::Goto(id));
     }
 
-    /// Save the current position as a new preset called `name`.
+    /// Save the current position as a new preset called `name`. The free number is
+    /// picked in the queue from a fresh list, so a preset added elsewhere (or by a quick
+    /// second save) is never overwritten.
     pub fn save(&mut self, name: String) {
-        let id = free_id(&self.presets());
-        let _ = self.tx.send(Cmd::Save(id, name));
+        let _ = self.tx.send(Cmd::Save(name));
+    }
+
+    fn stop(&mut self) {
+        if self.moving.take().is_some() {
+            let _ = self.tx.send(Cmd::Stop);
+        }
     }
 }
 
 impl Drop for Ptz {
     fn drop(&mut self) {
         // Never leave a camera turning.
-        if self.moving.is_some() {
-            let _ = self.tx.send(Cmd::Stop);
-        }
+        self.stop();
     }
 }
 
@@ -157,6 +187,34 @@ async fn camera<'a>(
         *cam = Some(pipeline::connect(opts).await?);
     }
     Ok(cam.as_ref().expect("just set"))
+}
+
+/// Save the position under the lowest number the camera doesn't use right now.
+/// `Err` is a message for the user (no free slot, or the camera's error).
+async fn save_preset(c: &BcCamera, name: String, st: &Mutex<State>) -> Result<(), String> {
+    // set_ptz_preset overwrites whatever is at the id: never pick it from a stale list.
+    let fresh = presets(&c.get_ptz_preset().await.map_err(|e| e.to_string())?);
+    let Some(id) = free_id(&fresh) else {
+        st.lock().unwrap().presets = fresh;
+        return Err(format!("No free preset slot (all {MAX_PRESET} are in use)"));
+    };
+    c.set_ptz_preset(id, name)
+        .await
+        .map_err(|e| e.to_string())?;
+    let now = presets(&c.get_ptz_preset().await.map_err(|e| e.to_string())?);
+    st.lock().unwrap().presets = now;
+    Ok(())
+}
+
+/// Whether the ability info lets this login pan and tilt `channel`: the PTZ entry for
+/// that channel (or one without a channel, as single cameras send) lists `control_rw`.
+fn pans_and_tilts(info: &bc::bc::xml::AbilityInfo, channel: u8) -> bool {
+    info.ptz.as_ref().is_some_and(|t| {
+        t.sub_module.iter().any(|m| {
+            m.channel_id.is_none_or(|c| c == channel)
+                && m.ability_value.split(',').any(|a| a.trim() == "control_rw")
+        })
+    })
 }
 
 fn presets(p: &bc::bc::xml::PtzPreset) -> Vec<(u8, String)> {
@@ -177,11 +235,13 @@ fn presets(p: &bc::bc::xml::PtzPreset) -> Vec<(u8, String)> {
     v
 }
 
-/// The lowest preset number not in use (cameras number them from 1; 64 at most).
-fn free_id(used: &[(u8, String)]) -> u8 {
-    (1..=64)
-        .find(|i| !used.iter().any(|(u, _)| u == i))
-        .unwrap_or(64)
+/// The highest preset number Reolink cameras take.
+const MAX_PRESET: u8 = 64;
+
+/// The lowest preset number not in use (cameras number them from 1), or None when all
+/// are taken.
+fn free_id(used: &[(u8, String)]) -> Option<u8> {
+    (1..=MAX_PRESET).find(|i| !used.iter().any(|(u, _)| u == i))
 }
 
 #[cfg(test)]
@@ -190,10 +250,45 @@ mod tests {
 
     #[test]
     fn new_presets_take_the_first_free_number() {
-        assert_eq!(free_id(&[]), 1);
+        assert_eq!(free_id(&[]), Some(1));
         assert_eq!(
             free_id(&[(1, "a".into()), (2, "b".into()), (4, "c".into())]),
-            3
+            Some(3)
         );
+    }
+
+    #[test]
+    fn a_full_list_has_no_free_number() {
+        let full: Vec<(u8, String)> = (1..=MAX_PRESET).map(|i| (i, String::new())).collect();
+        assert_eq!(free_id(&full), None);
+    }
+
+    fn info(modules: &[(Option<u8>, &str)]) -> bc::bc::xml::AbilityInfo {
+        use bc::bc::xml::{AbilityInfo, AbilityInfoSubModule, AbilityInfoToken};
+        AbilityInfo {
+            ptz: Some(AbilityInfoToken {
+                sub_module: modules
+                    .iter()
+                    .map(|(c, v)| AbilityInfoSubModule {
+                        channel_id: *c,
+                        ability_value: (*v).to_owned(),
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pan_tilt_needs_control_rw_on_this_channel() {
+        assert!(pans_and_tilts(
+            &info(&[(Some(0), "control_rw, preset_rw")]),
+            0
+        ));
+        assert!(pans_and_tilts(&info(&[(None, "control_rw")]), 3));
+        // Another channel's PTZ, read-only control, or no PTZ entry: no pad.
+        assert!(!pans_and_tilts(&info(&[(Some(2), "control_rw")]), 0));
+        assert!(!pans_and_tilts(&info(&[(Some(0), "control_ro")]), 0));
+        assert!(!pans_and_tilts(&bc::bc::xml::AbilityInfo::default(), 0));
     }
 }

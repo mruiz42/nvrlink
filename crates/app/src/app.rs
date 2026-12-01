@@ -3101,6 +3101,9 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         self.sync_ptz();
+        if let Some(p) = &mut self.ptz {
+            p.release_if_unseen();
+        }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         if self.settings_open {
             self.settings_page(ui);
