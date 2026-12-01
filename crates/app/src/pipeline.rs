@@ -435,6 +435,18 @@ impl PlayClock {
         }
     }
 
+    /// How far behind the clock a tile may fall before it starts again: 5 s of real
+    /// time (more video at higher speeds).
+    fn behind_limit_ms(&self) -> i64 {
+        BEHIND_MS * i64::from(self.speed)
+    }
+
+    /// About how much video passes while a playback restarts (search, start, first key
+    /// frame), so a restarting tile aims ahead of the clock rather than behind it.
+    fn startup_lead_ms(&self) -> i64 {
+        1_500 * i64::from(self.speed)
+    }
+
     /// The clock's position at `now`, once started.
     fn position_ms(&self, now: Instant) -> Option<i64> {
         let (t0, p0) = (*self.anchor.lock().unwrap())?;
@@ -446,8 +458,9 @@ impl PlayClock {
 /// Longest wait for the recorder to answer a playback search or start.
 const REPLAY_REQUEST: Duration = Duration::from_secs(10);
 
-/// A playback tile further behind the clock than this starts again at the clock's position
-/// (its recorder can't deliver fast enough, e.g. 4K at 4x).
+/// A playback tile further behind the clock than this (in real time, see
+/// `PlayClock::behind_limit_ms`) starts again near the clock's position (its recorder
+/// can't deliver fast enough, e.g. several cameras at 4x).
 const BEHIND_MS: i64 = 5_000;
 
 /// Diagnostics for playback: how much video the recorder delivers per second of wall
@@ -625,7 +638,9 @@ fn decode_loop(
                     let pos = f.pts_us.and_then(|p| positions.remove(&p));
                     if let (Some(c), Some(pos)) = (&clock, pos) {
                         let now = Instant::now();
-                        if c.position_ms(now).is_some_and(|n| n - pos > BEHIND_MS) {
+                        if c.position_ms(now)
+                            .is_some_and(|n| n - pos > c.behind_limit_ms())
+                        {
                             log::debug!(
                                 "playback {}: {} s behind, starting again at the clock",
                                 tile.name,
@@ -1180,23 +1195,36 @@ async fn stream_replay(
     // Kept across recordings: the next one starts while the decoder is still showing the
     // end of this one.
     let mut backlog = Backlog::default();
+    // The day's recordings, kept: catching up with the clock or moving to the next
+    // recording needs no new search unless the list has nothing further.
+    let mut listed: Option<(Day, Vec<bc::bc_protocol::Recording>)> = None;
     while !tile.stopped() {
-        tile.set_state("searching…");
         let day = Day::from_local(at);
         let turn = o.live.guard.replay_turn().await;
-        // Limited: a reply that never comes would hold the turn and stop every tile.
-        let recs = tokio::time::timeout(
-            REPLAY_REQUEST,
-            cam.search_recordings(
-                o.live.stream,
-                to_xml(day.start()),
-                to_xml(day.start() + 86_399),
-            ),
-        )
-        .await
-        .context("searching recordings timed out")?
-        .context("searching recordings")?;
-        lap("recordings found");
+        let known = listed
+            .as_ref()
+            .is_some_and(|(d, recs)| *d == day && recs.iter().any(|r| from_xml(&r.end) > at));
+        if !known {
+            tile.set_state("searching…");
+            // Limited: a reply that never comes would hold the turn and stop every tile.
+            let found = tokio::time::timeout(
+                REPLAY_REQUEST,
+                cam.search_recordings(
+                    o.live.stream,
+                    to_xml(day.start()),
+                    to_xml(day.start() + 86_399),
+                ),
+            )
+            .await
+            .context("searching recordings timed out")?
+            .context("searching recordings")?;
+            lap("recordings found");
+            listed = Some((day, found));
+        }
+        let recs = listed
+            .as_ref()
+            .map(|(_, r)| r.as_slice())
+            .unwrap_or_default();
         if tile.stopped() {
             return Ok(());
         }
@@ -1229,6 +1257,8 @@ async fn stream_replay(
         .context("starting playback timed out")?
         .context("starting playback")?;
         drop(turn);
+        // "Behind" from frames of the stream before this one is out of date.
+        tile.behind.store(false, Ordering::Relaxed);
         lap("playback started");
         if tile.stopped() {
             let _ = stream.shutdown().await;
@@ -1249,9 +1279,10 @@ async fn stream_replay(
             if tile.behind.swap(false, Ordering::Relaxed)
                 && let Some(ms) = o.clock.position_ms(Instant::now())
             {
-                // What is queued is out of date now.
+                // What is queued is out of date now. Start a little ahead: by the time the
+                // new stream's first frame arrives the clock has moved on.
                 backlog = Backlog::default();
-                resync = Some(ms.div_euclid(1000));
+                resync = Some((ms + o.clock.startup_lead_ms()).div_euclid(1000));
                 break;
             }
             if !backlog.feed(tx) {
