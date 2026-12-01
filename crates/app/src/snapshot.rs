@@ -94,9 +94,14 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     if !first.exists() {
         return first;
     }
-    let stem = name.trim_end_matches(".png");
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    let ext = if ext.is_empty() {
+        String::new()
+    } else {
+        format!(".{ext}")
+    };
     (2..)
-        .map(|n| dir.join(format!("{stem} ({n}).png")))
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
         .find(|p| !p.exists())
         .expect("some number is free")
 }

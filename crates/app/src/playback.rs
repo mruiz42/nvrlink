@@ -210,6 +210,11 @@ pub struct Playback {
     start_at: Option<i64>,
     /// A camera whose event was just picked: the app shows it alone (taken each frame).
     pub focus_request: Option<ChannelKey>,
+    /// Clip marks (device-local seconds): in, out.
+    marks: [Option<i64>; 2],
+    /// "Save clip" was asked for: the camera (None: the selected one) and the range
+    /// (taken by the app each frame).
+    pub clip_request: Option<(Option<ChannelKey>, i64, i64)>,
     /// Opening without a time: waiting (since when) for today's recordings to choose a
     /// start every camera has footage for. No pipelines run meanwhile.
     choosing_start: Option<Instant>,
@@ -295,6 +300,8 @@ impl Playback {
             start_at: None,
             choosing_start: None,
             focus_request: None,
+            marks: [None, None],
+            clip_request: None,
         };
         // Learn the device's clock first: it decides what "today" is.
         if let Some((_, opts)) = cams.first() {
@@ -836,6 +843,39 @@ impl Playback {
     }
 
     /// Play `item` from just before it starts, and mark it selected.
+    /// Mark the clip's start (`end` false) or end at the playhead.
+    pub fn mark(&mut self, end: bool) {
+        let pos = self.position();
+        self.marks[usize::from(end)] = Some(pos);
+        // Marks the wrong way round: the other one goes.
+        if let [Some(a), Some(b)] = self.marks
+            && b <= a
+        {
+            self.marks[usize::from(!end)] = None;
+        }
+    }
+
+    /// What "Save clip" saves: the marked range, else a minute around the playhead (a
+    /// single mark: from it to the playhead, or a minute from it).
+    pub fn clip_range(&self) -> (i64, i64) {
+        let pos = self.position();
+        match self.marks {
+            [Some(a), Some(b)] => (a, b),
+            [Some(a), None] => (a, if pos > a { pos } else { a + 60 }),
+            [None, Some(b)] => (if pos < b { pos } else { b - 60 }, b),
+            [None, None] => (pos - 30, pos + 30),
+        }
+    }
+
+    fn save_clip(&mut self) {
+        let (a, b) = self.clip_range();
+        if b - a > crate::fetch::MAX_SECS {
+            self.notice = Some("Clips are limited to an hour: mark a shorter range".into());
+            return;
+        }
+        self.clip_request = Some((None, a, b));
+    }
+
     pub fn select(&mut self, item: &Item) {
         self.seek(item.start - 2);
         self.selected = Some((item.key.clone(), item.start));
@@ -973,6 +1013,20 @@ impl Playback {
                     if selected && scroll {
                         resp.scroll_to_me(Some(egui::Align::Center));
                     }
+                    resp.context_menu(|ui| {
+                        if ui
+                            .button("Save clip")
+                            .on_hover_text("This event in HD, with 5 s either side")
+                            .clicked()
+                        {
+                            self.clip_request = Some((
+                                Some(it.key.clone()),
+                                it.start - 5,
+                                it.end.max(it.start) + 5,
+                            ));
+                            ui.close();
+                        }
+                    });
                     resp.on_hover_cursor(CursorIcon::PointingHand);
                 }
             });
@@ -1036,6 +1090,53 @@ impl Playback {
                 .clicked()
             {
                 self.step_event(rows, true);
+            }
+            ui.separator();
+            if ui
+                .button("[ In")
+                .on_hover_text("Mark where a clip starts (I)")
+                .clicked()
+            {
+                self.mark(false);
+            }
+            if ui
+                .button("Out ]")
+                .on_hover_text("Mark where a clip ends (O)")
+                .clicked()
+            {
+                self.mark(true);
+            }
+            let (a, b) = self.clip_range();
+            let marked = self.marks.iter().any(Option::is_some);
+            let tip = format!(
+                "Save {}–{} ({}) of the selected camera, in HD, to {}",
+                hms(a),
+                hms(b),
+                duration((b - a).max(1)),
+                crate::fetch::clips_dir().display()
+            );
+            if ui
+                .button(if marked {
+                    format!("Save clip ({})", duration((b - a).max(1)))
+                } else {
+                    "Save clip".to_owned()
+                })
+                .on_hover_text(if marked {
+                    tip
+                } else {
+                    format!("{tip}\nMark a start and end (I / O) to choose the range")
+                })
+                .clicked()
+            {
+                self.save_clip();
+            }
+            if marked
+                && ui
+                    .small_button("✕")
+                    .on_hover_text("Clear the marks")
+                    .clicked()
+            {
+                self.marks = [None, None];
             }
             if let Some(n) = &self.notice {
                 ui.colored_label(Color32::from_rgb(255, 200, 120), n);
@@ -1196,6 +1297,31 @@ impl Playback {
             .clicked()
             .then(|| resp.interact_pointer_pos().and_then(hit_at))
             .flatten();
+
+        // The clip marks: a band between them, a line for each.
+        let mark_x = |t: i64| x_of((t - day.start()) as f32);
+        let band = match self.marks {
+            [Some(a), Some(b)] => Some((mark_x(a), mark_x(b))),
+            _ => None,
+        };
+        if let Some((x0, x1)) = band {
+            let r = Rect::from_min_max(
+                pos2(x0.max(bar.min.x), bar.min.y + axis_h - 4.0),
+                pos2(x1.min(bar.max.x), bar.max.y),
+            );
+            if r.width() > 0.0 {
+                p.rect_filled(r, 0.0, ACCENT.gamma_multiply(0.18));
+            }
+        }
+        for t in self.marks.into_iter().flatten() {
+            let x = mark_x(t);
+            if (bar.min.x..=bar.max.x).contains(&x) {
+                p.line_segment(
+                    [pos2(x, bar.min.y + axis_h - 4.0), pos2(x, bar.max.y)],
+                    Stroke::new(1.5, ACCENT),
+                );
+            }
+        }
 
         // Playhead.
         let pos = (self.position() - day.start()) as f32;

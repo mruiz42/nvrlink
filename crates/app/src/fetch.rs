@@ -1,0 +1,601 @@
+//! Saving a stretch of recordings as an MP4: downloaded from the recorder (msg 143, many
+//! times faster than real time) and written as it arrives, without re-encoding.
+//!
+//! Times are device-local, like the timeline: seconds for ranges, ms for frame positions.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use bc::bc_protocol::{BcCamera, StreamKind};
+use bc::bcmedia::model::{BcMedia, VideoType};
+use video::{Codec, Mp4Writer};
+
+use crate::clock::{Day, from_xml, to_xml};
+use crate::pipeline::{LoginGuard, device_offset};
+
+/// Longest wait for a recorder reply (search, starting a download, its first data).
+const REQUEST: Duration = Duration::from_secs(10);
+/// A download never closes: this much quiet after data means it has sent everything.
+const QUIET: Duration = Duration::from_secs(2);
+/// Longest clip, in seconds (about 1 GB of HD).
+pub const MAX_SECS: i64 = 3600;
+
+/// How a save is going; shared with the UI.
+#[derive(Default)]
+pub struct Progress {
+    /// 0–1000.
+    permille: AtomicU32,
+    cancel: AtomicBool,
+}
+
+impl Progress {
+    pub fn fraction(&self) -> f32 {
+        self.permille.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+    fn set(&self, f: f64) {
+        self.permille
+            .store((f.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+    }
+}
+
+/// The parts of `from..=to` covered by recordings, cut at midnight (each download asks
+/// within one recording of one day). `recs` are (start, end) in local seconds.
+pub fn pieces(from: i64, to: i64, recs: &[(i64, i64)]) -> Vec<(i64, i64)> {
+    let mut out = Vec::new();
+    for &(rs, re) in recs {
+        let (mut s, e) = (rs.max(from), re.min(to));
+        while s <= e {
+            let midnight = Day::from_local(s).start() + 86_399;
+            let piece_end = e.min(midnight);
+            out.push((s, piece_end));
+            s = piece_end + 1;
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// One packet of a download, positioned.
+#[derive(Debug, PartialEq)]
+pub enum Item {
+    Video {
+        data: Vec<u8>,
+        key: bool,
+        codec: Codec,
+        pos: i64,
+    },
+    /// AAC; `near` is the latest video position (audio carries no time).
+    Audio { data: Vec<u8>, near: i64 },
+}
+
+impl Item {
+    fn pos(&self) -> i64 {
+        match self {
+            Item::Video { pos, .. } => *pos,
+            Item::Audio { near, .. } => *near,
+        }
+    }
+}
+
+/// What to do with what came in.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    /// Write these (in order).
+    Write(Vec<Item>),
+    /// Hold on: not at the start yet.
+    Wait,
+    /// Past the end.
+    Done,
+}
+
+/// Cuts a download to `from..=to` (ms). A download starts at a key frame before the asked
+/// time (the SD stream up to ~15 s before): the clip starts at the last key frame at or
+/// before `from`, so it opens on a whole picture. After [`Cutter::resume_after`] (the next
+/// piece), only frames after what was written count, from their first key frame.
+pub struct Cutter {
+    from: i64,
+    to: i64,
+    started: bool,
+    /// Not started: the frames since the latest key frame.
+    gop: Vec<Item>,
+    /// Back-fill from before `from` allowed (the first piece only).
+    back_fill: bool,
+    last: Option<i64>,
+}
+
+impl Cutter {
+    pub fn new(from_ms: i64, to_ms: i64) -> Self {
+        Self {
+            from: from_ms,
+            to: to_ms,
+            started: false,
+            gop: Vec::new(),
+            back_fill: true,
+            last: None,
+        }
+    }
+
+    /// A new download continues the clip: skip anything already written.
+    pub fn resume_after(&mut self) {
+        if let Some(last) = self.last {
+            self.from = last + 1;
+            self.started = false;
+            self.back_fill = false;
+            self.gop.clear();
+        }
+    }
+
+    pub fn push(&mut self, item: Item) -> Step {
+        let pos = item.pos();
+        if let Item::Video { pos, .. } = &item
+            && *pos > self.to
+        {
+            return Step::Done;
+        }
+        if self.started {
+            if let Item::Video { pos, .. } = &item {
+                self.last = Some(*pos);
+            }
+            return Step::Write(vec![item]);
+        }
+        match &item {
+            Item::Video { key: true, .. } => {
+                if !self.back_fill && pos < self.from {
+                    self.gop.clear();
+                    return Step::Wait;
+                }
+                self.gop.clear();
+                self.gop.push(item);
+            }
+            // Nothing before the first key frame is usable.
+            _ if self.gop.is_empty() => return Step::Wait,
+            _ => self.gop.push(item),
+        }
+        if pos >= self.from {
+            self.started = true;
+            let out = std::mem::take(&mut self.gop);
+            self.last = out
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Video { pos, .. } => Some(*pos),
+                    Item::Audio { .. } => None,
+                })
+                .max();
+            return Step::Write(out);
+        }
+        Step::Wait
+    }
+}
+
+/// Turns a download's packets into positioned items (as playback does: key frames carry
+/// Unix seconds, every frame camera microseconds).
+#[derive(Default)]
+struct Positions {
+    base: Option<(i64, u32)>,
+    last: Option<i64>,
+}
+
+impl Positions {
+    fn item(&mut self, media: BcMedia, offset: i64) -> Option<Item> {
+        let (data, key, vt, us, time) = match media {
+            BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
+            BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
+            BcMedia::Aac(a) => {
+                return self.last.map(|near| Item::Audio { data: a.data, near });
+            }
+            _ => return None,
+        };
+        if let (true, Some(t)) = (key, time) {
+            self.base = Some((i64::from(t), us));
+        }
+        let (t, us0) = self.base?;
+        let pos = (t + offset) * 1000 + i64::from(us.wrapping_sub(us0) / 1_000);
+        self.last = Some(pos);
+        let codec = match vt {
+            VideoType::H264 => Codec::H264,
+            VideoType::H265 => Codec::Hevc,
+        };
+        Some(Item::Video {
+            data,
+            key,
+            codec,
+            pos,
+        })
+    }
+}
+
+/// Writes items to the MP4, created at the first video.
+struct Out {
+    tmp: PathBuf,
+    writer: Option<Mp4Writer>,
+    codec: Option<Codec>,
+}
+
+impl Out {
+    /// Returns false when the clip can't go on (the codec changed).
+    fn write(&mut self, item: Item) -> Result<bool> {
+        match item {
+            Item::Video {
+                data,
+                key,
+                codec,
+                pos,
+            } => {
+                if self.writer.is_none() {
+                    self.writer = Some(
+                        Mp4Writer::create(&self.tmp, codec, true).context("creating the clip")?,
+                    );
+                    self.codec = Some(codec);
+                }
+                if self.codec != Some(codec) {
+                    return Ok(false);
+                }
+                if let Some(w) = &mut self.writer {
+                    w.video(&data, key, pos).context("writing the clip")?;
+                }
+            }
+            Item::Audio { data, near } => {
+                if let Some(w) = &mut self.writer {
+                    w.audio(&data, near).context("writing the clip")?;
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Download `from..=to` (local seconds) of `cam`'s channel in `stream` and save it as an
+/// MP4 at `path` (written beside it first, then renamed; removed if anything fails).
+pub async fn save_clip(
+    cam: &BcCamera,
+    guard: &LoginGuard,
+    stream: StreamKind,
+    from: i64,
+    to: i64,
+    path: &Path,
+    progress: &Progress,
+) -> Result<PathBuf> {
+    if to <= from {
+        bail!("the clip has no length");
+    }
+    if to - from > MAX_SECS {
+        bail!("clips are limited to an hour");
+    }
+    let tmp = path.with_extension("mp4.part");
+    let mut out = Out {
+        tmp: tmp.clone(),
+        writer: None,
+        codec: None,
+    };
+    let r = download_into(cam, guard, stream, from, to, progress, &mut out).await;
+    let result = match (r, out.writer.take()) {
+        (Ok(()), Some(w)) if !progress.cancelled() => {
+            w.finish().context("finishing the clip")?;
+            std::fs::rename(&tmp, path).with_context(|| format!("saving {}", path.display()))?;
+            progress.set(1.0);
+            return Ok(path.to_path_buf());
+        }
+        (Ok(()), None) if !progress.cancelled() => {
+            Err(anyhow::anyhow!("the recorder sent no video for that time"))
+        }
+        (Ok(()), _) => Err(anyhow::anyhow!("cancelled")),
+        (Err(e), _) => Err(e),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
+async fn download_into(
+    cam: &BcCamera,
+    guard: &LoginGuard,
+    stream: StreamKind,
+    from: i64,
+    to: i64,
+    progress: &Progress,
+    out: &mut Out,
+) -> Result<()> {
+    let offset = device_offset(guard, cam).await?.unwrap_or(0);
+    // The recordings of each day the range touches.
+    let mut recs = Vec::new();
+    let mut day = Day::from_local(from);
+    while day.start() <= to {
+        let _turn = guard.replay_turn().await;
+        let found = tokio::time::timeout(
+            REQUEST,
+            cam.search_recordings(stream, to_xml(day.start()), to_xml(day.start() + 86_399)),
+        )
+        .await
+        .context("searching recordings timed out")?
+        .context("searching recordings")?;
+        recs.extend(found.iter().map(|r| (from_xml(&r.start), from_xml(&r.end))));
+        day = day.add_days(1);
+    }
+    let parts = pieces(from, to, &recs);
+    if parts.is_empty() {
+        bail!("there is no recording at that time");
+    }
+    let mut cutter = Cutter::new(from * 1000, to * 1000 + 999);
+    let total = (to - from).max(1) as f64;
+    for (s, e) in parts {
+        if progress.cancelled() {
+            return Ok(());
+        }
+        cutter.resume_after();
+        let mut data = {
+            let _turn = guard.replay_turn().await;
+            // Ask a second past the end: the recorder cuts at whole seconds.
+            let (_, data) = tokio::time::timeout(
+                REQUEST,
+                cam.download_range(stream, to_xml(s), to_xml((e + 1).min(to + 1)), 0),
+            )
+            .await
+            .context("starting the download timed out")?
+            .context("starting the download")?;
+            data
+        };
+        let mut positions = Positions::default();
+        let mut got_any = false;
+        loop {
+            if progress.cancelled() {
+                let _ = data.shutdown().await;
+                return Ok(());
+            }
+            let wait = if got_any { QUIET } else { REQUEST };
+            let media = match tokio::time::timeout(wait, data.get_data()).await {
+                Err(_) | Ok(Err(_)) => break,
+                Ok(Ok(Err(e))) => {
+                    log::debug!("clip download: bad packet: {e}");
+                    continue;
+                }
+                Ok(Ok(Ok(m))) => m,
+            };
+            got_any = true;
+            let Some(item) = positions.item(media, offset) else {
+                continue;
+            };
+            match cutter.push(item) {
+                Step::Wait => {}
+                Step::Done => break,
+                Step::Write(items) => {
+                    for i in items {
+                        if let Item::Video { pos, .. } = &i {
+                            progress.set((*pos as f64 / 1000.0 - from as f64) / total);
+                        }
+                        if !out.write(i)? {
+                            let _ = data.shutdown().await;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = data.shutdown().await;
+    }
+    Ok(())
+}
+
+/// Where saved clips go: Movies/nvrlink on macOS, Videos/nvrlink elsewhere.
+pub fn clips_dir() -> PathBuf {
+    if let Some(p) = std::env::var_os("XDG_VIDEOS_DIR").map(PathBuf::from)
+        && p.is_absolute()
+    {
+        return p.join("nvrlink");
+    }
+    let home =
+        std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+    let folder = if cfg!(target_os = "macos") {
+        "Movies"
+    } else {
+        "Videos"
+    };
+    match home {
+        Some(h) if h.join(folder).is_dir() => h.join(folder).join("nvrlink"),
+        Some(h) => h.join("nvrlink"),
+        None => PathBuf::from("nvrlink"),
+    }
+}
+
+/// "Front Door 2026-12-01 06-34-58.mp4": the camera's name and the clip's local start.
+pub fn file_name(camera: &str, from: i64) -> String {
+    crate::snapshot::file_name(camera, from).replace(".png", ".mp4")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(pos: i64, key: bool) -> Item {
+        Item::Video {
+            data: vec![],
+            key,
+            codec: Codec::H264,
+            pos,
+        }
+    }
+    fn a(near: i64) -> Item {
+        Item::Audio { data: vec![], near }
+    }
+    fn positions(step: Step) -> Vec<i64> {
+        match step {
+            Step::Write(items) => items.iter().map(Item::pos).collect(),
+            other => panic!("expected writes, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pieces_follow_recordings_and_midnight() {
+        let day = crate::clock::days_from_civil(2026, 12, 1) * 86_400;
+        // Two hour-long recordings with a gap; the range spans both.
+        let recs = [(day + 3600, day + 7199), (day + 7300, day + 10_799)];
+        assert_eq!(
+            pieces(day + 7000, day + 7400, &recs),
+            [(day + 7000, day + 7199), (day + 7300, day + 7400)]
+        );
+        // Nothing recorded there.
+        assert!(pieces(day, day + 100, &recs).is_empty());
+        // A recording across midnight is cut there.
+        let night = [(day - 600, day + 600)];
+        assert_eq!(
+            pieces(day - 60, day + 60, &night),
+            [(day - 60, day - 1), (day, day + 60)]
+        );
+    }
+
+    #[test]
+    fn the_clip_opens_on_the_key_frame_before_the_start() {
+        let mut c = Cutter::new(10_000, 20_000);
+        // Before any key frame: unusable.
+        assert_eq!(c.push(v(4_000, false)), Step::Wait);
+        assert_eq!(c.push(a(4_000)), Step::Wait);
+        assert_eq!(c.push(v(5_000, true)), Step::Wait);
+        assert_eq!(c.push(v(8_000, true)), Step::Wait);
+        assert_eq!(c.push(v(9_000, false)), Step::Wait);
+        assert_eq!(c.push(a(9_000)), Step::Wait);
+        // Reaching the start writes from the latest key frame on.
+        assert_eq!(
+            positions(c.push(v(10_000, false))),
+            [8_000, 9_000, 9_000, 10_000]
+        );
+        assert_eq!(positions(c.push(v(15_000, false))), [15_000]);
+        assert_eq!(c.push(v(20_001, false)), Step::Done);
+    }
+
+    #[test]
+    fn the_next_piece_skips_what_was_written() {
+        let mut c = Cutter::new(0, 100_000);
+        assert_eq!(positions(c.push(v(0, true))), [0]);
+        assert_eq!(positions(c.push(v(1_000, false))), [1_000]);
+        c.resume_after();
+        // The next download starts a little early: those frames are dropped, and so is
+        // anything until a key frame after the last one written.
+        assert_eq!(c.push(v(500, true)), Step::Wait);
+        assert_eq!(c.push(v(1_200, false)), Step::Wait);
+        assert_eq!(positions(c.push(v(2_000, true))), [2_000]);
+    }
+
+    #[test]
+    fn progress_and_cancel() {
+        let p = Progress::default();
+        p.set(0.25);
+        assert!((p.fraction() - 0.25).abs() < 1e-3);
+        p.set(7.0);
+        assert_eq!(p.fraction(), 1.0);
+        assert!(!p.cancelled());
+        p.cancel();
+        assert!(p.cancelled());
+    }
+
+    /// A camera-like download (key frames carrying Unix seconds, all frames camera µs)
+    /// cut to a range and written: the MP4 holds the range from the key frame before it.
+    #[test]
+    fn a_download_becomes_a_clip() {
+        use bc::bcmedia::model::{BcMediaIframe, BcMediaPframe};
+        let dir = std::env::temp_dir().join(format!("nvrlink-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("in.h264");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=160x120:rate=10",
+            ])
+            .args([
+                "-frames:v",
+                "60",
+                "-c:v",
+                "libx264",
+                "-bf",
+                "0",
+                "-g",
+                "10",
+                "-f",
+                "h264",
+            ])
+            .arg(&raw)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            eprintln!("skipping: no ffmpeg CLI with libx264");
+            return;
+        }
+        let mut input = video::ff::format::input(&raw).unwrap();
+        let aus: Vec<(Vec<u8>, bool)> = input
+            .packets()
+            .map(|(_, p)| (p.data().unwrap().to_vec(), p.is_key()))
+            .collect();
+        assert_eq!(aus.len(), 60);
+        // 6 s of video from Unix 1_764_000_000; the device is an hour ahead of UTC.
+        let (unix0, offset) = (1_764_000_000i64, 3600);
+        let local0 = unix0 + offset;
+        let mut positions = Positions::default();
+        // Ask for 2.5 s – 4.5 s: written from the key frame at 2.0 s to 4.5 s.
+        let mut cutter = Cutter::new(local0 * 1000 + 2500, local0 * 1000 + 4500);
+        let out_path = dir.join("out.mp4");
+        let mut out = Out {
+            tmp: out_path.clone(),
+            writer: None,
+            codec: None,
+        };
+        let mut done = false;
+        for (i, (data, key)) in aus.into_iter().enumerate() {
+            let us = i as u32 * 100_000;
+            let media = if key {
+                BcMedia::Iframe(BcMediaIframe {
+                    video_type: VideoType::H264,
+                    microseconds: us,
+                    time: Some((unix0 + i as i64 / 10) as u32),
+                    data,
+                })
+            } else {
+                BcMedia::Pframe(BcMediaPframe {
+                    video_type: VideoType::H264,
+                    microseconds: us,
+                    data,
+                })
+            };
+            let item = positions.item(media, offset).unwrap();
+            match cutter.push(item) {
+                Step::Write(items) => {
+                    for it in items {
+                        assert!(out.write(it).unwrap());
+                    }
+                }
+                Step::Wait => {}
+                Step::Done => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        assert!(done, "stops after the end");
+        // Frames 20 (key, 2.0 s) to 45 (4.5 s).
+        assert_eq!(out.writer.take().unwrap().finish().unwrap(), 26);
+        let clip = video::ff::format::input(&out_path).unwrap();
+        let v = clip.streams().next().unwrap();
+        let secs = v.duration() as f64 * f64::from(v.time_base());
+        assert!((2.4..=2.7).contains(&secs), "{secs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clip_names() {
+        let t = crate::clock::days_from_civil(2026, 12, 1) * 86_400 + 6 * 3600 + 34 * 60 + 58;
+        assert_eq!(
+            file_name("Front Door", t),
+            "Front Door 2026-12-01 06-34-58.mp4"
+        );
+    }
+}

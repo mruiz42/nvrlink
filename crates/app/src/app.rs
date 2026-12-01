@@ -212,6 +212,8 @@ pub struct App {
     focus_frame: Option<(String, Arc<video::Frame>, Option<i64>)>,
     /// A snapshot being saved or just saved (shown in the toolbar for a while).
     snapshot: Option<SnapshotNotice>,
+    /// Clips being saved (downloads from the recorder), shown in the toolbar.
+    clips: crate::clips::Clips,
     /// Channel ids whose GPU texture holds a frame.
     has_video: HashSet<u64>,
     arrangement: Arrangement,
@@ -333,6 +335,7 @@ impl App {
             zoom_for: None,
             focus_frame: None,
             snapshot: None,
+            clips: Default::default(),
             has_video: HashSet::new(),
             arrangement: init.arrangement,
             storage_key: init.storage_key,
@@ -676,6 +679,7 @@ impl App {
         // Stop everything first, then close the connection (`disconnect` also stops
         // anything still queued for it from signing in again).
         self.stop_alert_service();
+        self.clips.cancel_all();
         self.alerts.clear();
         self.flash.clear();
         self.stop_all();
@@ -921,6 +925,33 @@ impl App {
                 self.arrangement.select(&k);
             }
         }
+    }
+
+    /// The camera a clip is saved from: `key`, else the selected camera, else the only one
+    /// on screen. Its connection details and name.
+    fn clip_target(&self, key: Option<&str>) -> Option<(LiveOpts, String)> {
+        let visible = self.visible_rows();
+        let key = key
+            .map(str::to_owned)
+            .or_else(|| self.arrangement.selected().map(str::to_owned))
+            .or_else(|| (visible.len() == 1).then(|| visible[0].0.clone()))?;
+        let ch = self.channel(&key)?;
+        match &ch.source {
+            Source::Live(o) => Some((o.clone(), ch.name.clone())),
+            _ => None,
+        }
+    }
+
+    /// Start saving a clip of `key` (None: see `clip_target`).
+    fn save_clip(&mut self, key: Option<&str>, span: crate::clips::Span) {
+        let Some((opts, name)) = self.clip_target(key) else {
+            if let Some(pb) = &mut self.playback {
+                pb.notice = Some("Select a camera to save a clip of it".into());
+            }
+            return;
+        };
+        self.clips
+            .start(self.rt.handle(), self.repaint.clone(), opts, name, span);
     }
 
     /// Save the picture of the camera shown alone, on a background thread (a 4K PNG
@@ -1191,7 +1222,33 @@ impl App {
                         ui.weak("Scroll to zoom");
                     }
                 }
+                // Live: save the last moments of the selected camera.
+                if !self.playback_on && self.clip_target(None).is_some() {
+                    ui.separator();
+                    ui.menu_button("Save clip ▾", |ui| {
+                        for (label, secs) in
+                            [("Last 30 s", 30), ("Last 2 min", 120), ("Last 5 min", 300)]
+                        {
+                            if ui
+                                .button(label)
+                                .on_hover_text(
+                                    "Download it from the recorder in HD and save it as an MP4",
+                                )
+                                .clicked()
+                            {
+                                self.save_clip(None, crate::clips::Clips::last(secs));
+                                ui.close();
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text(format!(
+                        "Save the last moments of the selected camera to {}",
+                        crate::fetch::clips_dir().display()
+                    ));
+                }
                 self.snapshot_notice(ui);
+                self.clips.notice(ui);
             }
             if self
                 .channels
@@ -1872,7 +1929,7 @@ fn fit(outer: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(outer.center(), size)
 }
 
-const ERROR_TEXT: Color32 = Color32::from_rgb(255, 140, 120);
+pub(crate) const ERROR_TEXT: Color32 = Color32::from_rgb(255, 140, 120);
 
 /// "connecting…" → "Connecting…"
 fn sentence_case(s: &str) -> String {
@@ -2071,6 +2128,19 @@ impl eframe::App for App {
             if self.arrangement.is_focused() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.arrangement.unfocus();
             }
+            // I / O mark a clip in playback.
+            if self.playback_on {
+                let (mark_in, mark_out) =
+                    ctx.input(|i| (i.key_pressed(egui::Key::I), i.key_pressed(egui::Key::O)));
+                if let Some(pb) = &mut self.playback {
+                    if mark_in {
+                        pb.mark(false);
+                    }
+                    if mark_out {
+                        pb.mark(true);
+                    }
+                }
+            }
             // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
             if self.playback_on && (up || down) {
                 let rows = self.event_rows();
@@ -2137,6 +2207,10 @@ impl eframe::App for App {
                         }
                     }
                 });
+        }
+        // "Save clip" in playback (controls or an event's menu).
+        if let Some((key, a, b)) = self.playback.as_mut().and_then(|pb| pb.clip_request.take()) {
+            self.save_clip(key.as_deref(), crate::clips::Span::Range(a, b));
         }
         // An event was picked (list, timeline, ↑/↓): show its camera alone.
         if let Some(k) = self

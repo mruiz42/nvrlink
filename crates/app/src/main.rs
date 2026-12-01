@@ -3,8 +3,10 @@
 mod alerts;
 mod app;
 mod audio;
+mod clips;
 mod clock;
 mod creds;
+mod fetch;
 mod layout;
 mod login;
 mod notify;
