@@ -850,10 +850,9 @@ pub(crate) async fn shift(guard: &LoginGuard, cam: &BcCamera) -> Result<i64> {
 
 /// The device's UTC offset from its clock (at most 10 s; a busy recorder is slow).
 ///
-/// Worked out from the wall-clock time the device shows against the real time, not from
-/// the time zone it reports: some cameras (an E1 Pro) report a zone their calendar times
-/// don't use. Both clocks are normally set by NTP; a device that is badly off still gets
-/// the zone it reports.
+/// Normally the zone it reports. Some cameras (an E1 Pro) report a zone their calendar
+/// times don't use, so a shown clock that is clearly in another zone wins (see
+/// `choose_offset`).
 async fn read_offset(cam: &BcCamera) -> Result<Option<i64>> {
     let t = tokio::time::timeout(Duration::from_secs(10), cam.get_time())
         .await
@@ -867,13 +866,27 @@ async fn read_offset(cam: &BcCamera) -> Result<Option<i64>> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let reported = i64::from(t.offset().whole_seconds());
-    let offset = offset_from_clock(shown, unix).unwrap_or(reported);
+    let offset = choose_offset(shown, unix, reported);
     if offset != reported {
         log::info!(
             "device clock: reports UTC{reported:+} s but shows UTC{offset:+} s; using the shown time"
         );
     }
     Ok(Some(offset))
+}
+
+/// Most clock drift a device's shown time may have for it to count as a time zone.
+const CLOCK_SLACK: i64 = 120;
+
+/// The device's UTC offset: the `reported` zone, unless the `shown` wall-clock time sits
+/// on another whole quarter hour from the real time `unix`, within `CLOCK_SLACK`. A
+/// device clock that has merely drifted (10 minutes, say) keeps its reported zone instead
+/// of being snapped to a wrong quarter hour.
+pub(crate) fn choose_offset(shown: i64, unix: i64, reported: i64) -> i64 {
+    match offset_from_clock(shown, unix) {
+        Some(off) if off != reported && (shown - unix - off).abs() <= CLOCK_SLACK => off,
+        _ => reported,
+    }
 }
 
 /// The UTC offset a device's shown wall-clock time `shown` (as seconds of a calendar day
@@ -1627,6 +1640,21 @@ mod tests {
         assert_eq!(offset_from_clock(unix + 19_800 + 60, unix), Some(19_800));
         // A clock days off: no zone explains it.
         assert_eq!(offset_from_clock(unix + 3 * 86_400, unix), None);
+    }
+
+    #[test]
+    fn the_reported_zone_wins_unless_the_clock_is_clearly_in_another() {
+        let unix = 1_764_633_600;
+        let pst = -8 * 3600;
+        // Shows the zone it reports.
+        assert_eq!(choose_offset(unix + pst + 20, unix, pst), pst);
+        // Reports UTC-8 but its calendar is UTC (the E1 Pro case).
+        assert_eq!(choose_offset(unix + 30, unix, pst), 0);
+        // A clock 10 minutes fast is drift, not a zone: keep the reported one.
+        assert_eq!(choose_offset(unix + pst + 600, unix, pst), pst);
+        assert_eq!(choose_offset(unix + 600, unix, pst), pst);
+        // A clock days off: the reported zone.
+        assert_eq!(choose_offset(unix + 3 * 86_400, unix, pst), pst);
     }
 
     #[test]
