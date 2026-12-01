@@ -443,6 +443,9 @@ impl PlayClock {
     }
 }
 
+/// Longest wait for the recorder to answer a playback search or start.
+const REPLAY_REQUEST: Duration = Duration::from_secs(10);
+
 /// A playback tile further behind the clock than this starts again at the clock's position
 /// (its recorder can't deliver fast enough, e.g. 4K at 4x).
 const BEHIND_MS: i64 = 5_000;
@@ -632,7 +635,15 @@ fn decode_loop(
                             catching_up = true;
                             break;
                         }
-                        if !wait_until(tile, c.due(pos, now)) {
+                        let due = c.due(pos, now);
+                        if due > now + Duration::from_secs(3) {
+                            log::debug!(
+                                "playback {}: frame {} s ahead of the clock, waiting",
+                                tile.name,
+                                (due - now).as_secs()
+                            );
+                        }
+                        if !wait_until(tile, due) {
                             return;
                         }
                     }
@@ -1022,7 +1033,10 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
             total += 1;
             match run_replay(&tile, &tx, &opts, from).await {
                 Ok(()) if tile.stopped() => return,
-                Ok(()) => return tile.set_state("no more recordings"),
+                Ok(()) => {
+                    log::debug!("playback {}: no more recordings", tile.name);
+                    return tile.set_state("no more recordings");
+                }
                 Err(e) if is_fatal(&e) => return tile.set_error(format!("{e}")),
                 Err(e) => {
                     let msg = format!("{e:#}");
@@ -1144,7 +1158,7 @@ async fn stream_replay(
     from: i64,
     t0: Instant,
 ) -> Result<()> {
-    use crate::clock::{Day, from_xml, to_xml};
+    use crate::clock::{self, Day, from_xml, to_xml};
     // Where a seek's time goes (`RUST_LOG=nvrlink::pipeline=debug`).
     let lap = |what: &str| {
         log::debug!(
@@ -1170,14 +1184,18 @@ async fn stream_replay(
         tile.set_state("searching…");
         let day = Day::from_local(at);
         let turn = o.live.guard.replay_turn().await;
-        let recs = cam
-            .search_recordings(
+        // Limited: a reply that never comes would hold the turn and stop every tile.
+        let recs = tokio::time::timeout(
+            REPLAY_REQUEST,
+            cam.search_recordings(
                 o.live.stream,
                 to_xml(day.start()),
                 to_xml(day.start() + 86_399),
-            )
-            .await
-            .context("searching recordings")?;
+            ),
+        )
+        .await
+        .context("searching recordings timed out")?
+        .context("searching recordings")?;
         lap("recordings found");
         if tile.stopped() {
             return Ok(());
@@ -1196,10 +1214,20 @@ async fn stream_replay(
         let end = from_xml(&rec.end);
         tile.status.lock().unwrap().pos = Some(start);
         tile.set_state("loading…");
-        let mut stream = cam
-            .start_replay(&rec, to_xml(start), o.speed, 0)
-            .await
-            .context("starting playback")?;
+        log::debug!(
+            "playback {}: recording {}–{}, from {}",
+            tile.name,
+            clock::hms(from_xml(&rec.start)),
+            clock::hms(end),
+            clock::hms(start)
+        );
+        let mut stream = tokio::time::timeout(
+            REPLAY_REQUEST,
+            cam.start_replay(&rec, to_xml(start), o.speed, 0),
+        )
+        .await
+        .context("starting playback timed out")?
+        .context("starting playback")?;
         drop(turn);
         lap("playback started");
         if tile.stopped() {
