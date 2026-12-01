@@ -198,6 +198,9 @@ pub struct Arrangement {
     /// the preset and page without changing them; never saved.
     #[serde(skip)]
     pub focus: Option<ChannelKey>,
+    /// The camera clicked last in the grid (outlined; its sound plays). Never saved.
+    #[serde(skip)]
+    selected: Option<ChannelKey>,
 }
 
 fn default_playback_preset() -> String {
@@ -235,7 +238,32 @@ impl Arrangement {
             playback_preset: default_playback_preset(),
             live_preset: None,
             focus: None,
+            selected: None,
         }
+    }
+
+    /// Select `key`, or clear the selection if it is already selected.
+    pub fn toggle_select(&mut self, key: &str) {
+        if self.selected.as_deref() == Some(key) {
+            self.selected = None;
+        } else {
+            self.selected = Some(key.to_owned());
+        }
+    }
+
+    pub fn deselect(&mut self) -> bool {
+        self.selected.take().is_some()
+    }
+
+    /// The selected camera: the one shown alone, else the one clicked last, if it is
+    /// still placed.
+    pub fn selected(&self) -> Option<&str> {
+        if let Some(s) = self.focused_slot() {
+            return self.slots[s].as_deref();
+        }
+        self.selected
+            .as_deref()
+            .filter(|k| self.slot_of(k).is_some())
     }
 
     /// The layout on screen: 1×1 while a camera is focused, else the chosen preset.
@@ -443,6 +471,32 @@ impl Arrangement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_follows_clicks_focus_and_removal() {
+        let k = keys(3);
+        let mut a = Arrangement::new(&k);
+        assert_eq!(a.selected(), None);
+        a.toggle_select(&k[1]);
+        assert_eq!(a.selected(), Some(k[1].as_str()));
+        // Clicking another camera moves the selection; clicking it again clears it.
+        a.toggle_select(&k[2]);
+        assert_eq!(a.selected(), Some(k[2].as_str()));
+        a.toggle_select(&k[2]);
+        assert_eq!(a.selected(), None);
+        // The camera shown alone counts as selected, and the grid selection comes back.
+        a.toggle_select(&k[1]);
+        a.focus_on(&k[0]);
+        assert_eq!(a.selected(), Some(k[0].as_str()));
+        a.unfocus();
+        assert_eq!(a.selected(), Some(k[1].as_str()));
+        // A camera taken out of the layout is no longer selected.
+        let s = a.slot_of(&k[1]).unwrap();
+        a.slots[s] = None;
+        assert_eq!(a.selected(), None);
+        assert!(a.deselect());
+        assert!(!a.deselect());
+    }
 
     #[test]
     fn playback_keeps_its_own_layout() {

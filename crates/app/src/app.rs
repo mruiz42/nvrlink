@@ -1207,6 +1207,26 @@ impl App {
                 }
             }
 
+            // A click selects the camera (its sound plays); clicking it again clears that.
+            if let Some(k) = &key
+                && !focused
+            {
+                if resp.clicked() {
+                    self.arrangement.toggle_select(k);
+                }
+                if self.arrangement.selected() == Some(k.as_str()) {
+                    // Accent outline, with a dark line inside so it shows on bright video.
+                    let p = ui.painter();
+                    p.rect_stroke(rect, 0.0, Stroke::new(3.0, ACCENT), StrokeKind::Inside);
+                    p.rect_stroke(
+                        rect.shrink(3.0),
+                        0.0,
+                        Stroke::new(1.0, Color32::from_black_alpha(140)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+
             // Dim the tile that is being dragged away.
             if dragging.as_ref().is_some_and(|d| d.from_slot == Some(slot)) {
                 ui.painter()
@@ -1739,8 +1759,13 @@ impl eframe::App for App {
                     i.key_pressed(egui::Key::ArrowDown),
                 )
             });
-            if self.arrangement.is_focused() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.arrangement.unfocus();
+            // Esc: back to the grid, or (in the grid) clear the selection.
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.arrangement.is_focused() {
+                    self.arrangement.unfocus();
+                } else {
+                    self.arrangement.deselect();
+                }
             }
             // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
             if self.playback_on && (up || down) {
