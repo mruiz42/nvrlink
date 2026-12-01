@@ -272,6 +272,30 @@ pub fn list_items(
     out
 }
 
+/// [`list_items`] over several days' events (merged per camera, so an event across
+/// midnight is one row), keeping those that end at or after `since`.
+pub fn recent_items(
+    rows: &[(ChannelKey, String)],
+    days: &[&HashMap<ChannelKey, Vec<Event>>],
+    show: &[bool; 4],
+    since: Option<i64>,
+) -> Vec<Item> {
+    let mut merged: HashMap<ChannelKey, Vec<Event>> = HashMap::new();
+    for m in days {
+        for (k, evs) in m.iter() {
+            merged
+                .entry(k.clone())
+                .or_default()
+                .extend(evs.iter().cloned());
+        }
+    }
+    let mut items = list_items(rows, &merged, show);
+    if let Some(t) = since {
+        items.retain(|i| i.end >= t);
+    }
+    items
+}
+
 /// The camera list the background queries need: key and how to connect.
 pub type Cameras = Vec<(ChannelKey, LiveOpts)>;
 
@@ -530,8 +554,23 @@ impl Playback {
         if let Some(m) = self.month {
             self.fetch_month(m, cams, rt, repaint);
         }
-        if let Some(d) = self.day {
+        for d in self.list_days() {
             self.fetch_day(d, cams, rt, repaint);
+        }
+    }
+
+    /// The device's today, once its clock is known.
+    fn today(&self) -> Option<Day> {
+        self.offset().map(|o| Day::from_local(clock::now_local(o)))
+    }
+
+    /// The days the event list covers: the selected day, and on today the day before too
+    /// (the list shows the last 24 hours, so the evening's events don't vanish at midnight).
+    fn list_days(&self) -> Vec<Day> {
+        match self.day {
+            Some(d) if Some(d) == self.today() => vec![d, d.add_days(-1)],
+            Some(d) => vec![d],
+            None => vec![],
         }
     }
 
@@ -807,14 +846,13 @@ impl Playback {
 
     /// The event list for these cameras on the selected day (see [`list_items`]).
     pub fn items(&self, rows: &[(ChannelKey, String)]) -> Vec<Item> {
-        let Some(day) = self.day else {
-            return vec![];
-        };
+        let days = self.list_days();
         let s = self.shared.lock().unwrap();
-        s.events
-            .get(&day)
-            .map(|ev| list_items(rows, ev, &self.show))
-            .unwrap_or_default()
+        let maps: Vec<_> = days.iter().filter_map(|d| s.events.get(d)).collect();
+        let since = (days.len() > 1)
+            .then(|| self.offset().map(|o| clock::now_local(o) - 86_400))
+            .flatten();
+        recent_items(rows, &maps, &self.show, since)
     }
 
     /// Restart from the current position with fresh pipelines, keeping the selected event.
@@ -842,7 +880,6 @@ impl Playback {
         }
     }
 
-    /// Play `item` from just before it starts, and mark it selected.
     /// Mark the clip's start (`end` false) or end at the playhead.
     pub fn mark(&mut self, end: bool) {
         let pos = self.position();
@@ -876,6 +913,7 @@ impl Playback {
         self.clip_request = Some((None, a, b));
     }
 
+    /// Play `item` from just before it starts, and mark it selected.
     pub fn select(&mut self, item: &Item) {
         self.seek(item.start - 2);
         self.selected = Some((item.key.clone(), item.start));
@@ -931,7 +969,9 @@ impl Playback {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.strong("Events");
-            if let Some(d) = self.day {
+            if self.list_days().len() > 1 {
+                ui.weak("last 24 hours");
+            } else if let Some(d) = self.day {
                 ui.weak(format!("{} {}", d.day, &MONTHS[d.month as usize - 1][..3]));
             }
             if self.busy() {
@@ -1527,6 +1567,39 @@ mod tests {
 
     fn rows() -> Vec<(ChannelKey, String)> {
         vec![("a".into(), "Cam A".into()), ("b".into(), "Cam B".into())]
+    }
+
+    #[test]
+    fn the_last_24_hours_span_midnight() {
+        let midnight = 1_000 * 86_400;
+        let today: HashMap<ChannelKey, Vec<Event>> = [(
+            "a".to_owned(),
+            vec![
+                // Started yesterday, ended today: the day lists split it.
+                ev(midnight, midnight + 20, Kind::Motion),
+                ev(midnight + 3600, midnight + 3610, Kind::Person),
+            ],
+        )]
+        .into();
+        let yesterday: HashMap<ChannelKey, Vec<Event>> = [(
+            "a".to_owned(),
+            vec![
+                ev(midnight - 30, midnight - 1, Kind::Motion),
+                ev(midnight - 7200, midnight - 7190, Kind::Person),
+                // More than 24 hours before "now" (01:00 today).
+                ev(midnight - 82_900, midnight - 82_890, Kind::Vehicle),
+            ],
+        )]
+        .into();
+        let show = [true; 4];
+        let now = midnight + 3600;
+        let items = recent_items(&rows(), &[&today, &yesterday], &show, Some(now - 86_400));
+        let starts: Vec<i64> = items.iter().map(|i| i.start - midnight).collect();
+        // Newest first; the motion across midnight is one row; the old vehicle is gone.
+        assert_eq!(starts, [3600, -30, -7200]);
+        assert_eq!(items[1].end, midnight + 20);
+        // A single day lists everything in it.
+        assert_eq!(recent_items(&rows(), &[&yesterday], &show, None).len(), 3);
     }
 
     #[test]
