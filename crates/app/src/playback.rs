@@ -701,7 +701,7 @@ impl Playback {
     pub fn step_event(&mut self, rows: &[(ChannelKey, String)], later: bool) {
         let items = self.items(rows); // newest first
         if items.is_empty() {
-            self.notice = Some("No events on the cameras shown".into());
+            self.notice = Some("No events on this day".into());
             return;
         }
         let target = match items.iter().position(|i| self.is_selected(i)) {
@@ -767,7 +767,7 @@ impl Playback {
         let items = self.items(rows);
         ui.weak(match items.len() {
             0 if self.busy() => "Loading events…".to_owned(),
-            0 => "No events on the cameras shown".to_owned(),
+            0 => "No events on this day".to_owned(),
             1 => "1 event · ↑/↓ to step".to_owned(),
             n => format!("{n} events · ↑/↓ to step"),
         });

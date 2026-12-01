@@ -277,12 +277,22 @@ impl Arrangement {
         if self.is_focused() {
             return 1;
         }
+        self.grid_page_count()
+    }
+
+    /// Tiles per page of the chosen layout, ignoring any focus.
+    pub fn grid_per_page(&self) -> usize {
+        preset(&self.preset).unwrap_or(&PRESETS[1]).len()
+    }
+
+    /// Pages of the chosen layout, ignoring any focus.
+    pub fn grid_page_count(&self) -> usize {
         let used = self
             .slots
             .iter()
             .rposition(Option::is_some)
             .map_or(0, |i| i + 1);
-        used.div_ceil(self.per_page()).max(1)
+        used.div_ceil(self.grid_per_page()).max(1)
     }
 
     /// Global slot index of the `i`-th tile on the current page.
@@ -322,7 +332,8 @@ impl Arrangement {
         if self.focus.is_some() && self.focused_slot().is_none() {
             self.focus = None;
         }
-        self.page = self.page.min(self.page_count() - 1);
+        // The grid's page stays valid underneath a focus too.
+        self.page = self.page.min(self.grid_page_count() - 1);
     }
 
     pub fn swap(&mut self, a: usize, b: usize) {
@@ -494,6 +505,21 @@ mod tests {
         a.remove(slot);
         assert!(!a.is_focused());
         assert_eq!(a.focus, None);
+    }
+
+    #[test]
+    fn focus_keeps_the_grid_page_underneath() {
+        let mut a = Arrangement::new(&keys(7));
+        a.enter_playback();
+        a.next_page(); // page 1 of the 2x2
+        a.focus_on("c6");
+        // Removing another camera while focused must not reset the grid's page.
+        let slot = a.slot_of("c0").unwrap();
+        a.remove(slot);
+        assert!(a.is_focused());
+        assert_eq!(a.page, 1);
+        assert_eq!(a.grid_per_page(), 4);
+        assert_eq!(a.grid_page_count(), 2);
     }
 
     #[test]

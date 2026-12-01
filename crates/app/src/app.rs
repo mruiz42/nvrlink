@@ -880,7 +880,10 @@ impl App {
                             stream,
                             ..o.clone()
                         },
-                        from: pb.playhead,
+                        // From where playback is now, not where it was last sought:
+                        // pipelines also start mid-play (leaving the single view, a
+                        // page change, an HD/SD switch).
+                        from: pb.position(),
                         speed: pb.speed,
                     })
                 }
@@ -1121,8 +1124,8 @@ impl App {
                         ui.label(&ch.name);
                         let place = match slot {
                             None => "not shown".to_owned(),
-                            Some(s) if self.arrangement.page_count() > 1 => {
-                                format!("page {}", s / self.arrangement.per_page() + 1)
+                            Some(s) if self.arrangement.grid_page_count() > 1 => {
+                                format!("page {}", s / self.arrangement.grid_per_page() + 1)
                             }
                             Some(_) => String::new(),
                         };
@@ -1686,7 +1689,11 @@ impl eframe::App for App {
                     i.key_pressed(egui::Key::ArrowDown),
                 )
             });
-            if self.arrangement.is_focused() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // Esc that closes a menu (e.g. the tile's) doesn't also leave the single view.
+            if self.arrangement.is_focused()
+                && !ctx.any_popup_open()
+                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            {
                 self.arrangement.unfocus();
             }
             // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
