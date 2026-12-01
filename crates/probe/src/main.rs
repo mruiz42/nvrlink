@@ -7,6 +7,7 @@
 mod clips;
 mod conns;
 mod dissect;
+mod ptz;
 mod replay;
 mod shared;
 
@@ -33,6 +34,8 @@ USAGE:
     nvrlink-probe clips --host <IP> [--channels 0-6] [--seconds 60]
                                                         download speed, live during a
                                                         download, two previews of one channel
+    nvrlink-probe ptz --host <IP> [--seconds 10]        list presets, nudge a pan/tilt camera
+                                                        each way and back (tenths of a second)
 
 OPTIONS:
     --host <IP>            Camera or NVR IP address (required)
@@ -75,9 +78,12 @@ fn parse_args() -> Result<Args> {
         snapshot: true,
         count: 32,
     };
-    let mut it = std::env::args()
-        .skip(1)
-        .filter(|a| !matches!(a.as_str(), "replay" | "connections" | "shared" | "clips"));
+    let mut it = std::env::args().skip(1).filter(|a| {
+        !matches!(
+            a.as_str(),
+            "replay" | "connections" | "shared" | "clips" | "ptz"
+        )
+    });
     while let Some(arg) = it.next() {
         let mut val = || it.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -322,6 +328,9 @@ async fn main() -> Result<()> {
     }
     if mode.as_deref() == Some("shared") {
         return shared::run(&a, &password()?).await;
+    }
+    if mode.as_deref() == Some("ptz") {
+        return ptz::run(&a, &password()?).await;
     }
     if mode.as_deref() == Some("clips") {
         std::fs::create_dir_all(&a.out)?;
