@@ -210,7 +210,7 @@ pub struct Playback {
     start_at: Option<i64>,
     /// A camera whose event was just picked: the app shows it alone (taken each frame).
     pub focus_request: Option<ChannelKey>,
-    /// Clip marks (device-local seconds): in, out.
+    /// Clip marks (display seconds): in, out.
     marks: [Option<i64>; 2],
     /// "Save clip" was asked for: the camera (None: the selected one) and the range
     /// (taken by the app each frame).
@@ -953,11 +953,16 @@ impl Playback {
 
     fn save_clip(&mut self) {
         let (a, b) = self.clip_range();
+        self.request_clip(None, a, b);
+    }
+
+    /// Ask the app to save `a..=b` of `key` (None: the selected camera), or say why not.
+    fn request_clip(&mut self, key: Option<ChannelKey>, a: i64, b: i64) {
         if b - a > crate::fetch::MAX_SECS {
             self.notice = Some("Clips are limited to an hour: mark a shorter range".into());
             return;
         }
-        self.clip_request = Some((None, a, b));
+        self.clip_request = Some((key, a, b));
     }
 
     /// Play `item` from just before it starts, and mark it selected.
@@ -1106,11 +1111,11 @@ impl Playback {
                             .on_hover_text("This event in HD, with 5 s either side")
                             .clicked()
                         {
-                            self.clip_request = Some((
+                            self.request_clip(
                                 Some(it.key.clone()),
                                 it.start - 5,
                                 it.end.max(it.start) + 5,
-                            ));
+                            );
                             ui.close();
                         }
                     });
@@ -1542,6 +1547,60 @@ mod tests {
         // No cameras: nothing connects.
         let pb = Playback::new(&vec![], rt.handle(), Arc::new(|| {}));
         (rt, pb)
+    }
+
+    #[test]
+    fn a_clip_over_an_hour_is_refused_with_a_notice() {
+        let (_rt, mut pb) = idle_playback();
+        // An event of an hour, plus 5 s either side.
+        pb.request_clip(Some("k".into()), 1_000 - 5, 1_000 + 3600 + 5);
+        assert!(pb.clip_request.is_none());
+        assert!(pb.notice.as_deref().is_some_and(|n| n.contains("an hour")));
+        pb.request_clip(Some("k".into()), 1_000, 1_060);
+        assert_eq!(pb.clip_request, Some((Some("k".into()), 1_000, 1_060)));
+    }
+
+    fn rec(name: &str, start: i64, end: i64) -> Recording {
+        Recording {
+            name: name.into(),
+            start: to_xml(start),
+            end: to_xml(end),
+            size: 0,
+            record_types: Vec::new(),
+            has_audio: false,
+            stream: bc::bc_protocol::StreamKind::Main,
+        }
+    }
+
+    #[test]
+    fn device_recordings_move_onto_the_display_day() {
+        // Display in UTC-8, the device's calendar in UTC: device = display + 8 h.
+        let shift = 8 * 3600;
+        let day = Day::from_local(crate::clock::days_from_civil(2026, 12, 1) * 86_400);
+        let dev = |d: u8, h: i64| crate::clock::days_from_civil(2026, 12, d) * 86_400 + h * 3600;
+        let recs = vec![
+            // Device Dec 1 03:00–04:00 = display Nov 30 19:00–20:00: not this day.
+            rec("a", dev(1, 3), dev(1, 4)),
+            // Device Dec 1 07:00–09:00 = display Nov 30 23:00 – Dec 1 01:00: across midnight.
+            rec("b", dev(1, 7), dev(1, 9)),
+            // Device Dec 2 01:00–02:00 = display Dec 1 17:00–18:00 (the device's next day).
+            rec("c", dev(2, 1), dev(2, 2)),
+            // The same recording listed by both device days' searches.
+            rec("c", dev(2, 1), dev(2, 2)),
+        ];
+        let out = to_display_recordings(recs, shift, day);
+        let got: Vec<(&str, i64, i64)> = out
+            .iter()
+            .map(|r| (r.name.as_str(), from_xml(&r.start), from_xml(&r.end)))
+            .collect();
+        let disp = |d: u8, h: i64| crate::clock::days_from_civil(2026, 12, d) * 86_400 + h * 3600;
+        assert_eq!(
+            got,
+            [
+                ("b", disp(1, -1), disp(1, 1)),
+                ("c", disp(1, 17), disp(1, 18)),
+            ]
+        );
     }
 
     #[test]
