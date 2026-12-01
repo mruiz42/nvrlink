@@ -894,8 +894,10 @@ impl Playback {
         let days = self.list_days();
         let s = self.shared.lock().unwrap();
         let maps: Vec<_> = days.iter().filter_map(|d| s.events.get(d)).collect();
+        // From `s`, not `self.offset()`: that locks `shared` again, and a second lock
+        // on the same thread never returns (this froze the window on today's list).
         let since = (days.len() > 1)
-            .then(|| self.offset().map(|o| clock::now_local(o) - 86_400))
+            .then(|| s.offset.map(|o| clock::now_local(o) - 86_400))
             .flatten();
         recent_items(rows, &maps, &self.show, since)
     }
@@ -1540,6 +1542,26 @@ mod tests {
         // No cameras: nothing connects.
         let pb = Playback::new(&vec![], rt.handle(), Arc::new(|| {}));
         (rt, pb)
+    }
+
+    #[test]
+    fn todays_event_list_does_not_lock_twice() {
+        let (_rt, mut pb) = idle_playback();
+        pb.shared.lock().unwrap().offset = Some(0);
+        pb.day = pb.today();
+        assert_eq!(pb.list_days().len(), 2, "today covers yesterday too");
+        // On another thread, so a deadlock fails the test instead of hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pb = Arc::new(pb);
+        let p = pb.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(p.items(&[]).len());
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(0),
+            "items() deadlocked"
+        );
     }
 
     #[test]
