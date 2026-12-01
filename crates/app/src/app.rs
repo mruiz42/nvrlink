@@ -1691,7 +1691,8 @@ impl eframe::App for App {
             });
             // Esc that closes a menu (e.g. the tile's) doesn't also leave the single view.
             if self.arrangement.is_focused()
-                && !ctx.any_popup_open()
+                // Remembered from the last frame: this frame's menus aren't drawn yet.
+                && !egui::Popup::is_any_open(&ctx)
                 && ctx.input(|i| i.key_pressed(egui::Key::Escape))
             {
                 self.arrangement.unfocus();

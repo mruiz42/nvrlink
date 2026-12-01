@@ -181,6 +181,8 @@ impl Preset {
 pub struct Arrangement {
     pub preset: String,
     pub slots: Vec<Option<ChannelKey>>,
+    /// Page of the chosen layout (a grid page: kept as is while a camera is focused,
+    /// so compare it with `grid_page_count`, not `page_count`).
     pub page: usize,
     /// Cameras pinned to one stream regardless of the resolution setting.
     #[serde(default)]

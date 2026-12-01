@@ -265,16 +265,18 @@ impl Playback {
         self.shared.lock().unwrap().offset
     }
 
-    /// Current playback position: what the tiles report, else extrapolated.
+    /// Current playback position: what the tiles report, else extrapolated. New
+    /// pipelines start here, so it must not run ahead of the tiles already playing.
     pub fn position(&self) -> i64 {
         if let Some(p) = self.last_pos {
             return p;
         }
-        if self.paused {
-            self.playhead
-        } else {
-            self.playhead + (self.started.elapsed().as_secs() as i64) * i64::from(self.speed)
+        // Paused, or a seek still loading: nothing has played since the playhead.
+        if self.paused || self.seeking.is_some() {
+            return self.playhead;
         }
+        let played = self.started.elapsed().as_secs_f64() * f64::from(self.speed);
+        self.playhead + played.round() as i64
     }
 
     /// Seek, unless a previous seek is still loading: then remember `t` and apply it when
@@ -305,6 +307,8 @@ impl Playback {
     pub fn settle(&mut self, video: bool) {
         if self.seeking.is_some() && (video || !self.is_seeking()) {
             self.seeking = None;
+            // Playback really starts now: extrapolate from here, not from the click.
+            self.started = Instant::now();
             if let Some(t) = self.pending_seek.take() {
                 self.seek_now(t);
             }
@@ -701,7 +705,7 @@ impl Playback {
     pub fn step_event(&mut self, rows: &[(ChannelKey, String)], later: bool) {
         let items = self.items(rows); // newest first
         if items.is_empty() {
-            self.notice = Some("No events on this day".into());
+            self.notice = Some("No events to show".into());
             return;
         }
         let target = match items.iter().position(|i| self.is_selected(i)) {
@@ -767,7 +771,7 @@ impl Playback {
         let items = self.items(rows);
         ui.weak(match items.len() {
             0 if self.busy() => "Loading events…".to_owned(),
-            0 => "No events on this day".to_owned(),
+            0 => "No events to show".to_owned(),
             1 => "1 event · ↑/↓ to step".to_owned(),
             n => format!("{n} events · ↑/↓ to step"),
         });
