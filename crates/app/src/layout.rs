@@ -283,10 +283,11 @@ impl Arrangement {
         self.focused_slot().is_some()
     }
 
-    /// Show `key` alone (if it is placed).
+    /// Show `key` alone (if it is placed). It stays selected back in the grid.
     pub fn focus_on(&mut self, key: &str) {
         if self.slot_of(key).is_some() {
             self.focus = Some(key.to_owned());
+            self.selected = Some(key.to_owned());
         }
     }
 
@@ -484,12 +485,13 @@ mod tests {
         assert_eq!(a.selected(), Some(k[2].as_str()));
         a.toggle_select(&k[2]);
         assert_eq!(a.selected(), None);
-        // The camera shown alone counts as selected, and the grid selection comes back.
+        // The camera shown alone is selected, and stays selected back in the grid.
         a.toggle_select(&k[1]);
         a.focus_on(&k[0]);
         assert_eq!(a.selected(), Some(k[0].as_str()));
         a.unfocus();
-        assert_eq!(a.selected(), Some(k[1].as_str()));
+        assert_eq!(a.selected(), Some(k[0].as_str()));
+        a.toggle_select(&k[1]);
         // A camera taken out of the layout is no longer selected.
         let s = a.slot_of(&k[1]).unwrap();
         a.slots[s] = None;

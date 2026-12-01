@@ -1208,24 +1208,36 @@ impl App {
                 }
             }
 
-            // A click selects the camera (its sound plays); clicking it again clears that.
+            // Double-click: this camera alone, or back to the grid. (Its first click has
+            // already selected the camera; the second is counted here, not as a click.)
+            if let Some(k) = &key
+                && resp.double_clicked()
+            {
+                if focused {
+                    self.arrangement.unfocus();
+                } else {
+                    self.arrangement.focus_on(k);
+                }
+            } else if let Some(k) = &key
+                && !focused
+                && resp.clicked()
+            {
+                // A click selects the camera (its sound plays); clicking it again clears that.
+                self.arrangement.toggle_select(k);
+            }
             if let Some(k) = &key
                 && !focused
+                && self.arrangement.selected() == Some(k.as_str())
             {
-                if resp.clicked() {
-                    self.arrangement.toggle_select(k);
-                }
-                if self.arrangement.selected() == Some(k.as_str()) {
-                    // Accent outline, with a dark line inside so it shows on bright video.
-                    let p = ui.painter();
-                    p.rect_stroke(rect, 0.0, Stroke::new(3.0, ACCENT), StrokeKind::Inside);
-                    p.rect_stroke(
-                        rect.shrink(3.0),
-                        0.0,
-                        Stroke::new(1.0, Color32::from_black_alpha(140)),
-                        StrokeKind::Inside,
-                    );
-                }
+                // Accent outline, with a dark line inside so it shows on bright video.
+                let p = ui.painter();
+                p.rect_stroke(rect, 0.0, Stroke::new(3.0, ACCENT), StrokeKind::Inside);
+                p.rect_stroke(
+                    rect.shrink(3.0),
+                    0.0,
+                    Stroke::new(1.0, Color32::from_black_alpha(140)),
+                    StrokeKind::Inside,
+                );
             }
 
             // Dim the tile that is being dragged away.
