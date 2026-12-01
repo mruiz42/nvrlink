@@ -204,7 +204,7 @@ pub struct App {
     heard: Option<Arc<Tile>>,
     /// Digital zoom of the camera shown alone (reset when another camera is shown).
     zoom: crate::zoom::Zoom,
-    zoom_for: Option<ChannelKey>,
+    zoom_for: Option<(ChannelKey, bool)>,
     /// The picture of the camera shown alone, for a snapshot: (camera name, frame,
     /// playback position if any).
     focus_frame: Option<(String, Arc<video::Frame>, Option<i64>)>,
@@ -671,13 +671,15 @@ impl App {
 
     /// Stop everything and show the sign-in screen, with `error` above it.
     fn end_session(&mut self, error: Option<&str>) {
-        if let Some(g) = self.guard.take() {
-            self.rt.spawn(async move { g.disconnect().await });
-        }
+        // Stop everything first, then close the connection (`disconnect` also stops
+        // anything still queued for it from signing in again).
         self.stop_alert_service();
         self.alerts.clear();
         self.flash.clear();
         self.stop_all();
+        if let Some(g) = self.guard.take() {
+            self.rt.spawn(async move { g.disconnect().await });
+        }
         self.running.clear();
         self.has_video.clear();
         if let Some(r) = self
@@ -891,7 +893,14 @@ impl App {
             old.set_audio(None);
         }
         match &want {
-            Some(t) => t.set_audio(audio.feed()),
+            Some(t) => {
+                let feed = audio.feed();
+                // No sound output: try again next frame rather than counting it heard.
+                if feed.is_none() {
+                    return;
+                }
+                t.set_audio(feed);
+            }
             None => audio.silence(),
         }
         self.heard = want;
@@ -916,11 +925,8 @@ impl App {
             return;
         };
         // The moment in the recording, else the recorder's time now.
-        let when = pos.unwrap_or_else(|| match (&self.alert_service, &self.playback) {
-            (Some(a), _) => a.now_local(),
-            (None, Some(pb)) => crate::clock::now_local(pb.offset().unwrap_or(0)),
-            _ => crate::clock::now_local(0),
-        });
+        let offset = self.guard.as_ref().map_or(0, |g| g.offset());
+        let when = pos.unwrap_or_else(|| crate::clock::now_local(offset));
         let dir = crate::snapshot::pictures_dir().join("nvrlink");
         let result = Arc::new(std::sync::Mutex::new(None));
         let out = result.clone();
@@ -2156,11 +2162,13 @@ impl eframe::App for App {
         self.sync_pipelines(&visible);
         self.sync_sound();
         // Zoom and the kept picture belong to the camera shown alone.
+        // (Live and playback pictures of the same camera are different pictures.)
         let alone = self
             .arrangement
             .is_focused()
             .then(|| self.arrangement.focus.clone())
-            .flatten();
+            .flatten()
+            .map(|k| (k, self.playback_on));
         if alone != self.zoom_for {
             self.zoom = Default::default();
             self.focus_frame = None;

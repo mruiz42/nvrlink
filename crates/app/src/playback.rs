@@ -559,7 +559,9 @@ impl Playback {
             let again = failed.is_some();
             {
                 let mut s = shared.lock().unwrap();
-                s.month_days.insert(month, days);
+                // Added to what earlier rounds found: a camera that answered then but
+                // not now keeps its days.
+                s.month_days.entry(month).or_default().extend(days);
                 s.finished(&tag, failed);
             }
             repaint();

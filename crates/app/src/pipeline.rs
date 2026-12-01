@@ -130,6 +130,12 @@ impl Tile {
     /// Show `retry` and wait for it: until its time, the user's Retry, or the tile
     /// stopping (then false).
     async fn wait_retry(&self, retry: Retry) -> bool {
+        // A click that came just after the last wait ended must not cut this one short.
+        tokio::select! {
+            biased;
+            _ = self.retry_now.notified() => {}
+            _ = std::future::ready(()) => {}
+        }
         self.status.lock().unwrap().retry = Some(retry);
         let go = loop {
             if self.stopped() {
@@ -216,6 +222,13 @@ pub struct LoginGuard {
     /// Locked while connecting, so only one sign-in happens at a time.
     conn: tokio::sync::Mutex<Option<Arc<BcCamera>>>,
     rejected: AtomicBool,
+    /// The app signed out: nothing connects again.
+    closed: AtomicBool,
+    /// A stream failed: check the connection still answers before handing it out again
+    /// (a network drop can leave a socket half-open, never reported as closed).
+    suspect: AtomicBool,
+    /// The device's UTC offset in seconds (read at sign-in), for local times.
+    offset: std::sync::atomic::AtomicI64,
     /// Accept devices that don't agree to AES (`--allow-unencrypted`).
     pub allow_weak: bool,
 }
@@ -225,6 +238,9 @@ impl LoginGuard {
         Arc::new(Self {
             conn: tokio::sync::Mutex::new(None),
             rejected: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            suspect: AtomicBool::new(false),
+            offset: std::sync::atomic::AtomicI64::new(0),
             allow_weak,
         })
     }
@@ -232,14 +248,36 @@ impl LoginGuard {
     pub fn rejected(&self) -> bool {
         self.rejected.load(Ordering::Relaxed)
     }
-    /// Sign out and close the session's connection (signing out of the app).
+    /// The device's UTC offset in seconds (0 until known).
+    pub fn offset(&self) -> i64 {
+        self.offset.load(Ordering::Relaxed)
+    }
+    /// Something on the connection failed: verify it before it is used again.
+    pub fn suspect(&self) {
+        self.suspect.store(true, Ordering::Relaxed);
+    }
+    /// Sign out and close the session's connection (signing out of the app). Nothing
+    /// connects through this guard afterwards.
     pub async fn disconnect(&self) {
+        self.closed.store(true, Ordering::Relaxed);
         if let Some(cam) = self.conn.lock().await.take() {
             let _ = tokio::time::timeout(Duration::from_secs(2), cam.logout()).await;
             let _ = cam.shutdown().await;
         }
     }
 }
+
+/// Error marker: the app signed out (nothing should retry).
+#[derive(Debug)]
+pub struct SignedOut;
+
+impl std::fmt::Display for SignedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("signed out")
+    }
+}
+
+impl std::error::Error for SignedOut {}
 
 /// Error marker: the device rejected the user name or password.
 #[derive(Debug)]
@@ -270,7 +308,9 @@ impl std::error::Error for Unencrypted {}
 
 /// Whether `e` means "stop trying": the password was rejected or encryption refused.
 pub fn is_fatal(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<Rejected>().is_some() || e.downcast_ref::<Unencrypted>().is_some()
+    e.downcast_ref::<Rejected>().is_some()
+        || e.downcast_ref::<Unencrypted>().is_some()
+        || e.downcast_ref::<SignedOut>().is_some()
 }
 
 /// Playback of recordings from `from` (device-local seconds, see `clock`).
@@ -650,11 +690,31 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     if o.guard.rejected() {
         return Err(Rejected.into());
     }
+    if o.guard.closed.load(Ordering::Relaxed) {
+        return Err(SignedOut.into());
+    }
+    // After a failure, a connection that no longer answers is replaced.
+    if o.guard.suspect.swap(false, Ordering::Relaxed)
+        && let Some(cam) = conn.as_ref().filter(|c| !c.is_closed())
+        && !matches!(
+            tokio::time::timeout(Duration::from_secs(5), cam.version()).await,
+            Ok(Ok(_))
+        )
+    {
+        log::info!("the recorder connection stopped answering; connecting again");
+        let _ = cam.shutdown().await;
+        *conn = None;
+    }
     if let Some(cam) = conn.as_ref().filter(|c| !c.is_closed()) {
         return Ok(cam.for_channel(o.channel).await);
     }
     *conn = None;
     let cam = sign_in(o).await?;
+    if let Ok(Some(t)) = cam.get_time().await {
+        o.guard
+            .offset
+            .store(i64::from(t.offset().whole_seconds()), Ordering::Relaxed);
+    }
     let view = cam.for_channel(o.channel).await;
     *conn = Some(Arc::new(cam));
     Ok(view)
@@ -715,6 +775,7 @@ async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
                     failures = 0;
                 }
                 tile.set_error("stream ended");
+                opts.guard.suspect();
                 backoff
             }
             Err(e) if is_fatal(&e) => {
@@ -733,6 +794,7 @@ async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
                     continue;
                 }
                 tile.set_error(msg);
+                opts.guard.suspect();
                 backoff
             }
         };
@@ -851,9 +913,12 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
     const ATTEMPTS: u32 = 5;
     let started = Instant::now();
     let mut from = opts.from;
+    // Attempts so far, across rounds (shown on the tile).
+    let mut total = 0;
     loop {
         let mut backoff = Duration::from_secs(1);
         for attempt in 1..=ATTEMPTS {
+            total += 1;
             match run_replay(&tile, &tx, &opts, from).await {
                 Ok(()) if tile.stopped() => return,
                 Ok(()) => return tile.set_state("no more recordings"),
@@ -863,16 +928,17 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
                     if msg.contains("400") || msg.contains("End of Stream") {
                         return tile.set_state("no camera on this channel");
                     }
-                    log::debug!("playback {}: {msg}; attempt {attempt} failed", tile.name);
+                    log::debug!("playback {}: {msg}; attempt {total} failed", tile.name);
                     tile.set_error(msg);
+                    opts.live.guard.suspect();
                     let retry = Retry {
                         at: (attempt < ATTEMPTS).then(|| Instant::now() + backoff),
-                        attempt: attempt + 1,
+                        attempt: total + 1,
                     };
                     if !tile.wait_retry(retry).await {
                         return;
                     }
-                    tile.set_state(connecting(attempt + 1));
+                    tile.set_state(connecting(total + 1));
                     backoff = (backoff * 2).min(Duration::from_secs(8));
                     // Resume where the other tiles are by now.
                     from = opts.from + started.elapsed().as_secs() as i64 * i64::from(opts.speed);
@@ -884,49 +950,20 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
 
 /// Playback audio: queued behind the video frames before it, so the decode thread passes
 /// it on as their time comes. Only at 1× and only for the camera being heard.
-async fn replay_audio(
-    tile: &Tile,
-    tx: &SyncSender<Au>,
-    speed: u32,
-    codec: AudioCodec,
-    data: Vec<u8>,
-) {
+fn replay_audio(tile: &Tile, tx: &SyncSender<Au>, speed: u32, codec: AudioCodec, data: Vec<u8>) {
     tile.has_audio.store(true, Ordering::Relaxed);
     if speed != 1 || !tile.audible() {
         return;
     }
-    send_paced(
-        tile,
-        tx,
-        Au {
-            data,
-            key: false,
-            codec: None,
-            pts_us: None,
-            pos: None,
-            audio: Some(codec),
-        },
-    )
-    .await;
-}
-
-/// Send an access unit, waiting (rather than dropping) when the decoder's queue is full:
-/// every frame of a recording should be shown. The queue is deep (see `spawn`), so this
-/// rarely waits; when it does, the shared connection waits too.
-async fn send_paced(tile: &Tile, tx: &SyncSender<Au>, mut au: Au) -> bool {
-    loop {
-        match tx.try_send(au) {
-            Ok(()) => return true,
-            Err(TrySendError::Full(back)) => {
-                if tile.stopped() {
-                    return false;
-                }
-                au = back;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            Err(TrySendError::Disconnected(_)) => return false,
-        }
-    }
+    // Like video, never wait: a full queue drops the sound.
+    let _ = tx.try_send(Au {
+        data,
+        key: false,
+        codec: None,
+        pts_us: None,
+        pos: None,
+        audio: Some(codec),
+    });
 }
 
 async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64) -> Result<()> {
@@ -1010,6 +1047,7 @@ async fn stream_replay(
         }
         tile.set_state("waiting for video…");
         let mut got_video = false;
+        let mut need_key = false;
         let mut rate = DeliveryRate::new();
         // (Unix seconds, µs counter) of the last key frame, to place P-frames in time.
         let mut base: Option<(i64, u32)> = None;
@@ -1033,11 +1071,11 @@ async fn stream_replay(
                 BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
                 BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
                 BcMedia::Aac(a) => {
-                    replay_audio(tile, tx, o.speed, AudioCodec::Aac, a.data).await;
+                    replay_audio(tile, tx, o.speed, AudioCodec::Aac, a.data);
                     continue;
                 }
                 BcMedia::Adpcm(a) => {
-                    replay_audio(tile, tx, o.speed, AudioCodec::Adpcm, a.data).await;
+                    replay_audio(tile, tx, o.speed, AudioCodec::Adpcm, a.data);
                     continue;
                 }
                 _ => continue,
@@ -1073,9 +1111,25 @@ async fn stream_replay(
                 });
                 tile.set_state("playing");
             }
-            if !send_paced(tile, tx, au).await {
-                let _ = stream.shutdown().await;
-                return Ok(());
+            // Never wait for the decoder: this reader shares the connection with every
+            // other stream. The queue is deep, so it is only full when decoding can't
+            // keep up; then skip to the next key frame, as live view does.
+            if need_key && !au.key {
+                continue;
+            }
+            match tx.try_send(au) {
+                Ok(()) => need_key = false,
+                Err(TrySendError::Full(_)) => {
+                    log::debug!(
+                        "playback {}: decoder behind, skipping to a key frame",
+                        tile.name
+                    );
+                    need_key = true;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    let _ = stream.shutdown().await;
+                    return Ok(());
+                }
             }
         }
         let _ = stream.shutdown().await;
@@ -1161,6 +1215,20 @@ mod tests {
             .err()
             .expect("must fail");
         assert!(e.downcast_ref::<Rejected>().is_some());
+        assert!(is_fatal(&e));
+    }
+
+    #[tokio::test]
+    async fn nothing_connects_after_signing_out() {
+        let guard = LoginGuard::new(false);
+        guard.disconnect().await;
+        let e = tokio::time::timeout(Duration::from_secs(1), connect(&opts(guard)))
+            .await
+            .expect("must not try the network")
+            .err()
+            .expect("must fail");
+        assert!(e.downcast_ref::<SignedOut>().is_some());
+        // Pipelines stop instead of retrying.
         assert!(is_fatal(&e));
     }
 
