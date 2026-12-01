@@ -546,8 +546,14 @@ impl Playback {
             let mut days = BTreeSet::new();
             let mut failed = None;
             for (_, opts) in &cams {
-                match retrying(opts, |cam| async move {
-                    Ok(cam.record_days(start, to_xml(last)).await?)
+                let guard = opts.guard.clone();
+                match retrying(opts, |cam| {
+                    let guard = guard.clone();
+                    async move {
+                        // Searches take turns with playback set-ups on the connection.
+                        let _turn = guard.replay_turn().await;
+                        Ok(cam.record_days(start, to_xml(last)).await?)
+                    }
                 })
                 .await
                 {
@@ -592,11 +598,17 @@ impl Playback {
             let mut failed = None;
             for (key, opts) in &cams {
                 let stream = opts.stream;
-                let found = retrying(opts, |cam| async move {
-                    let recs = cam.search_recordings(stream, from, to).await?;
-                    // Events are extra: a failed event search still shows the footage.
-                    let alarms = cam.search_alarms(from, to).await.ok();
-                    Ok((recs, alarms))
+                let guard = opts.guard.clone();
+                let found = retrying(opts, |cam| {
+                    let guard = guard.clone();
+                    async move {
+                        // Searches take turns with playback set-ups on the connection.
+                        let _turn = guard.replay_turn().await;
+                        let recs = cam.search_recordings(stream, from, to).await?;
+                        // Events are extra: a failed event search still shows the footage.
+                        let alarms = cam.search_alarms(from, to).await.ok();
+                        Ok((recs, alarms))
+                    }
                 })
                 .await;
                 let (recs, alarms) = match found {

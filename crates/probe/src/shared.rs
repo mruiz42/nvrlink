@@ -126,7 +126,7 @@ pub async fn run(a: &Args, password: &str) -> Result<()> {
 
     let mut views = Vec::new();
     for &ch in &chans {
-        views.push((ch, cam.for_channel(ch).await));
+        views.push((ch, std::sync::Arc::new(cam.for_channel(ch).await)));
     }
 
     // Each preview request carries a handle; the library's default is the same for every
@@ -192,7 +192,7 @@ pub async fn run(a: &Args, password: &str) -> Result<()> {
             .await
         {
             Ok(recs) => match recs.last() {
-                Some(rec) => plan.push((*ch, v, rec.clone())),
+                Some(rec) => plan.push((*ch, v.clone(), rec.clone())),
                 None => println!("  ✘ channel {ch}: no recordings today"),
             },
             Err(e) => println!("  ✘ channel {ch}: search failed: {e}"),
@@ -232,6 +232,38 @@ pub async fn run(a: &Args, password: &str) -> Result<()> {
         println!("  → {good} of {} started at the asked time", plan.len());
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
+
+    // As the app did: every playback set up at the same moment. If only some start, the
+    // recorder keeps set-up state per connection and set-ups must take turns.
+    println!(
+        "Playback of {} channels, all set up at the same moment, 10 s:",
+        plan.len()
+    );
+    let mut tasks = Vec::new();
+    for (ch, v, rec) in &plan {
+        let (ch, v, rec) = (*ch, v.clone(), rec.clone());
+        tasks.push((
+            ch,
+            tokio::spawn(async move {
+                let from = plus(rec.start, 60).min(rec.end);
+                match v.start_replay(&rec, from, 1, 0).await {
+                    Ok(s) => Ok(count(s, 10).await),
+                    Err(e) => Err(e.to_string()),
+                }
+            }),
+        ));
+    }
+    let mut good = 0;
+    for (ch, task) in tasks {
+        match task.await? {
+            Ok(c) => {
+                good += usize::from(c.video > 0);
+                report(&format!("channel {ch}"), &c, 10);
+            }
+            Err(e) => println!("  ✘ channel {ch}: playback failed: {e}"),
+        }
+    }
+    println!("  → {good} of {} sent video", plan.len());
 
     let _ = tokio::time::timeout(Duration::from_secs(2), cam.logout()).await;
     Ok(())

@@ -227,6 +227,10 @@ pub struct LoginGuard {
     /// A stream failed: check the connection still answers before handing it out again
     /// (a network drop can leave a socket half-open, never reported as closed).
     suspect: AtomicBool,
+    /// Held while setting up a playback (search, then seek / open / play): the recorder
+    /// keeps that state per connection, so set-ups interleaved on the shared connection
+    /// leave only one playback working.
+    replay_turn: tokio::sync::Mutex<()>,
     /// The device's UTC offset in seconds (read at sign-in; `i64::MIN` until then).
     offset: std::sync::atomic::AtomicI64,
     /// Accept devices that don't agree to AES (`--allow-unencrypted`).
@@ -240,6 +244,7 @@ impl LoginGuard {
             rejected: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             suspect: AtomicBool::new(false),
+            replay_turn: tokio::sync::Mutex::new(()),
             offset: std::sync::atomic::AtomicI64::new(i64::MIN),
             allow_weak,
         })
@@ -251,6 +256,11 @@ impl LoginGuard {
     /// The device's UTC offset in seconds, once read.
     pub fn offset(&self) -> Option<i64> {
         Some(self.offset.load(Ordering::Relaxed)).filter(|&o| o != i64::MIN)
+    }
+    /// Take the session's turn to set up a playback or search recordings (see
+    /// `replay_turn`).
+    pub async fn replay_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.replay_turn.lock().await
     }
     /// Something on the connection failed: verify it before it is used again.
     pub fn suspect(&self) {
@@ -1133,6 +1143,7 @@ async fn stream_replay(
     while !tile.stopped() {
         tile.set_state("searching…");
         let day = Day::from_local(at);
+        let turn = o.live.guard.replay_turn().await;
         let recs = cam
             .search_recordings(
                 o.live.stream,
@@ -1163,6 +1174,7 @@ async fn stream_replay(
             .start_replay(&rec, to_xml(start), o.speed, 0)
             .await
             .context("starting playback")?;
+        drop(turn);
         lap("playback started");
         if tile.stopped() {
             let _ = stream.shutdown().await;
