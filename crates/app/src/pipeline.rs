@@ -689,11 +689,20 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     }
     // After a failure, check the connection still works before handing it out again. The
     // check runs outside the lock, so other callers aren't held up while it waits.
-    if o.guard.suspect.swap(false, Ordering::Relaxed) {
+    if o.guard.closed.load(Ordering::Relaxed) {
+        return Err(SignedOut.into());
+    }
+    // (Others arriving meanwhile check too, rather than take a connection that may be
+    // dead; the flag clears once a check passes.)
+    if o.guard.suspect.load(Ordering::Relaxed) {
         let cam = o.guard.conn.lock().await.clone();
-        if let Some(cam) = cam.filter(|c| !c.is_closed())
-            && !answers(&cam).await
-        {
+        let alive = match &cam {
+            Some(c) if !c.is_closed() => answers(c).await,
+            _ => false,
+        };
+        if alive {
+            o.guard.suspect.store(false, Ordering::Relaxed);
+        } else if let Some(cam) = cam {
             log::info!("the recorder connection stopped working; connecting again");
             let mut conn = o.guard.conn.lock().await;
             // Unless someone replaced it meanwhile.
@@ -716,18 +725,21 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     }
     *conn = None;
     let cam = sign_in(o).await?;
-    // A new sign-in reads the clock again (it may have changed, e.g. for DST).
-    o.guard.offset.store(i64::MIN, Ordering::Relaxed);
-    let _ = device_offset(&o.guard, &cam).await;
+    // A new sign-in reads the clock again (it may have changed, e.g. for DST), keeping
+    // the last known one if that fails.
+    if let Ok(Some(off)) = read_offset(&cam).await {
+        o.guard.offset.store(off, Ordering::Relaxed);
+    }
     let view = cam.for_channel(o.channel).await;
     *conn = Some(Arc::new(cam));
     Ok(view)
 }
 
-/// Whether the connection still works: any reply within 5 s, even an error one, shows it
-/// does; no reply, or an error saying the socket is gone, shows it doesn't.
+/// Whether the connection still works: any reply within 8 s (a busy recorder can be
+/// slow), even an error one, shows it does; no reply, or an error saying the socket is
+/// gone, shows it doesn't.
 async fn answers(cam: &BcCamera) -> bool {
-    match tokio::time::timeout(Duration::from_secs(5), cam.version()).await {
+    match tokio::time::timeout(Duration::from_secs(8), cam.version()).await {
         Err(_) => false,
         Ok(Ok(_)) => true,
         Ok(Err(e)) => !transport_gone(&e),
@@ -753,19 +765,24 @@ fn transport_gone(e: &bc::Error) -> bool {
 }
 
 /// The recorder's UTC offset in seconds: as the session knows it, else read from `cam`
-/// (at most 3 s) and kept for everyone. `None` when the device doesn't say.
+/// and kept for everyone. `None` when the device doesn't say.
 pub(crate) async fn device_offset(guard: &LoginGuard, cam: &BcCamera) -> Result<Option<i64>> {
     if let Some(o) = guard.offset() {
         return Ok(Some(o));
     }
-    let t = tokio::time::timeout(Duration::from_secs(3), cam.get_time())
-        .await
-        .context("the recorder didn't tell its time")??;
-    let o = t.map(|t| i64::from(t.offset().whole_seconds()));
+    let o = read_offset(cam).await?;
     if let Some(o) = o {
         guard.offset.store(o, Ordering::Relaxed);
     }
     Ok(o)
+}
+
+/// The device's UTC offset from its clock (at most 10 s; a busy recorder is slow).
+async fn read_offset(cam: &BcCamera) -> Result<Option<i64>> {
+    let t = tokio::time::timeout(Duration::from_secs(10), cam.get_time())
+        .await
+        .context("the recorder didn't tell its time")??;
+    Ok(t.map(|t| i64::from(t.offset().whole_seconds())))
 }
 
 /// A new connection to the recorder, signed in.
@@ -996,9 +1013,10 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
     }
 }
 
-/// Most playback data held back for the decoder per tile (about a minute of an HD
-/// stream): bounds memory however far ahead the recorder sends.
-const BACKLOG_BYTES: usize = 64 << 20;
+/// Most playback data held back for the decoder per tile. The recorder sends at about the
+/// playback speed, in bursts of a few seconds, so this is a safety limit on memory, not
+/// a working size (the debug log says when it is reached).
+const BACKLOG_BYTES: usize = 32 << 20;
 
 /// A playback tile's frames received but not yet taken by the decoder. The reader never
 /// waits for the decoder (it shares the connection with every other stream), so bursts
@@ -1104,13 +1122,14 @@ async fn stream_replay(
         return Ok(());
     }
     // Frames carry Unix times; the NVR's search and play messages use its local time.
-    let offset = device_offset(&o.live.guard, cam)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+    // Without it the search would ask for the wrong hours: fail and retry instead. (A
+    // device that has no clock setting at all works in UTC.)
+    let offset = device_offset(&o.live.guard, cam).await?.unwrap_or(0);
     let mut at = from;
     let mut empty_days = 0;
+    // Kept across recordings: the next one starts while the decoder is still showing the
+    // end of this one.
+    let mut backlog = Backlog::default();
     while !tile.stopped() {
         tile.set_state("searching…");
         let day = Day::from_local(at);
@@ -1151,7 +1170,6 @@ async fn stream_replay(
         }
         tile.set_state("waiting for video…");
         let mut got_video = false;
-        let mut backlog = Backlog::default();
         let mut rate = DeliveryRate::new();
         // (Unix seconds, µs counter) of the last key frame, to place P-frames in time.
         let mut base: Option<(i64, u32)> = None;
@@ -1233,16 +1251,16 @@ async fn stream_replay(
             }
         }
         let _ = stream.shutdown().await;
-        // The recording's stream is closed, so waiting here holds up nothing else: let the
-        // decoder show the rest before the next recording starts.
-        while !backlog.is_empty() && !tile.stopped() {
-            if !backlog.feed(tx) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         // Continue with whatever comes after this recording.
         at = end.max(at + 1);
+    }
+    // No more recordings: let the decoder show what is left (no stream is open now, so
+    // waiting holds up nothing else).
+    while !backlog.is_empty() && !tile.stopped() {
+        if !backlog.feed(tx) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     Ok(())
 }

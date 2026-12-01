@@ -428,10 +428,9 @@ impl Task {
     /// One connection's worth of following alerts. `Ok` only when stopped.
     async fn session(&self, state: &mut State) -> anyhow::Result<()> {
         let cam = pipeline::connect(&self.opts).await?;
+        // Without the clock, alert times would be off: fail and retry the session.
         state.offset = pipeline::device_offset(&self.opts.guard, &cam)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .unwrap_or(0);
         let offset = state.offset;
         self.offset.store(offset, Ordering::Relaxed);
