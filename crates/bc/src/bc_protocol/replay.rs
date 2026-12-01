@@ -140,11 +140,23 @@ fn recording_from(f: FileInfo) -> Option<Recording> {
 
 /// A sequence tag for a playback session (any value distinct per session works).
 fn new_seq() -> u32 {
+	use std::sync::atomic::{AtomicU32, Ordering};
 	use std::time::{SystemTime, UNIX_EPOCH};
+	// nvrlink patch: time-based like the official app, but never the same twice (several
+	// playbacks often start in the same millisecond on one shared connection).
+	static LAST: AtomicU32 = AtomicU32::new(0);
 	let t = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.unwrap_or_default();
-	(t.as_secs() as u32).wrapping_mul(1000).wrapping_add(t.subsec_millis()) & 0x7fff_ffff
+	let now = (t.as_secs() as u32).wrapping_mul(1000).wrapping_add(t.subsec_millis()) & 0x7fff_ffff;
+	let mut prev = LAST.load(Ordering::Relaxed);
+	loop {
+		let next = if now > prev { now } else { (prev + 1) & 0x7fff_ffff };
+		match LAST.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+			Ok(_) => return next,
+			Err(p) => prev = p,
+		}
+	}
 }
 
 impl BcCamera {
@@ -383,7 +395,22 @@ impl BcCamera {
 		recording: &Recording,
 		from: XmlTime,
 		speed: u32,
+		buffer_size: usize,
+	) -> Result<StreamData> {
+		self.start_replay_seeking(recording, from, speed, buffer_size, self.channel_id)
+			.await
+	}
+
+	/// [`BcCamera::start_replay`] with the channel named in its seek message (nvrlink
+	/// patch). The library used to send 0 whatever the channel, which only works while each
+	/// channel has a connection of its own; kept selectable for the probe.
+	pub async fn start_replay_seeking(
+		&self,
+		recording: &Recording,
+		from: XmlTime,
+		speed: u32,
 		mut buffer_size: usize,
+		seek_channel: u8,
 	) -> Result<StreamData> {
 		if buffer_size == 0 {
 			buffer_size = 100;
@@ -399,7 +426,7 @@ impl BcCamera {
 			BcXml {
 				replay_seek: Some(ReplaySeek {
 					version: xml_ver(),
-					channel_id: 0,
+					channel_id: seek_channel,
 					seq: new_seq(),
 					seek_time: from,
 				}),

@@ -65,6 +65,8 @@ struct DragChannel {
 
 enum Action {
     Pin(ChannelKey, Option<Pin>),
+    /// Show this camera alone, or back to the grid if one is shown alone.
+    ToggleAlone(ChannelKey),
     Swap(usize, usize),
     Place(ChannelKey, usize),
     Remove(usize),
@@ -1425,13 +1427,13 @@ impl App {
 
             // Double-click: this camera alone, or back to the grid. (Its first click has
             // already selected the camera; the second is counted here, not as a click.)
+            // Applied after the loop: changing the layout now would make the remaining
+            // tiles of this loop map to the same camera and toggle it straight back.
             if let Some(k) = &key
                 && resp.double_clicked()
             {
-                if focused {
-                    self.arrangement.unfocus();
-                } else {
-                    self.arrangement.focus_on(k);
+                if !actions.iter().any(|a| matches!(a, Action::ToggleAlone(_))) {
+                    actions.push(Action::ToggleAlone(k.clone()));
                 }
             } else if let Some(k) = &key
                 && !focused
@@ -2149,6 +2151,13 @@ impl eframe::App for App {
         for a in actions {
             match a {
                 Action::Swap(a, b) => self.arrangement.swap(a, b),
+                Action::ToggleAlone(k) => {
+                    if self.arrangement.is_focused() {
+                        self.arrangement.unfocus();
+                    } else {
+                        self.arrangement.focus_on(&k);
+                    }
+                }
                 Action::Place(k, s) => self.arrangement.place(&k, s),
                 Action::Remove(s) => self.arrangement.remove(s),
                 Action::Pin(k, Some(p)) => {

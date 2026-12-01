@@ -47,6 +47,8 @@ impl Notifier {
     pub fn notify(&self, title: String, body: String) {
         let health = self.health.clone();
         std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            mac_application();
             let r = notify_rust::Notification::new()
                 .appname("nvrlink")
                 .summary(&title)
@@ -70,6 +72,28 @@ impl Notifier {
     pub fn chime(&mut self, volume: f32) {
         self.audio.chime(volume);
     }
+}
+
+/// macOS: say which application the notifications come from, once, before the first.
+/// Left unset, the notification library looks up an app called "use_default" through
+/// AppleScript, and macOS asks the user "Where is use_default?".
+#[cfg(target_os = "macos")]
+fn mac_application() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // Inside nvrlink.app its own identifier (see ci/package.sh); run from a terminal,
+        // the Terminal's, which every Mac has.
+        let in_bundle = std::env::current_exe()
+            .is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"));
+        let id = if in_bundle {
+            "io.github.mruiz42.nvrlink"
+        } else {
+            "com.apple.Terminal"
+        };
+        if let Err(e) = notify_rust::set_application(id) {
+            log::warn!("notifications: could not set the application ({id}): {e}");
+        }
+    });
 }
 
 pub const CHIME_RATE: u32 = 44_100;
