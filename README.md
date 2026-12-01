@@ -26,7 +26,12 @@ little CPU.
 - **Pages** when you have more cameras than tiles.
 - **Only what's on screen streams**, so flipping pages doesn't overload the recorder.
 - **Remembers your layout** for each NVR.
-- **Reconnects automatically**, and recognises empty NVR channels.
+- **One connection per recorder** for every camera, playback and alerts (recorders only
+  accept a few in total).
+- **Reconnects automatically**, with a countdown and Retry button, and recognises empty
+  NVR channels.
+- **Sound** from the selected camera, live and in playback.
+- **Single-camera view** with digital zoom and full-resolution snapshots.
 - **Playback of recordings:** a calendar, a timeline per camera, every camera playing in
   sync, speeds up to 8×.
 - **Motion and AI events** (person, vehicle, animal, motion) on the timeline and in a
@@ -102,6 +107,11 @@ time.
 - Drop a tile on the sidebar, or right-click it, to remove it from the grid.
 - Right-click a tile to pin it to HD or SD.
 - **←** / **→** change page.
+- Click a tile to select it. **🔈** in the toolbar turns sound on for the selected camera,
+  with a volume slider next to it.
+- Double-click a tile to watch that camera alone. There, scroll (or pinch) to zoom, drag
+  to move around, and **Snapshot** saves the picture to `Pictures/nvrlink`. Double-click
+  again or press Esc to go back.
 
 **Playback:** press **⟲ Playback** in the toolbar.
 - Pick a day in the calendar (days with footage are marked). Every camera on screen
@@ -207,11 +217,9 @@ cargo run -p nvrlink -- --file probe-out/Camera_1.h264 --file probe-out/Camera_2
 
 ## Roadmap
 
-- **0.4.0:** live and playback audio
-- **Later:**
-  - single-camera view with PTZ, digital zoom and snapshots
-  - clip export
-  - two-way talk
+- **0.5.0:** cache event clips locally for instant playback, and clip export
+- **0.6.0:** label motion events on cameras without AI detection
+- **Later:** PTZ controls, two-way talk
 
 ## License
 

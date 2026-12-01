@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.4.0 (unreleased)
+
+Sound, a proper single-camera view, and connections that hold up.
+
+### Sound
+- **Hear a camera:** the 🔈 button in the toolbar turns sound on, with a volume slider.
+  You hear the selected camera; a speaker on its tile shows which one. Both are
+  remembered.
+- In playback, sound keeps pace with the picture at 1× and is muted at other speeds.
+- The alert chime plays through the same output, so it mixes with camera sound.
+
+### Watching one camera
+- **Click a tile to select it** (an outline marks it). It stays selected until you click
+  another one.
+- **Double-click a tile** to watch that camera alone; double-click again, Esc or
+  ‹ Back to grid to return.
+- **Digital zoom** there: scroll or pinch to zoom up to 8×, drag to move around, Reset to
+  see the whole picture.
+- **Snapshot** saves the current picture at full resolution to `Pictures/nvrlink`, named
+  after the camera and the time.
+
+### Connections
+- **One connection per recorder.** Recorders accept only a few connections in total
+  (7 on the test NVR, counting every app and device); nvrlink used one per tile, so
+  tiles were refused with "Cannot contact camera at given address". It now signs in once
+  and carries every camera, playback, alerts and lookups over that connection.
+- **Faster seeking:** playback no longer signs in again for every tile; the picture
+  appears about half a second after a click.
+- A tile that can't connect shows **Reconnecting in N s** with a **Retry now** button;
+  live retries wait at most 15 s. Playback shows **Retry** after its last attempt.
+- The calendar and the day's recordings retry when the recorder is busy, instead of
+  showing no recordings until playback is reopened.
+- `nvrlink-probe connections` and `nvrlink-probe shared` test how many connections a
+  device accepts and whether one connection can carry several cameras.
+
 ## 0.3.1 (2026-11-30)
 
 Watching an event is one click, and each camera can have its own settings.
