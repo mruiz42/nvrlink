@@ -41,7 +41,7 @@ Save clips, several devices at once, and pan/tilt.
 ### Diagnostics
 - nvrlink keeps a log: `~/Library/Logs/nvrlink` (macOS), `%LOCALAPPDATA%\nvrlink\logs`
   (Windows), `~/.local/state/nvrlink` (Linux). It records crashes with a backtrace and
-  who asked it to quit; the previous run is kept as `nvrlink.prev.log`.
+  how each run ended; the previous run is kept as `nvrlink.prev.log`.
 
 ## 0.4.0 (2026-12-01)
 

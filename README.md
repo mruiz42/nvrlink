@@ -12,9 +12,11 @@ little CPU.
 > by Reolink. "Reolink" is a trademark of its owner and is used only to describe
 > compatibility.
 
-## Features (v0.4.0)
+## Features (v0.5.0)
 
 - **Sign in from the window.** Optionally remember the password in your system keychain.
+- **Several devices at once:** an NVR and stand-alone cameras side by side, each with its
+  own group in the sidebar, on one timeline in your computer's time zone.
 - **Live grid** of every channel on an NVR (or a single camera), with the camera names
   from the recorder.
 - **Hardware decoding:** VA-API on Linux, VideoToolbox on macOS, D3D11VA on Windows, with
@@ -32,6 +34,10 @@ little CPU.
   NVR channels.
 - **Sound** from the selected camera, live and in playback.
 - **Single-camera view** with digital zoom and full-resolution snapshots.
+- **Pan and tilt** for cameras that move: a pad on the picture, arrow keys, speed and
+  presets.
+- **Save clips** as MP4: a marked range or an event in playback, or the last 30 s to
+  5 min from live. Downloaded in HD from the recorder, many times faster than real time.
 - **Playback of recordings:** a calendar, a timeline per camera, every camera playing in
   sync, speeds up to 8×.
 - **Motion and AI events** (person, vehicle, animal, motion) on the timeline and in a
@@ -46,7 +52,7 @@ little CPU.
 - **Incoming bandwidth** for the whole recorder and for each camera.
 - **Encrypted connections only** by default (🔒 on every tile).
 
-Not there yet: audio, PTZ and clip export. See [Roadmap](#roadmap).
+Not there yet: two-way talk and finding devices on the network. See [Roadmap](#roadmap).
 
 ## Install
 
@@ -101,6 +107,12 @@ Start `nvrlink` and sign in with your NVR's (or camera's) address, user and pass
 **Channels** empty to show every channel. Tick **Remember password** to skip this next
 time.
 
+**Several devices:** **+ Add device** in the sidebar (or **⚙ Settings → Devices**) signs in
+to another recorder or camera. Each recorder gets a group in the sidebar; stand-alone
+cameras share one called **Devices**. Remembered devices stay listed when signed out:
+double-click or right-click one to sign in. Devices with a saved password connect at
+start.
+
 **Live view:**
 - Pick a layout from the toolbar.
 - Drag tiles to rearrange them, or drag a camera from the sidebar onto a tile.
@@ -112,6 +124,11 @@ time.
 - Double-click a tile to watch that camera alone. There, scroll (or pinch) to zoom, drag
   to move around, and **Snapshot** saves the picture to `Pictures/nvrlink`. Double-click
   again or press Esc to go back.
+- **Pan and tilt:** in the single-camera view of a camera that can move, hold an arrow on
+  the picture (or an arrow key) to turn it, and let go to stop. The toolbar has the speed
+  and a **Presets** menu to go to a saved position or save the current one.
+- **Save clip ▾** in the toolbar saves the last 30 s, 2 min or 5 min of the selected
+  camera.
 
 **Playback:** press **⟲ Playback** in the toolbar.
 - Pick a day in the calendar (days with footage are marked). Every camera on screen
@@ -127,7 +144,16 @@ time.
 - Playback has its own layout, one camera to start with (**←** / **→** switch camera);
   pick a bigger layout to play several cameras in step. Playing many at once is heavy
   for a recorder, especially faster than 1×.
+- **Saving clips:** mark a start and an end (**I** / **O**, or the buttons) and press
+  **Save clip**, or right-click an event and choose **Save clip** (the event with 5 s
+  either side). Without marks, a minute around the playhead is saved. Clips are at most
+  an hour long.
 - **● Live** goes back to live view.
+
+**Clips** download in HD from the recorder, many times faster than real time, and are
+saved as MP4 without re-encoding to `Movies/nvrlink` on macOS (`Videos/nvrlink` on Windows
+and Linux). One saves at a time; the toolbar shows the progress, **Cancel**, and **Show**
+when it's done.
 
 **Alerts:** while nvrlink is open, a detection makes the camera's tile flash and adds it
 to the list behind **🔔**. Click an alert to watch that camera. Desktop notifications and a chime
@@ -135,7 +161,7 @@ can be switched on or off, and alerts filtered by kind, in **⚙ Settings → Al
 camera can have alerts off or its own choice of kinds there too. Plain motion is off by
 default.
 
-**Settings (⚙):** sign out, stream quality and hardware decoding, what tiles show, and
+**Settings (⚙):** devices (add, sign out, remove), stream quality and hardware decoding, what tiles show, and
 alerts. Changes apply at once and are remembered.
 
 ### Command-line options
@@ -183,11 +209,14 @@ prompt.
 - **Use a strong, unique password.** The protocol's login can be brute-forced offline by
   someone who records it on your network. Keep port 9000 off the internet: use a trusted
   LAN or a VPN.
-- **Saved settings:** nvrlink keeps the address, user name, channel list, layouts and
-  settings in your OS's app-data folder.
+- **Saved settings:** nvrlink keeps each device's address, user name and channel list,
+  the layouts and settings in your OS's app-data folder.
 - **No telemetry:** nvrlink connects only to the address you give it and makes no
   internet connections.
 - **Logs:**
+  - nvrlink writes a log of each run (never your password) to `~/Library/Logs/nvrlink`
+    (macOS), `%LOCALAPPDATA%\nvrlink\logs` (Windows) or `~/.local/state/nvrlink`
+    (Linux), keeping the previous run's as `nvrlink.prev.log`.
   - `RUST_LOG=trace` logs contain protocol data, including login hashes, so don't post
     them publicly.
   - `NVRLINK_PASSWORD` is visible to other programs running as your user, so prefer the
@@ -218,9 +247,8 @@ cargo run -p nvrlink -- --file probe-out/Camera_1.h264 --file probe-out/Camera_2
 
 ## Roadmap
 
-- **0.5.0:** cache event clips locally for instant playback, and clip export
-- **0.6.0:** label motion events on cameras without AI detection
-- **Later:** PTZ controls, two-way talk
+- **0.5.1:** two-way talk (#8), and finding devices on the network (#16)
+- **0.6.0:** label motion events on cameras without AI detection, locally (#11)
 
 ## License
 
