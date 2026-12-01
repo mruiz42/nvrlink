@@ -1355,11 +1355,16 @@ impl App {
             let state = st.as_ref().map_or("starting…", |s| s.state.as_str());
             // Settled states with nothing to wait for get no spinner.
             let settled = state.contains("no camera") || state.contains("no more recordings");
+            let retry = st.as_ref().and_then(|s| s.retry);
             let (title, detail, color) = match &error {
-                Some(e) => ("No video".to_owned(), Some(e.as_str()), ERROR_TEXT),
+                Some(e) => (
+                    retry_title(retry, Instant::now()),
+                    Some(e.as_str()),
+                    ERROR_TEXT,
+                ),
                 None => (sentence_case(state), None, Color32::from_gray(180)),
             };
-            status_block(
+            let block = status_block(
                 ui,
                 rect,
                 &title,
@@ -1368,6 +1373,17 @@ impl App {
                 error.is_none() && !settled,
                 has_video,
             );
+            if let (Some(r), Some(_)) = (retry, &error) {
+                // The countdown ticks.
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                let label = if r.at.is_some() { "Retry now" } else { "Retry" };
+                let at = pos2(rect.center().x, block.bottom() + 22.0);
+                if retry_button(ui, Id::unique(("retry", id)), at, label)
+                    && let Some(t) = &running
+                {
+                    t.retry_now();
+                }
+            }
         }
     }
 
@@ -1547,7 +1563,7 @@ fn status_block(
     color: Color32,
     spinner: bool,
     backing: bool,
-) {
+) -> Rect {
     let painter = ui.painter();
     let width = (rect.width() - 40.0).max(60.0);
     // Centred lines: with `halign = Center` a galley is laid out around x = 0, so it is
@@ -1589,6 +1605,48 @@ fn status_block(
             Color32::from_gray(150),
         );
     }
+    block
+}
+
+/// Title of a tile whose connection failed: the countdown to the next attempt, or
+/// "Couldn't connect" once only the user's Retry starts one.
+fn retry_title(retry: Option<pipeline::Retry>, now: Instant) -> String {
+    match retry {
+        Some(pipeline::Retry {
+            at: Some(at),
+            attempt,
+        }) => {
+            let secs = at
+                .saturating_duration_since(now)
+                .as_secs_f32()
+                .ceil()
+                .max(1.0);
+            format!("Reconnecting in {secs:.0} s (attempt {attempt})")
+        }
+        Some(pipeline::Retry { at: None, .. }) => "Couldn't connect".to_owned(),
+        None => "No video".to_owned(),
+    }
+}
+
+/// A small button centred on `center`, drawn over a tile (the tile's own response sits
+/// underneath, so this one is created later and wins the click). True when clicked.
+fn retry_button(ui: &egui::Ui, id: Id, center: egui::Pos2, label: &str) -> bool {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), Color32::WHITE);
+    let rect = Rect::from_center_size(center, galley.size() + vec2(20.0, 10.0));
+    let resp = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let fill = if resp.hovered() {
+        ACCENT
+    } else {
+        ACCENT.gamma_multiply(0.75)
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, fill);
+    p.galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+    resp.clicked()
 }
 
 /// Overlay text on video: a translucent rounded backing keeps it legible on any picture.
@@ -1880,6 +1938,30 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_titles() {
+        let now = Instant::now();
+        let at = |ms| pipeline::Retry {
+            at: Some(now + Duration::from_millis(ms)),
+            attempt: 3,
+        };
+        assert_eq!(
+            retry_title(Some(at(4_200)), now),
+            "Reconnecting in 5 s (attempt 3)"
+        );
+        // Never "in 0 s" while the attempt is about to start.
+        assert_eq!(
+            retry_title(Some(at(0)), now),
+            "Reconnecting in 1 s (attempt 3)"
+        );
+        let manual = pipeline::Retry {
+            at: None,
+            attempt: 6,
+        };
+        assert_eq!(retry_title(Some(manual), now), "Couldn't connect");
+        assert_eq!(retry_title(None, now), "No video");
+    }
 
     #[test]
     fn fit_keeps_aspect() {

@@ -37,6 +37,25 @@ pub struct TileStatus {
     pub pos: Option<i64>,
     /// What the device agreed to at login.
     pub encryption: Option<bc::bc_protocol::Encryption>,
+    /// Waiting to try again after `error`.
+    pub retry: Option<Retry>,
+}
+
+/// A pipeline waiting before its next connection attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    /// When the next attempt starts by itself; `None`: only when the user asks.
+    pub at: Option<Instant>,
+    /// Number of the next attempt (2 after the first failure).
+    pub attempt: u32,
+}
+
+/// Longest wait between live reconnection attempts.
+const LIVE_MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+/// The wait after `d` when reconnecting live: doubling, at most [`LIVE_MAX_BACKOFF`].
+fn next_backoff(d: Duration) -> Duration {
+    (d * 2).min(LIVE_MAX_BACKOFF)
 }
 
 /// State shared between a tile's pipeline threads and the UI.
@@ -50,6 +69,8 @@ pub struct Tile {
     decoder_done: AtomicBool,
     /// Media bytes received from the device (video + audio), for the bandwidth readout.
     bytes: AtomicU64,
+    /// The user pressed Retry: cut the wait before the next attempt short.
+    retry_now: tokio::sync::Notify,
 }
 
 impl Tile {
@@ -65,7 +86,33 @@ impl Tile {
             stop: AtomicBool::new(false),
             decoder_done: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
+            retry_now: tokio::sync::Notify::new(),
         })
+    }
+    /// Try to connect again now instead of waiting (the tile's Retry button).
+    pub fn retry_now(&self) {
+        if self.status.lock().unwrap().retry.is_some() {
+            self.retry_now.notify_one();
+        }
+    }
+    /// Show `retry` and wait for it: until its time, the user's Retry, or the tile
+    /// stopping (then false).
+    async fn wait_retry(&self, retry: Retry) -> bool {
+        self.status.lock().unwrap().retry = Some(retry);
+        let go = loop {
+            if self.stopped() {
+                break false;
+            }
+            if retry.at.is_some_and(|at| Instant::now() >= at) {
+                break true;
+            }
+            tokio::select! {
+                _ = self.retry_now.notified() => break !self.stopped(),
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        };
+        self.status.lock().unwrap().retry = None;
+        go
     }
     /// Media bytes received so far.
     pub fn bytes(&self) -> u64 {
@@ -102,6 +149,7 @@ impl Tile {
         let mut s = self.status.lock().unwrap();
         s.state = state.into();
         s.error = None;
+        s.retry = None;
     }
     fn set_encryption(&self, e: bc::bc_protocol::Encryption) {
         self.status.lock().unwrap().encryption = Some(e);
@@ -572,18 +620,27 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     }
 }
 
+/// Sign out and close: the recorder frees the session at once instead of keeping it until
+/// it times out (held sessions use up its connection slots).
+pub(crate) async fn close(cam: &BcCamera) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), cam.logout()).await;
+}
+
 async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
     let mut backoff = Duration::from_secs(1);
+    let mut failures = 0;
     while !tile.stopped() {
-        tile.set_state("connecting…");
-        match run_live(&tile, &tx, &opts).await {
+        tile.set_state(connecting(failures + 1));
+        let wait = match run_live(&tile, &tx, &opts).await {
             Ok(Ended::DecoderGone) => return,
             Ok(Ended::Stopped) => return,
             Ok(Ended::StreamClosed { got_frames }) => {
                 if got_frames {
                     backoff = Duration::from_secs(1);
+                    failures = 0;
                 }
                 tile.set_error("stream ended");
+                backoff
             }
             Err(e) if is_fatal(&e) => {
                 tile.set_error(format!("{e}"));
@@ -594,14 +651,41 @@ async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
                 // Empty NVR slots answer 400 and end the stream immediately.
                 if msg.contains("400") || msg.contains("End of Stream") {
                     tile.set_state("no camera on this channel");
-                    backoff = Duration::from_secs(60);
-                } else {
-                    tile.set_error(msg);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                        _ = until_stopped(&tile) => return,
+                    }
+                    continue;
                 }
+                tile.set_error(msg);
+                backoff
             }
+        };
+        failures += 1;
+        let retry = Retry {
+            at: Some(Instant::now() + wait),
+            attempt: failures + 1,
+        };
+        if !tile.wait_retry(retry).await {
+            return;
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+        backoff = next_backoff(backoff);
+    }
+}
+
+/// State while waiting for a connection: logins take turns, so this can last a while.
+fn connecting(attempt: u32) -> String {
+    if attempt > 1 {
+        format!("reconnecting (attempt {attempt})…")
+    } else {
+        "connecting…".to_owned()
+    }
+}
+
+/// Resolves once the tile is stopped.
+async fn until_stopped(tile: &Tile) {
+    while !tile.stopped() {
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -613,6 +697,17 @@ enum Ended {
 
 async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ended> {
     let cam = connect(o).await?;
+    let ended = stream_live(&cam, tile, tx, o).await;
+    close(&cam).await;
+    ended
+}
+
+async fn stream_live(
+    cam: &BcCamera,
+    tile: &Tile,
+    tx: &SyncSender<Au>,
+    o: &LiveOpts,
+) -> Result<Ended> {
     tile.set_encryption(cam.encryption());
     tile.set_state("starting stream…");
     let mut stream = cam
@@ -668,34 +763,36 @@ async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ende
 async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
     // A busy recorder can refuse or drop a playback session; retry a few times, resuming
     // where the other tiles are by now so this one stays in step with the timeline.
+    // After the last one, the tile waits for the user's Retry, then tries as many again.
     const ATTEMPTS: u32 = 5;
     let started = Instant::now();
-    let mut backoff = Duration::from_secs(1);
     let mut from = opts.from;
-    for attempt in 1..=ATTEMPTS {
-        match run_replay(&tile, &tx, &opts, from).await {
-            Ok(()) if tile.stopped() => return,
-            Ok(()) => return tile.set_state("no more recordings"),
-            Err(e) if is_fatal(&e) => return tile.set_error(format!("{e}")),
-            Err(e) => {
-                let msg = format!("{e:#}");
-                if msg.contains("400") || msg.contains("End of Stream") {
-                    return tile.set_state("no camera on this channel");
-                }
-                if attempt == ATTEMPTS {
-                    return tile.set_error(msg);
-                }
-                log::debug!("playback {}: {msg}; retrying", tile.name);
-                tile.set_state("retrying…");
-                let until = Instant::now() + backoff;
-                while Instant::now() < until {
-                    if tile.stopped() {
+    loop {
+        let mut backoff = Duration::from_secs(1);
+        for attempt in 1..=ATTEMPTS {
+            match run_replay(&tile, &tx, &opts, from).await {
+                Ok(()) if tile.stopped() => return,
+                Ok(()) => return tile.set_state("no more recordings"),
+                Err(e) if is_fatal(&e) => return tile.set_error(format!("{e}")),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    if msg.contains("400") || msg.contains("End of Stream") {
+                        return tile.set_state("no camera on this channel");
+                    }
+                    log::debug!("playback {}: {msg}; attempt {attempt} failed", tile.name);
+                    tile.set_error(msg);
+                    let retry = Retry {
+                        at: (attempt < ATTEMPTS).then(|| Instant::now() + backoff),
+                        attempt: attempt + 1,
+                    };
+                    if !tile.wait_retry(retry).await {
                         return;
                     }
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    tile.set_state(connecting(attempt + 1));
+                    backoff = (backoff * 2).min(Duration::from_secs(8));
+                    // Resume where the other tiles are by now.
+                    from = opts.from + started.elapsed().as_secs() as i64 * i64::from(opts.speed);
                 }
-                backoff = (backoff * 2).min(Duration::from_secs(8));
-                from = opts.from + started.elapsed().as_secs() as i64 * i64::from(opts.speed);
             }
         }
     }
@@ -720,8 +817,35 @@ async fn send_paced(tile: &Tile, tx: &SyncSender<Au>, mut au: Au) -> bool {
 }
 
 async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64) -> Result<()> {
-    use crate::clock::{Day, from_xml, to_xml};
+    let t0 = Instant::now();
     let cam = connect(&o.live).await?;
+    log::debug!(
+        "playback {}: signed in after {} ms",
+        tile.name,
+        t0.elapsed().as_millis()
+    );
+    let r = stream_replay(&cam, tile, tx, o, from, t0).await;
+    close(&cam).await;
+    r
+}
+
+async fn stream_replay(
+    cam: &BcCamera,
+    tile: &Tile,
+    tx: &SyncSender<Au>,
+    o: &ReplayOpts,
+    from: i64,
+    t0: Instant,
+) -> Result<()> {
+    use crate::clock::{Day, from_xml, to_xml};
+    // Where a seek's time goes (`RUST_LOG=nvrlink::pipeline=debug`).
+    let lap = |what: &str| {
+        log::debug!(
+            "playback {}: {what} after {} ms",
+            tile.name,
+            t0.elapsed().as_millis()
+        );
+    };
     tile.set_encryption(cam.encryption());
     if tile.stopped() {
         return Ok(());
@@ -746,6 +870,7 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64)
             )
             .await
             .context("searching recordings")?;
+        lap("recordings found");
         if tile.stopped() {
             return Ok(());
         }
@@ -767,6 +892,7 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64)
             .start_replay(&rec, to_xml(start), o.speed, 0)
             .await
             .context("starting playback")?;
+        lap("playback started");
         if tile.stopped() {
             let _ = stream.shutdown().await;
             return Ok(());
@@ -822,6 +948,11 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64)
             };
             if !got_video {
                 got_video = true;
+                lap(if key {
+                    "first key frame"
+                } else {
+                    "first frame"
+                });
                 tile.set_state("playing");
             }
             if !send_paced(tile, tx, au).await {
@@ -929,6 +1060,79 @@ mod tests {
         .await
         .expect("live_loop must stop after a rejection");
         assert!(tile.status().error.unwrap().contains("rejected"));
+    }
+
+    #[test]
+    fn live_backoff_doubles_up_to_fifteen_seconds() {
+        let mut d = Duration::from_secs(1);
+        let mut seen = vec![d.as_secs()];
+        for _ in 0..6 {
+            d = next_backoff(d);
+            seen.push(d.as_secs());
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 15, 15, 15]);
+    }
+
+    #[tokio::test]
+    async fn retry_now_cuts_the_wait_short() {
+        let tile = Tile::new(1, "test".into());
+        let retry = Retry {
+            at: Some(Instant::now() + Duration::from_secs(60)),
+            attempt: 2,
+        };
+        let waiting = {
+            let tile = tile.clone();
+            tokio::spawn(async move { tile.wait_retry(retry).await })
+        };
+        while tile.status().retry.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(tile.status().retry, Some(retry));
+        tile.retry_now();
+        let go = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("Retry must end the wait")
+            .unwrap();
+        assert!(go);
+        assert_eq!(tile.status().retry, None);
+    }
+
+    #[tokio::test]
+    async fn retry_without_a_time_waits_for_the_user_or_a_stop() {
+        let tile = Tile::new(1, "test".into());
+        let retry = Retry {
+            at: None,
+            attempt: 6,
+        };
+        let waiting = {
+            let tile = tile.clone();
+            tokio::spawn(async move { tile.wait_retry(retry).await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!waiting.is_finished(), "must wait for the user");
+        tile.stop();
+        let go = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("a stop must end the wait")
+            .unwrap();
+        assert!(!go);
+    }
+
+    #[test]
+    fn retry_now_does_nothing_when_not_waiting() {
+        let tile = Tile::new(1, "test".into());
+        tile.retry_now();
+        // No stored permit: a later wait is not cut short by an old click.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let start = Instant::now();
+        rt.block_on(tile.wait_retry(Retry {
+            at: Some(Instant::now() + Duration::from_millis(300)),
+            attempt: 2,
+        }));
+        assert!(start.elapsed() >= Duration::from_millis(300));
     }
 
     #[test]

@@ -323,12 +323,19 @@ impl Playback {
     /// Called every frame with whether a camera on screen is showing video from the
     /// current seek; releases queued clicks.
     pub fn settle(&mut self, video: bool) {
-        if self.seeking.is_some() && (video || !self.is_seeking()) {
+        if let Some(since) = self.seeking
+            && (video || !self.is_seeking())
+        {
             self.seeking = None;
             // Playback really starts now: extrapolate from here, not from the click.
             // (A seek that timed out without video has nothing playing to follow.)
             if video {
                 self.started = Instant::now();
+                log::debug!(
+                    target: "nvrlink::pipeline",
+                    "seek: first picture {} ms after the click",
+                    since.elapsed().as_millis()
+                );
             }
             if let Some(t) = self.pending_seek.take() {
                 self.seek_now(t);

@@ -4,6 +4,7 @@
 //! capabilities, then records a few seconds of video (and audio, if present) per channel.
 //! The password is prompted for (or read from NVRLINK_PASSWORD) and is never written to disk.
 
+mod conns;
 mod dissect;
 mod replay;
 
@@ -25,6 +26,7 @@ nvrlink-probe: test the port-9000 protocol against your camera/NVR
 
 USAGE:
     nvrlink-probe --host <IP> [OPTIONS]
+    nvrlink-probe connections --host <IP> [--count N]   how many sign-ins the device takes
 
 OPTIONS:
     --host <IP>            Camera or NVR IP address (required)
@@ -35,6 +37,7 @@ OPTIONS:
     --seconds <N>          Seconds to record per channel [default: 10]
     --out <DIR>            Output directory [default: ./probe-out]
     --no-snapshot          Skip the snapshot test
+    --count <N>            connections: most connections to open at once [default: 32]
     -h, --help             Show this help
 
 The password is read from NVRLINK_PASSWORD if set, otherwise prompted for (not echoed).
@@ -50,6 +53,7 @@ struct Args {
     seconds: u64,
     out: PathBuf,
     snapshot: bool,
+    count: usize,
 }
 
 fn parse_args() -> Result<Args> {
@@ -63,8 +67,11 @@ fn parse_args() -> Result<Args> {
         seconds: 10,
         out: PathBuf::from("probe-out"),
         snapshot: true,
+        count: 32,
     };
-    let mut it = std::env::args().skip(1).filter(|a| a != "replay");
+    let mut it = std::env::args()
+        .skip(1)
+        .filter(|a| a != "replay" && a != "connections");
     while let Some(arg) = it.next() {
         let mut val = || it.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -82,6 +89,7 @@ fn parse_args() -> Result<Args> {
             "--seconds" => a.seconds = val()?.parse().context("--seconds must be a number")?,
             "--out" => a.out = PathBuf::from(val()?),
             "--no-snapshot" => a.snapshot = false,
+            "--count" => a.count = val()?.parse().context("--count must be a number")?,
             "-h" | "--help" => {
                 print!("{HELP}");
                 std::process::exit(0);
@@ -298,12 +306,16 @@ async fn main() -> Result<()> {
     if std::env::args().nth(1).as_deref() == Some("dissect") {
         return dissect::run(dissect::parse(std::env::args().skip(2))?);
     }
-    let replay_mode = std::env::args().nth(1).as_deref() == Some("replay");
+    let mode = std::env::args().nth(1);
+    let replay_mode = mode.as_deref() == Some("replay");
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let a = parse_args()?;
     if replay_mode {
         std::fs::create_dir_all(&a.out)?;
         return replay::run(&a, &password()?).await;
+    }
+    if mode.as_deref() == Some("connections") {
+        return conns::run(&a, &password()?).await;
     }
     std::fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
     let pw = password()?;
