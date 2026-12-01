@@ -422,11 +422,16 @@ impl App {
             Source::Live(o) => Some(format!("{} @ {}:{}", o.user, o.host, o.port)),
             _ => None,
         });
-        let cameras: Vec<(String, String)> = self
+        let cameras: Vec<settings_ui::Camera> = self
             .channels
             .iter()
             .filter(|c| matches!(c.source, Source::Live(_)))
-            .map(|c| (c.key.clone(), c.name.clone()))
+            .map(|c| settings_ui::Camera {
+                key: c.key.clone(),
+                name: c.name.clone(),
+                model: c.model.clone(),
+                pin: self.arrangement.pins.get(&c.key).copied(),
+            })
             .collect();
         let cx = settings_ui::Context {
             account,
@@ -474,6 +479,12 @@ impl App {
         match action {
             Some(settings_ui::Action::Close) => self.settings_open = false,
             Some(settings_ui::Action::ClearPins) => self.arrangement.pins.clear(),
+            Some(settings_ui::Action::Pin(k, Some(p))) => {
+                self.arrangement.pins.insert(k, p);
+            }
+            Some(settings_ui::Action::Pin(k, None)) => {
+                self.arrangement.pins.remove(&k);
+            }
             Some(settings_ui::Action::SignOut) => {
                 self.settings_open = false;
                 self.sign_out();

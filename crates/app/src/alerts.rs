@@ -156,7 +156,7 @@ impl Alerts {
             }
             return None;
         }
-        if !s.enabled || !s.kinds[e.kind.index()] || !s.camera_on(key) {
+        if !s.enabled || !s.kinds_for(key)[e.kind.index()] || !s.camera_on(key) {
             return None;
         }
         if let Some(a) = latest {
@@ -785,6 +785,29 @@ mod tests {
         assert!(
             a.apply("third", "Cam 3", &edge(Kind::Person, true, 0), &s)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn a_camera_with_its_own_kinds_filters_by_them() {
+        let mut s = settings::Alerts::default();
+        let mut a = Alerts::default();
+        // "road" alerts on vehicles only; "door" follows the shared choice.
+        s.set_own_kinds("road", true);
+        let mut vehicles = [false; 4];
+        vehicles[Kind::Vehicle.index()] = true;
+        s.camera_kinds.insert("road".into(), vehicles);
+        assert!(
+            a.apply("road", "Road", &edge(Kind::Person, true, 0), &s)
+                .is_none()
+        );
+        assert!(
+            a.apply("road", "Road", &edge(Kind::Vehicle, true, 0), &s)
+                .is_some()
+        );
+        assert!(
+            a.apply("door", "Door", &edge(Kind::Person, true, 0), &s)
+                .is_some()
         );
     }
 }

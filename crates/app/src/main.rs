@@ -51,7 +51,7 @@ OPTIONS:
     --test-drag <FROM>TO>    Developer aid: script a mouse drag 2.5 s after start
                              (FROM/TO: slot:N, cam:N or sidebar)
     --open-settings <SECTION> Developer aid: start on the Settings page
-                             (account, video, display, alerts or about)
+                             (account, video, cameras, display, alerts or about)
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
     --screenshot-after <S>   [default: 5]
 

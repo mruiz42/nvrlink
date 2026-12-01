@@ -106,6 +106,8 @@ pub struct Alerts {
     pub kinds: [bool; 4],
     /// Cameras switched off for alerts (missing = on).
     pub cameras: HashMap<ChannelKey, bool>,
+    /// Cameras with their own choice of kinds, indexed like `kinds` (missing = `kinds`).
+    pub camera_kinds: HashMap<ChannelKey, [bool; 4]>,
     /// Further alerts for the same camera and kind within this many seconds extend the
     /// current one instead of raising a new one.
     pub cooldown_s: u32,
@@ -123,6 +125,7 @@ impl Default for Alerts {
             // Plain motion is noisy (trees, rain, headlights): off by default.
             kinds: [false, true, true, true],
             cameras: HashMap::new(),
+            camera_kinds: HashMap::new(),
             cooldown_s: 30,
         }
     }
@@ -137,6 +140,26 @@ impl Alerts {
             self.cameras.remove(key);
         } else {
             self.cameras.insert(key.to_owned(), false);
+        }
+    }
+
+    /// The kinds that alert on this camera: its own choice, or the one for all cameras.
+    pub fn kinds_for(&self, key: &str) -> [bool; 4] {
+        self.camera_kinds.get(key).copied().unwrap_or(self.kinds)
+    }
+
+    pub fn has_own_kinds(&self, key: &str) -> bool {
+        self.camera_kinds.contains_key(key)
+    }
+
+    /// Give the camera its own kinds (starting from the shared choice), or (`false`) make
+    /// it follow the shared choice again.
+    pub fn set_own_kinds(&mut self, key: &str, own: bool) {
+        if own {
+            let start = self.kinds;
+            self.camera_kinds.entry(key.to_owned()).or_insert(start);
+        } else {
+            self.camera_kinds.remove(key);
         }
     }
 }
@@ -176,6 +199,39 @@ mod tests {
         assert_eq!(s.alerts, Alerts::default());
         let empty: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, Settings::default());
+    }
+
+    #[test]
+    fn camera_kinds_default_to_the_shared_choice() {
+        use crate::playback::Kind;
+        let mut a = Alerts::default();
+        let (road, door) = ("192.0.2.10:9000/ch1", "192.0.2.10:9000/ch2");
+        assert_eq!(a.kinds_for(road), a.kinds);
+        // The road camera alerts on vehicles only.
+        a.set_own_kinds(road, true);
+        a.camera_kinds.get_mut(road).unwrap()[Kind::Person.index()] = false;
+        a.camera_kinds.get_mut(road).unwrap()[Kind::Animal.index()] = false;
+        assert!(a.kinds_for(road)[Kind::Vehicle.index()]);
+        assert!(!a.kinds_for(road)[Kind::Person.index()]);
+        // Changing the shared choice reaches cameras without their own.
+        a.kinds[Kind::Motion.index()] = true;
+        assert!(a.kinds_for(door)[Kind::Motion.index()]);
+        assert!(!a.kinds_for(road)[Kind::Motion.index()]);
+        // Back to the shared choice.
+        a.set_own_kinds(road, false);
+        assert_eq!(a.kinds_for(road), a.kinds);
+        assert!(a.camera_kinds.is_empty());
+    }
+
+    #[test]
+    fn settings_from_0_3_0_load_without_camera_kinds() {
+        let s: Settings = serde_json::from_str(
+            r#"{"alerts": {"enabled": true, "kinds": [true, true, true, true],
+                "cameras": {"192.0.2.10:9000/ch1": false}, "cooldown_s": 30}}"#,
+        )
+        .unwrap();
+        assert!(s.alerts.camera_kinds.is_empty());
+        assert_eq!(s.alerts.kinds_for("192.0.2.10:9000/ch2"), [true; 4]);
     }
 
     #[test]
