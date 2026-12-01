@@ -42,8 +42,11 @@ args=(
     --disable-avdevice --disable-avfilter --disable-swresample
     --enable-decoder=h264,hevc,aac
     --enable-parser=h264,hevc,aac
-    # Demuxers + file protocol are used by the test suite (raw .h264/.hevc clips).
-    --enable-demuxer=h264,hevc,aac --enable-protocol=file
+    # Demuxers + file protocol are used by the test suite (raw .h264/.hevc clips; mov
+    # reads back the MP4s the app saves).
+    --enable-demuxer=h264,hevc,aac,mov --enable-protocol=file
+    # Saved clips: MP4 written from the camera's packets as they are (no encoder).
+    --enable-muxer=mp4
 )
 case "$(uname -s)" in
     Linux)

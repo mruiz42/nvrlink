@@ -33,7 +33,7 @@ struct Count {
 }
 
 /// Channels from `--channels`: "0-6", "0,2,5" or a mix.
-fn channels(spec: &str) -> Result<Vec<u8>> {
+pub(crate) fn channels(spec: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for part in spec.split(',') {
         let part = part.trim();

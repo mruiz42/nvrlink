@@ -71,7 +71,7 @@ impl AudioDecoder {
 
 /// Split a buffer into its ADTS frames (header length field); anything left that doesn't
 /// look like a frame is passed on whole.
-fn adts_frames(mut data: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn adts_frames(mut data: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     while data.len() >= 7 && data[0] == 0xFF && data[1] & 0xF0 == 0xF0 {
         let len = (usize::from(data[3] & 0x03) << 11)

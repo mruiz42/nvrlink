@@ -4,6 +4,7 @@
 //! capabilities, then records a few seconds of video (and audio, if present) per channel.
 //! The password is prompted for (or read from NVRLINK_PASSWORD) and is never written to disk.
 
+mod clips;
 mod conns;
 mod dissect;
 mod replay;
@@ -29,6 +30,9 @@ USAGE:
     nvrlink-probe --host <IP> [OPTIONS]
     nvrlink-probe connections --host <IP> [--count N]   how many sign-ins the device takes
     nvrlink-probe shared --host <IP> [--channels 0-6]   several cameras on one connection
+    nvrlink-probe clips --host <IP> [--channels 0-6] [--seconds 60]
+                                                        download speed, live during a
+                                                        download, two previews of one channel
 
 OPTIONS:
     --host <IP>            Camera or NVR IP address (required)
@@ -73,7 +77,7 @@ fn parse_args() -> Result<Args> {
     };
     let mut it = std::env::args()
         .skip(1)
-        .filter(|a| a != "replay" && a != "connections" && a != "shared");
+        .filter(|a| !matches!(a.as_str(), "replay" | "connections" | "shared" | "clips"));
     while let Some(arg) = it.next() {
         let mut val = || it.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -318,6 +322,10 @@ async fn main() -> Result<()> {
     }
     if mode.as_deref() == Some("shared") {
         return shared::run(&a, &password()?).await;
+    }
+    if mode.as_deref() == Some("clips") {
+        std::fs::create_dir_all(&a.out)?;
+        return clips::run(&a, &password()?).await;
     }
     if mode.as_deref() == Some("connections") {
         return conns::run(&a, &password()?).await;
