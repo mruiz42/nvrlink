@@ -571,7 +571,7 @@ impl App {
         if let Some(i) = self.devices.iter().position(|d| d.prefix == prefix) {
             let mut d = self.devices.remove(i);
             if let Some(svc) = d.alert_service.take() {
-                self.alerts.close_open(svc.now_local());
+                self.alerts.close_open(prefix, svc.now_local());
             }
             // Its pipelines stop now (before the connection closes under them).
             for (k, r) in &self.running {
@@ -953,7 +953,7 @@ impl App {
         self.process_alerts();
         for d in &mut self.devices {
             if let Some(svc) = d.alert_service.take() {
-                self.alerts.close_open(svc.now_local());
+                self.alerts.close_open(&d.prefix, svc.now_local());
             }
         }
     }

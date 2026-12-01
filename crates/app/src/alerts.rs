@@ -124,11 +124,12 @@ impl Alerts {
         self.list.clear();
     }
 
-    /// End every alert still marked as going on (e.g. the alert connection was replaced,
-    /// so their ends will never be reported).
-    pub fn close_open(&mut self, at: i64) {
+    /// End every alert of one device (camera keys starting with `prefix`) still marked as
+    /// going on, e.g. its alert connection was replaced, so their ends will never be
+    /// reported. Other devices' alerts are still followed and stay open.
+    pub fn close_open(&mut self, prefix: &str, at: i64) {
         for a in &mut self.list {
-            if a.end.is_none() {
+            if a.end.is_none() && a.key.starts_with(prefix) {
                 a.end = Some(at.max(a.start));
             }
         }
@@ -750,12 +751,34 @@ mod tests {
                 .is_some()
         );
         // The connection was replaced while the person was in view: no end ever came.
-        a.close_open(0);
+        a.close_open("k", 0);
         assert_eq!(a.list()[0].end, Some(100));
         assert!(
             a.apply("k", "Cam", &edge(Kind::Person, true, 500), &s)
                 .is_some()
         );
+    }
+
+    #[test]
+    fn closing_one_devices_alerts_leaves_the_others_open() {
+        let s = settings::Alerts::default();
+        let mut a = Alerts::default();
+        a.apply(
+            "192.0.2.10:9000/ch0",
+            "Cam",
+            &edge(Kind::Person, true, 100),
+            &s,
+        );
+        a.apply(
+            "192.0.2.11:9000/ch0",
+            "Cam",
+            &edge(Kind::Person, true, 110),
+            &s,
+        );
+        a.close_open("192.0.2.10:9000/", 200);
+        let end = |k: &str| a.list().iter().find(|x| x.key == k).unwrap().end;
+        assert_eq!(end("192.0.2.10:9000/ch0"), Some(200));
+        assert_eq!(end("192.0.2.11:9000/ch0"), None);
     }
 
     #[test]
