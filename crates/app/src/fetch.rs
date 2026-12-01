@@ -1,7 +1,8 @@
 //! Saving a stretch of recordings as an MP4: downloaded from the recorder (msg 143, many
 //! times faster than real time) and written as it arrives, without re-encoding.
 //!
-//! Times are device-local, like the timeline: seconds for ranges, ms for frame positions.
+//! Ranges come in display time (seconds) and are shifted to the device's own time here;
+//! frame positions are device-local ms.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -253,8 +254,20 @@ impl Out {
     }
 }
 
+/// A clip on disk.
+#[derive(Debug, PartialEq)]
+pub struct Saved {
+    /// Where it went: the asked-for path, or a free name beside it if one appeared there
+    /// during the download.
+    pub path: PathBuf,
+    /// It stops before the end asked for: the camera changed codec partway, and one MP4
+    /// holds one codec.
+    pub ends_early: bool,
+}
+
 /// Download `from..=to` (display local seconds) of `cam`'s channel in `stream` and save it as an
-/// MP4 at `path` (written beside it first, then renamed; removed if anything fails).
+/// MP4 at `path` (written beside it first, then renamed without overwriting; the partial
+/// file is removed if anything fails).
 pub async fn save_clip(
     cam: &BcCamera,
     guard: &LoginGuard,
@@ -263,7 +276,7 @@ pub async fn save_clip(
     to: i64,
     path: &Path,
     progress: &Progress,
-) -> Result<PathBuf> {
+) -> Result<Saved> {
     if to <= from {
         bail!("the clip has no length");
     }
@@ -277,23 +290,54 @@ pub async fn save_clip(
         codec: None,
     };
     let r = download_into(cam, guard, stream, from, to, progress, &mut out).await;
-    let result = match (r, out.writer.take()) {
-        (Ok(()), Some(w)) if !progress.cancelled() => {
-            w.finish().context("finishing the clip")?;
-            std::fs::rename(&tmp, path).with_context(|| format!("saving {}", path.display()))?;
-            progress.set(1.0);
-            return Ok(path.to_path_buf());
-        }
-        (Ok(()), None) if !progress.cancelled() => {
-            Err(anyhow::anyhow!("the recorder sent no video for that time"))
-        }
-        (Ok(()), _) => Err(anyhow::anyhow!("cancelled")),
-        (Err(e), _) => Err(e),
-    };
-    let _ = std::fs::remove_file(&tmp);
-    result
+    let saved = conclude(r, out.writer.take(), &tmp, path, progress)?;
+    progress.set(1.0);
+    Ok(saved)
 }
 
+/// Turn a finished download (`complete`: false when it stopped early) into the clip at
+/// `path`. Every failure (the download, cancelling, finishing or renaming) removes `tmp`.
+fn conclude(
+    complete: Result<bool>,
+    writer: Option<Mp4Writer>,
+    tmp: &Path,
+    path: &Path,
+    progress: &Progress,
+) -> Result<Saved> {
+    let r = (|| {
+        let complete = complete?;
+        if progress.cancelled() {
+            bail!("cancelled");
+        }
+        let w =
+            writer.ok_or_else(|| anyhow::anyhow!("the recorder sent no video for that time"))?;
+        w.finish().context("finishing the clip")?;
+        let path = place(tmp, path)?;
+        Ok(Saved {
+            path,
+            ends_early: !complete,
+        })
+    })();
+    if r.is_err() {
+        // The writer (and its open file) is dropped by now, so this works on Windows too.
+        let _ = std::fs::remove_file(tmp);
+    }
+    r
+}
+
+/// Rename `tmp` to `path`, or to a free name beside it if a file appeared at `path`
+/// since the name was picked: a save never replaces an existing file.
+fn place(tmp: &Path, path: &Path) -> Result<PathBuf> {
+    let dest = match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(dir), Some(name)) => crate::snapshot::unique_path(dir, name),
+        _ => bail!("no file name in {}", path.display()),
+    };
+    std::fs::rename(tmp, &dest).with_context(|| format!("saving {}", dest.display()))?;
+    Ok(dest)
+}
+
+/// Download `from..=to` (display seconds) into `out`. `Ok(false)`: it stopped early
+/// because the camera changed codec; a cancel returns `Ok(true)` (the caller checks it).
 async fn download_into(
     cam: &BcCamera,
     guard: &LoginGuard,
@@ -302,7 +346,7 @@ async fn download_into(
     to: i64,
     progress: &Progress,
     out: &mut Out,
-) -> Result<()> {
+) -> Result<bool> {
     let offset = device_offset(guard, cam).await?.unwrap_or(0);
     // The range is display time; the device works in its own.
     let shift = crate::pipeline::shift(guard, cam).await?;
@@ -330,7 +374,7 @@ async fn download_into(
     let total = (to - from).max(1) as f64;
     for (s, e) in parts {
         if progress.cancelled() {
-            return Ok(());
+            return Ok(true);
         }
         cutter.resume_after();
         let mut data = {
@@ -350,7 +394,7 @@ async fn download_into(
         loop {
             if progress.cancelled() {
                 let _ = data.shutdown().await;
-                return Ok(());
+                return Ok(true);
             }
             let wait = if got_any { QUIET } else { REQUEST };
             let media = match tokio::time::timeout(wait, data.get_data()).await {
@@ -374,8 +418,9 @@ async fn download_into(
                             progress.set((*pos as f64 / 1000.0 - from as f64) / total);
                         }
                         if !out.write(i)? {
+                            log::info!("clip ends early: the camera changed codec");
                             let _ = data.shutdown().await;
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
                 }
@@ -383,7 +428,7 @@ async fn download_into(
         }
         let _ = data.shutdown().await;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Where saved clips go: Movies/nvrlink on macOS, Videos/nvrlink elsewhere.
@@ -590,6 +635,49 @@ mod tests {
         let v = clip.streams().next().unwrap();
         let secs = v.duration() as f64 * f64::from(v.time_base());
         assert!((2.4..=2.7).contains(&secs), "{secs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nvrlink-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_failed_save_removes_the_partial_file() {
+        let dir = scratch("conclude");
+        let (tmp, path) = (dir.join("c.mp4.part"), dir.join("c.mp4"));
+        let p = Progress::default();
+        for r in [Err(anyhow::anyhow!("timed out")), Ok(true)] {
+            // A download error, or no video at all.
+            std::fs::write(&tmp, b"partial").unwrap();
+            assert!(conclude(r, None, &tmp, &path, &p).is_err());
+            assert!(!tmp.exists());
+        }
+        // Cancelled.
+        std::fs::write(&tmp, b"partial").unwrap();
+        p.cancel();
+        let e = conclude(Ok(true), None, &tmp, &path, &p).unwrap_err();
+        assert_eq!(e.to_string(), "cancelled");
+        assert!(!tmp.exists());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_never_replaces_an_existing_file() {
+        let dir = scratch("place");
+        let (tmp, path) = (dir.join("c.mp4.part"), dir.join("c.mp4"));
+        std::fs::write(&tmp, b"new").unwrap();
+        // Appeared during the download.
+        std::fs::write(&path, b"old").unwrap();
+        let got = place(&tmp, &path).unwrap();
+        assert_eq!(got, dir.join("c (2).mp4"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::read(&got).unwrap(), b"new");
+        assert!(!tmp.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,6 +1,5 @@
 //! Saved clips: a queue of downloads (one at a time), and their notice in the toolbar.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,13 +18,13 @@ const SHOWN: Duration = Duration::from_secs(10);
 /// What to save.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Span {
-    /// Device-local seconds, inclusive.
+    /// Display-time seconds, inclusive.
     Range(i64, i64),
-    /// The last `secs` seconds before `unix_at` (the click), in the device's time.
+    /// The last `secs` seconds before `unix_at` (the click).
     Last { secs: i64, unix_at: i64 },
 }
 
-type Outcome = Arc<Mutex<Option<Result<PathBuf, String>>>>;
+type Outcome = Arc<Mutex<Option<Result<fetch::Saved, String>>>>;
 
 struct Job {
     camera: String,
@@ -143,11 +142,19 @@ impl Clips {
             .max_by_key(|j| j.done_at)
         {
             match &*j.result.lock().unwrap() {
-                Some(Ok(path)) => {
-                    ui.label("Clip saved")
-                        .on_hover_text(path.display().to_string());
+                Some(Ok(saved)) => {
+                    let where_ = saved.path.display().to_string();
+                    if saved.ends_early {
+                        ui.colored_label(crate::app::ERROR_TEXT, "Clip saved, ends early")
+                            .on_hover_text(format!(
+                                "The camera changed video format partway, so the clip \
+                                 stops there. Save the rest as a clip of its own.\n{where_}"
+                            ));
+                    } else {
+                        ui.label("Clip saved").on_hover_text(where_);
+                    }
                     if ui.small_button("Show").clicked() {
-                        crate::snapshot::reveal(path);
+                        crate::snapshot::reveal(&saved.path);
                     }
                 }
                 Some(Err(e)) if e == "cancelled" => {
@@ -168,7 +175,7 @@ async fn save(
     camera: &str,
     span: Span,
     progress: &Progress,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<fetch::Saved> {
     let cam = pipeline::connect(opts).await?;
     // The clip's times are display time (fetch converts to the device's).
     pipeline::shift(&opts.guard, &cam).await?;
