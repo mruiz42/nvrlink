@@ -130,8 +130,10 @@ pub struct Playback {
     pub generation: u64,
     /// Visible part of the day on the timeline: (start offset in s, length in s).
     view: (f32, f32),
-    /// Last known position reported by the tiles.
-    pub last_pos: Option<i64>,
+    /// Position reported by the tiles this frame (kept while paused).
+    last_pos: Option<i64>,
+    /// The latest reported position and when, to estimate from when no tile reports.
+    last_seen: Option<(i64, Instant)>,
     /// A seek is loading (since when): further clicks are queued, not started.
     seeking: Option<Instant>,
     /// The newest click made while a seek was loading.
@@ -223,6 +225,7 @@ impl Playback {
             generation: 0,
             view: (0.0, 86_400.0),
             last_pos: None,
+            last_seen: None,
             seeking: None,
             pending_seek: None,
             pending_day: None,
@@ -275,8 +278,23 @@ impl Playback {
         if self.paused || self.seeking.is_some() {
             return self.playhead;
         }
-        let played = self.started.elapsed().as_secs_f64() * f64::from(self.speed);
-        self.playhead + played.round() as i64
+        // From the last reported position if there is one, else from when video came.
+        // Rounded down, so the estimate never runs ahead of the picture.
+        let (base, since) = self.last_seen.unwrap_or((self.playhead, self.started));
+        let played = since.elapsed().as_secs_f64() * f64::from(self.speed);
+        base + played.floor() as i64
+    }
+
+    /// The position the tiles on screen report this frame, if any.
+    pub fn report_position(&mut self, pos: Option<i64>) {
+        match pos {
+            Some(p) => {
+                self.last_pos = Some(p);
+                self.last_seen = Some((p, Instant::now()));
+            }
+            None if self.paused => {}
+            None => self.last_pos = None,
+        }
     }
 
     /// Seek, unless a previous seek is still loading: then remember `t` and apply it when
@@ -308,7 +326,10 @@ impl Playback {
         if self.seeking.is_some() && (video || !self.is_seeking()) {
             self.seeking = None;
             // Playback really starts now: extrapolate from here, not from the click.
-            self.started = Instant::now();
+            // (A seek that timed out without video has nothing playing to follow.)
+            if video {
+                self.started = Instant::now();
+            }
             if let Some(t) = self.pending_seek.take() {
                 self.seek_now(t);
             }
@@ -325,6 +346,7 @@ impl Playback {
         self.playhead = t;
         self.started = Instant::now();
         self.last_pos = None;
+        self.last_seen = None;
         self.generation += 1;
         let day = Day::from_local(t);
         if self.day != Some(day) {
@@ -1174,6 +1196,52 @@ fn record_color(types: &[String]) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idle_playback() -> (tokio::runtime::Runtime, Playback) {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // No cameras: nothing connects.
+        let pb = Playback::new(&vec![], rt.handle(), Arc::new(|| {}));
+        (rt, pb)
+    }
+
+    #[test]
+    fn position_holds_while_a_seek_loads_and_follows_the_tiles() {
+        let (_rt, mut pb) = idle_playback();
+        pb.seek_now(1_000);
+        assert_eq!(pb.position(), 1_000, "nothing plays until video arrives");
+        pb.settle(true);
+        pb.report_position(Some(1_004));
+        assert_eq!(pb.position(), 1_004);
+        // A frame where no tile reports continues from the last report, not from the
+        // seek (which would count any stall as played time).
+        pb.report_position(None);
+        assert_eq!(pb.position(), 1_004);
+    }
+
+    #[test]
+    fn a_seek_that_times_out_without_video_does_not_run_on() {
+        let (_rt, mut pb) = idle_playback();
+        pb.seek_now(2_000);
+        pb.seeking = Some(Instant::now() - std::time::Duration::from_secs(9));
+        let before = pb.started;
+        pb.settle(false);
+        assert!(pb.seeking.is_none());
+        assert_eq!(pb.started, before, "the clock only restarts when video arrives");
+    }
+
+    #[test]
+    fn select_asks_for_the_cameras_single_view() {
+        let (_rt, mut pb) = idle_playback();
+        let item = Item {
+            key: "192.0.2.10:9000/ch3".into(),
+            camera: "Camera".into(),
+            kind: Kind::Person,
+            start: 5_000,
+            end: 5_010,
+        };
+        pb.select(&item);
+        assert_eq!(pb.focus_request.take().as_deref(), Some("192.0.2.10:9000/ch3"));
+    }
 
     #[test]
     fn safe_start_defaults_to_five_minutes_ago() {

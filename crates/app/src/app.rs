@@ -1676,7 +1676,12 @@ impl eframe::App for App {
             ));
             return;
         }
-        if !ctx.egui_wants_keyboard_input() && !self.settings_open {
+        // Keys that close an open menu (e.g. a tile's) don't also act on the grid. The
+        // popup state is remembered from the last frame: this frame's menus aren't drawn yet.
+        if !ctx.egui_wants_keyboard_input()
+            && !self.settings_open
+            && !egui::Popup::is_any_open(&ctx)
+        {
             let (up, down) = ctx.input(|i| {
                 if i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::PageDown) {
                     self.arrangement.next_page();
@@ -1689,12 +1694,7 @@ impl eframe::App for App {
                     i.key_pressed(egui::Key::ArrowDown),
                 )
             });
-            // Esc that closes a menu (e.g. the tile's) doesn't also leave the single view.
-            if self.arrangement.is_focused()
-                // Remembered from the last frame: this frame's menus aren't drawn yet.
-                && !egui::Popup::is_any_open(&ctx)
-                && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-            {
+            if self.arrangement.is_focused() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
                 self.arrangement.unfocus();
             }
             // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
@@ -1813,7 +1813,7 @@ impl eframe::App for App {
                 .filter_map(|k| self.channel(&k))
                 .any(|c| self.status_of(c).is_some_and(|s| s.state == "playing"));
             if let Some(pb) = &mut self.playback {
-                pb.last_pos = pos.or(pb.last_pos.filter(|_| pb.paused));
+                pb.report_position(pos);
                 pb.settle(video);
             }
         }
