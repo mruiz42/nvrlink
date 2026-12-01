@@ -13,6 +13,9 @@ use ff::ffi;
 use ff::format::Pixel;
 pub use ffmpeg_next as ff;
 
+mod audio;
+pub use audio::{AudioCodec, AudioDecoder, Pcm};
+
 /// Video codec of a stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -73,6 +76,8 @@ pub enum Error {
     Ffmpeg(#[from] ff::Error),
     #[error("no {0:?} decoder in this FFmpeg build")]
     NoDecoder(Codec),
+    #[error("no AAC decoder in this FFmpeg build")]
+    NoAudioDecoder,
     #[error("copying a frame out of the hardware decoder failed ({0})")]
     HwTransfer(i32),
 }
@@ -101,7 +106,7 @@ pub struct Decoder {
 // SAFETY: the decoder is only ever used from one thread at a time (moved, never shared).
 unsafe impl Send for Decoder {}
 
-static INIT: Once = Once::new();
+pub(crate) static INIT: Once = Once::new();
 
 fn hw_candidates() -> Vec<(ffi::AVHWDeviceType, &'static str)> {
     use ffi::AVHWDeviceType::*;

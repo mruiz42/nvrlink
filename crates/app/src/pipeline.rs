@@ -15,7 +15,9 @@ use bc::bc_protocol::{
     BcCamera, BcCameraOpt, ConnectionProtocol, Credentials, DiscoveryMethods, StreamKind,
 };
 use bc::bcmedia::model::{BcMedia, VideoType};
-use video::{Codec, Decoder, Frame, HwMode, sniff_codec};
+use video::{AudioCodec, Codec, Decoder, Frame, HwMode, sniff_codec};
+
+use crate::audio::Feed;
 
 /// One encoded access unit (a whole I- or P-frame).
 pub struct Au {
@@ -25,6 +27,9 @@ pub struct Au {
     pub pts_us: Option<i64>,
     /// Playback: device-local time of this frame, reported when it is shown.
     pub pos: Option<i64>,
+    /// Set for camera audio (playback sends it through the decode queue to keep it in
+    /// step with the paced video); `key` and `codec` don't apply then.
+    pub audio: Option<AudioCodec>,
 }
 
 #[derive(Clone, Default)]
@@ -74,6 +79,10 @@ pub struct Tile {
     bytes: AtomicU64,
     /// The user pressed Retry: cut the wait before the next attempt short.
     retry_now: tokio::sync::Notify,
+    /// Where this camera's sound goes while it is the one heard.
+    audio: Mutex<Option<Feed>>,
+    /// The camera has sent audio (some have the microphone off).
+    has_audio: AtomicBool,
 }
 
 impl Tile {
@@ -90,7 +99,27 @@ impl Tile {
             decoder_done: AtomicBool::new(false),
             bytes: AtomicU64::new(0),
             retry_now: tokio::sync::Notify::new(),
+            audio: Mutex::new(None),
+            has_audio: AtomicBool::new(false),
         })
+    }
+    /// Make this camera heard (`Some`) or not.
+    pub fn set_audio(&self, feed: Option<Feed>) {
+        *self.audio.lock().unwrap() = feed;
+    }
+    pub fn audible(&self) -> bool {
+        self.audio.lock().unwrap().is_some()
+    }
+    /// Whether the camera has sent any audio so far.
+    pub fn has_audio(&self) -> bool {
+        self.has_audio.load(Ordering::Relaxed)
+    }
+    /// Note that audio arrived, and play it if this camera is the one heard.
+    fn hear(&self, codec: AudioCodec, data: Vec<u8>) {
+        self.has_audio.store(true, Ordering::Relaxed);
+        if let Some(f) = &*self.audio.lock().unwrap() {
+            f.send(codec, data);
+        }
     }
     /// Try to connect again now instead of waiting (the tile's Retry button).
     pub fn retry_now(&self) {
@@ -463,6 +492,13 @@ fn decode_loop(
     // Playback position of frames not shown yet, by timestamp (see `Au::pos`).
     let mut positions: HashMap<i64, i64> = HashMap::new();
     while let Ok(au) = rx.recv() {
+        // Playback audio, in turn after the frames before it were shown.
+        if let Some(codec) = au.audio {
+            if let Some(f) = &*tile.audio.lock().unwrap() {
+                f.send(codec, au.data);
+            }
+            continue;
+        }
         if let (Some(pts), Some(pos)) = (au.pts_us, au.pos) {
             if positions.len() > 4096 {
                 positions.clear(); // timestamps that never came out of the decoder
@@ -594,6 +630,7 @@ fn file_loop(
                 codec: Some(codec),
                 pts_us: Some(us as i64),
                 pos: None,
+                audio: None,
             };
             off += len;
             if tile.stopped() || tx.send(au).is_err() {
@@ -770,7 +807,16 @@ async fn stream_live(
         let (data, key, vt, us) = match media {
             BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds),
             BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds),
-            _ => continue, // audio comes in M4
+            // Live sound plays as it arrives.
+            BcMedia::Aac(a) => {
+                tile.hear(AudioCodec::Aac, a.data);
+                continue;
+            }
+            BcMedia::Adpcm(a) => {
+                tile.hear(AudioCodec::Adpcm, a.data);
+                continue;
+            }
+            _ => continue,
         };
         if need_key && !key {
             continue;
@@ -785,6 +831,7 @@ async fn stream_live(
             codec,
             pts_us: Some(us as i64),
             pos: None,
+            audio: None,
         }) {
             Ok(()) => {
                 need_key = false;
@@ -833,6 +880,34 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
             }
         }
     }
+}
+
+/// Playback audio: queued behind the video frames before it, so the decode thread passes
+/// it on as their time comes. Only at 1× and only for the camera being heard.
+async fn replay_audio(
+    tile: &Tile,
+    tx: &SyncSender<Au>,
+    speed: u32,
+    codec: AudioCodec,
+    data: Vec<u8>,
+) {
+    tile.has_audio.store(true, Ordering::Relaxed);
+    if speed != 1 || !tile.audible() {
+        return;
+    }
+    send_paced(
+        tile,
+        tx,
+        Au {
+            data,
+            key: false,
+            codec: None,
+            pts_us: None,
+            pos: None,
+            audio: Some(codec),
+        },
+    )
+    .await;
 }
 
 /// Send an access unit, waiting (rather than dropping) when the decoder's queue is full:
@@ -957,6 +1032,14 @@ async fn stream_replay(
             let (data, key, vt, us, time) = match media {
                 BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
                 BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
+                BcMedia::Aac(a) => {
+                    replay_audio(tile, tx, o.speed, AudioCodec::Aac, a.data).await;
+                    continue;
+                }
+                BcMedia::Adpcm(a) => {
+                    replay_audio(tile, tx, o.speed, AudioCodec::Adpcm, a.data).await;
+                    continue;
+                }
                 _ => continue,
             };
             if let (true, Some(t)) = (key, time) {
@@ -979,6 +1062,7 @@ async fn stream_replay(
                 codec,
                 pts_us: Some(i64::from(us)),
                 pos,
+                audio: None,
             };
             if !got_video {
                 got_video = true;

@@ -16,6 +16,26 @@ pub struct Settings {
     pub video: Video,
     pub display: Display,
     pub alerts: Alerts,
+    pub sound: Sound,
+}
+
+/// Camera sound (the toolbar's speaker button). Kept across restarts.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sound {
+    /// Hear the selected camera.
+    pub on: bool,
+    /// 0–1.
+    pub volume: f32,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self {
+            on: false,
+            volume: 0.8,
+        }
+    }
 }
 
 /// Which stream each tile plays.

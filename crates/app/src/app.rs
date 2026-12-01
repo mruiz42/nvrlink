@@ -193,6 +193,8 @@ impl TestDrag {
 pub struct App {
     channels: Vec<Channel>,
     running: HashMap<ChannelKey, Running>,
+    /// The pipeline whose camera is heard now.
+    heard: Option<Arc<Tile>>,
     /// Channel ids whose GPU texture holds a frame.
     has_video: HashSet<u64>,
     arrangement: Arrangement,
@@ -309,6 +311,7 @@ impl App {
             bandwidth: Bandwidth::default(),
             channels: init.channels,
             running: HashMap::new(),
+            heard: None,
             has_video: HashSet::new(),
             arrangement: init.arrangement,
             storage_key: init.storage_key,
@@ -840,6 +843,53 @@ impl App {
         }
     }
 
+    /// The running pipeline of the camera to be heard: the selected one, while sound is
+    /// on.
+    fn sound_tile(&self) -> Option<Arc<Tile>> {
+        if !self.settings.sound.on {
+            return None;
+        }
+        let ch = self.channel(self.arrangement.selected()?)?;
+        let run = self.run_ref(ch).1;
+        self.running.get(&run).map(|r| r.tile.clone())
+    }
+
+    /// Point the sound output at the camera to be heard (another camera, a new pipeline
+    /// after a seek or quality change, or none).
+    fn sync_sound(&mut self) {
+        let audio = self.notifier.audio();
+        audio.set_volume(self.settings.sound.volume);
+        let want = self.sound_tile();
+        let same = match (&want, &self.heard) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        if let Some(old) = self.heard.take() {
+            old.set_audio(None);
+        }
+        match &want {
+            Some(t) => t.set_audio(audio.feed()),
+            None => audio.silence(),
+        }
+        self.heard = want;
+    }
+
+    /// Turn camera sound on or off. On with nothing selected selects the first camera on
+    /// screen, so the outline always shows which one is heard.
+    fn toggle_sound(&mut self) {
+        self.settings.sound.on = !self.settings.sound.on;
+        if self.settings.sound.on && self.arrangement.selected().is_none() {
+            let first = self.arrangement.visible().into_iter().flatten().next();
+            if let Some(k) = first {
+                self.arrangement.select(&k);
+            }
+        }
+    }
+
     fn status_of(&self, ch: &Channel) -> Option<TileStatus> {
         self.status(&self.run_ref(ch).1)
     }
@@ -1046,6 +1096,33 @@ impl App {
                 {
                     self.panel_open = !(self.panel_open && on_grid);
                     self.settings_open = false;
+                }
+                // Camera sound: the button, and its volume while on.
+                if self.settings.sound.on {
+                    ui.add_sized(
+                        vec2(70.0, 18.0),
+                        egui::Slider::new(&mut self.settings.sound.volume, 0.0..=1.0)
+                            .show_value(false),
+                    )
+                    .on_hover_text("Volume");
+                }
+                let heard = self.sound_tile();
+                let tip = match (&heard, self.settings.sound.on) {
+                    (_, false) => "Sound off: click to hear the selected camera".to_owned(),
+                    (None, true) => "Sound on: select a camera to hear it".to_owned(),
+                    (Some(t), true) if t.has_audio() => format!("Hearing {}", t.name),
+                    (Some(t), true) => format!("Hearing {} (no audio from it yet)", t.name),
+                };
+                if icon_button(
+                    ui,
+                    Icon::Speaker(self.settings.sound.on),
+                    self.settings.sound.on,
+                    0,
+                )
+                .on_hover_text(tip)
+                .clicked()
+                {
+                    self.toggle_sound();
                 }
                 if on_grid || !self.bandwidth.last.is_empty() {
                     ui.separator();
@@ -1320,6 +1397,26 @@ impl App {
                 Color32::WHITE,
             );
         }
+        // The camera being heard: a speaker in the bottom-right corner (dim until its
+        // audio arrives).
+        if let (Some(t), Some(h)) = (&running, &self.heard)
+            && Arc::ptr_eq(t, h)
+        {
+            let r = Rect::from_min_size(rect.right_bottom() - vec2(36.0, 28.0), vec2(28.0, 22.0));
+            painter.rect_filled(r, 4.0, Color32::from_black_alpha(160));
+            let color = if t.has_audio() {
+                Color32::WHITE
+            } else {
+                Color32::from_gray(120)
+            };
+            speaker(
+                painter,
+                r.center() + vec2(-2.0, 0.0),
+                1.0,
+                true,
+                Stroke::new(1.4, color),
+            );
+        }
         // An unencrypted connection is always flagged, even with stream details hidden.
         if !self.settings.display.tile_info
             && let Some(s) = &st
@@ -1499,6 +1596,8 @@ fn preset_button(ui: &mut egui::Ui, p: &Preset, selected: bool) -> egui::Respons
 enum Icon {
     Bell,
     Gear,
+    /// Sound on (waves) or off (a cross).
+    Speaker(bool),
 }
 
 /// A toolbar toggle drawn with vector strokes, in the same style as the layout buttons
@@ -1550,6 +1649,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, badge: usize) -> e
             painter.circle_stroke(c, 4.8, stroke);
             painter.circle_stroke(c, 1.8, stroke);
         }
+        Icon::Speaker(on) => speaker(painter, c + vec2(-2.0, 0.0), 1.0, on, stroke),
     }
     if badge > 0 {
         let text = if badge > 99 {
@@ -1564,6 +1664,39 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, badge: usize) -> e
         painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::BLACK);
     }
     resp
+}
+
+/// A speaker centred near `c`, `scale` 1 for toolbar size: sound waves when `on`, a cross
+/// when off.
+fn speaker(painter: &egui::Painter, c: egui::Pos2, scale: f32, on: bool, stroke: Stroke) {
+    let p = |x: f32, y: f32| c + vec2(x, y) * scale;
+    let body = vec![
+        p(-5.0, -2.0),
+        p(-2.5, -2.0),
+        p(1.0, -5.0),
+        p(1.0, 5.0),
+        p(-2.5, 2.0),
+        p(-5.0, 2.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        body,
+        stroke.color,
+        Stroke::NONE,
+    ));
+    if on {
+        for r in [3.5, 6.5] {
+            let arc: Vec<_> = (-3..=3)
+                .map(|i| {
+                    let a = i as f32 * 0.25;
+                    p(1.5 + r * a.cos(), r * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(arc, stroke));
+        }
+    } else {
+        painter.line_segment([p(3.5, -2.5), p(8.5, 2.5)], stroke);
+        painter.line_segment([p(3.5, 2.5), p(8.5, -2.5)], stroke);
+    }
 }
 
 /// Largest rect with the given aspect ratio centred inside `outer`.
@@ -1873,6 +2006,7 @@ impl eframe::App for App {
         let visible: HashSet<ChannelKey> =
             self.arrangement.visible().into_iter().flatten().collect();
         self.sync_pipelines(&visible);
+        self.sync_sound();
         self.bandwidth.sample(&self.running);
         // The playhead follows the first camera on screen that reports a position.
         if self.playback_on {

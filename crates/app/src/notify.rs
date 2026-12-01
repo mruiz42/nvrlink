@@ -1,9 +1,10 @@
-//! Desktop notifications and the alert chime. Both run on background threads so a slow
-//! notification service or audio device never stalls the UI, and both fail quietly (the
-//! first error is kept for the Settings page).
+//! Desktop notifications and the alert chime. Both run on background threads (the chime
+//! on the sound output in `audio`) so a slow notification service or audio device never
+//! stalls the UI, and both fail quietly (the first error is kept for the Settings page).
 
-use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
+
+use crate::audio::Audio;
 
 /// What happened when nvrlink last tried to notify or play a sound, for Settings.
 #[derive(Clone, Debug, Default)]
@@ -14,8 +15,8 @@ pub struct Health {
 
 pub struct Notifier {
     health: Arc<Mutex<Health>>,
-    /// The audio thread (started on the first chime): volume per chime.
-    chime: Option<Sender<f32>>,
+    /// Sound output, shared with camera audio.
+    audio: Audio,
 }
 
 impl Default for Notifier {
@@ -26,10 +27,16 @@ impl Default for Notifier {
 
 impl Notifier {
     pub fn new() -> Self {
+        let health: Arc<Mutex<Health>> = Arc::default();
         Self {
-            health: Arc::default(),
-            chime: None,
+            audio: Audio::new(health.clone()),
+            health,
         }
+    }
+
+    /// The sound output (camera audio plays through it too).
+    pub fn audio(&self) -> &Audio {
+        &self.audio
     }
 
     pub fn health(&self) -> Health {
@@ -61,43 +68,11 @@ impl Notifier {
 
     /// Play the chime at `volume` (0–1).
     pub fn chime(&mut self, volume: f32) {
-        if self.chime.is_none() {
-            let (tx, rx) = channel::<f32>();
-            let health = self.health.clone();
-            std::thread::Builder::new()
-                .name("chime".into())
-                .spawn(move || audio_thread(rx, health))
-                .ok();
-            self.chime = Some(tx);
-        }
-        if let Some(tx) = &self.chime {
-            let _ = tx.send(volume.clamp(0.0, 1.0));
-        }
+        self.audio.chime(volume);
     }
 }
 
-/// Owns the audio output (opened on the first chime, kept open afterwards).
-fn audio_thread(rx: std::sync::mpsc::Receiver<f32>, health: Arc<Mutex<Health>>) {
-    use std::num::NonZero;
-    let mut sink = match rodio::DeviceSinkBuilder::open_default_sink() {
-        Ok(s) => s,
-        Err(e) => {
-            log::warn!("no audio output for alert sounds: {e}");
-            health.lock().unwrap().sound_error = Some(e.to_string());
-            return;
-        }
-    };
-    sink.log_on_drop(false);
-    let rate = NonZero::new(CHIME_RATE).expect("non-zero");
-    let mono = NonZero::new(1).expect("non-zero");
-    for volume in rx {
-        let samples: Vec<f32> = chime_samples().into_iter().map(|s| s * volume).collect();
-        sink.mixer()
-            .add(rodio::buffer::SamplesBuffer::new(mono, rate, samples));
-    }
-}
-
-const CHIME_RATE: u32 = 44_100;
+pub const CHIME_RATE: u32 = 44_100;
 
 /// A soft two-note chime (E6 then C6, each with a quick attack and exponential decay),
 /// generated rather than shipped as a sound file.

@@ -2,6 +2,7 @@
 
 mod alerts;
 mod app;
+mod audio;
 mod clock;
 mod creds;
 mod layout;
