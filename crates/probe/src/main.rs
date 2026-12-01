@@ -7,6 +7,7 @@
 mod conns;
 mod dissect;
 mod replay;
+mod shared;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -27,6 +28,7 @@ nvrlink-probe: test the port-9000 protocol against your camera/NVR
 USAGE:
     nvrlink-probe --host <IP> [OPTIONS]
     nvrlink-probe connections --host <IP> [--count N]   how many sign-ins the device takes
+    nvrlink-probe shared --host <IP> [--channels 0-6]   several cameras on one connection
 
 OPTIONS:
     --host <IP>            Camera or NVR IP address (required)
@@ -71,7 +73,7 @@ fn parse_args() -> Result<Args> {
     };
     let mut it = std::env::args()
         .skip(1)
-        .filter(|a| a != "replay" && a != "connections");
+        .filter(|a| a != "replay" && a != "connections" && a != "shared");
     while let Some(arg) = it.next() {
         let mut val = || it.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
@@ -313,6 +315,9 @@ async fn main() -> Result<()> {
     if replay_mode {
         std::fs::create_dir_all(&a.out)?;
         return replay::run(&a, &password()?).await;
+    }
+    if mode.as_deref() == Some("shared") {
+        return shared::run(&a, &password()?).await;
     }
     if mode.as_deref() == Some("connections") {
         return conns::run(&a, &password()?).await;

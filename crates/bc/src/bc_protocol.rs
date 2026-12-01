@@ -120,7 +120,9 @@ pub struct BcCamera {
 	/// Encryption byte the device chose at login (0x00 none, 0x01 BCEncrypt, 0x02 AES,
 	/// 0x12 full AES); 0xff until a login has happened. nvrlink patch.
 	encryption: std::sync::atomic::AtomicU8,
-	message_num: AtomicU16,
+	/// Shared by every channel view of one connection (`for_channel`, nvrlink patch), so
+	/// replies are never routed to the wrong view.
+	message_num: Arc<AtomicU16>,
 	// Reolink protocol requires plaintext credentials in the logout
 	// payload (see `logout.rs`). The Baichuan session encrypts the
 	// wire so the plaintext does not leave the host outside that case.
@@ -481,7 +483,7 @@ impl BcCamera {
 			// camera could in theory hit `(msg_id, msg_num)` collisions
 			// every 65 536 keepalives if a previous-session subscription
 			// somehow lingered; randomising removes the alignment.
-			message_num: AtomicU16::new(rand::random::<u16>()),
+			message_num: Arc::new(AtomicU16::new(rand::random::<u16>())),
 			channel_id: options.channel_id,
 			logged_in: AtomicBool::new(false),
 			encryption: std::sync::atomic::AtomicU8::new(Encryption::UNKNOWN),
@@ -496,6 +498,29 @@ impl BcCamera {
 			return Err(e);
 		}
 		Ok(me)
+	}
+
+	/// A view of this signed-in connection for another channel of the same recorder
+	/// (nvrlink patch). It shares the connection, the login and the message counter, so
+	/// one connection can carry every camera of an NVR: recorders accept only a handful of
+	/// connections in total. Signing out any view signs out the connection.
+	pub async fn for_channel(&self, channel_id: u8) -> BcCamera {
+		BcCamera {
+			channel_id,
+			connection: self.connection.clone(),
+			logged_in: AtomicBool::new(self.logged_in.load(Ordering::Relaxed)),
+			encryption: std::sync::atomic::AtomicU8::new(
+				self.encryption.load(std::sync::atomic::Ordering::Relaxed),
+			),
+			message_num: self.message_num.clone(),
+			credentials: self.credentials.clone(),
+			abilities: RwLock::new(self.abilities.read().await.clone()),
+		}
+	}
+
+	/// The channel this camera (or channel view) talks to.
+	pub fn channel_id(&self) -> u8 {
+		self.channel_id
 	}
 
 	/// This method will get a new message number and increment the message count atomically
@@ -598,7 +623,7 @@ impl BcCamera {
 		use std::sync::atomic::AtomicBool;
 		Self {
 			connection: mock.into_arc(),
-			message_num: AtomicU16::new(0),
+			message_num: Arc::new(AtomicU16::new(0)),
 			channel_id: 0,
 			logged_in: AtomicBool::new(true),
 			encryption: std::sync::atomic::AtomicU8::new(0x12),
@@ -749,6 +774,23 @@ mod bccamera_helpers_tests {
 		let creds = cam.get_credentials();
 		assert_eq!(creds.username, "admin");
 		assert!(creds.password.is_none());
+	}
+
+	#[tokio::test]
+	async fn channel_views_share_connection_counter_and_abilities() {
+		let mock = MockConnection::new().build().await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("preview", true).await;
+		let ch3 = cam.for_channel(3).await;
+		assert_eq!(ch3.channel_id(), 3);
+		assert_eq!(cam.channel_id(), 0);
+		assert!(Arc::ptr_eq(&cam.get_connection(), &ch3.get_connection()));
+		// One counter for the connection: message numbers never collide across views.
+		assert_eq!(cam.new_message_num(), 0);
+		assert_eq!(ch3.new_message_num(), 1);
+		assert_eq!(cam.new_message_num(), 2);
+		assert!(ch3.has_ability_rw("preview").await.is_ok());
+		assert_eq!(ch3.encryption(), cam.encryption());
 	}
 
 	#[tokio::test]

@@ -1,0 +1,195 @@
+//! `nvrlink-probe shared`: can one connection carry several cameras at once?
+//!
+//! Signs in once, then on that single connection:
+//! 1. live: starts `--stream` on every channel in `--channels` at the same time and counts
+//!    what arrives from each for `--seconds`;
+//! 2. playback: plays today's latest recording of the first two channels at the same time,
+//!    for 10 s.
+//!
+//! Recorders accept only a few connections in total; if this works, nvrlink can use one.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use bc::bc::xml::XmlTime;
+use bc::bc_protocol::StreamData;
+use bc::bcmedia::model::BcMedia;
+
+use crate::{Args, connect};
+
+#[derive(Default)]
+struct Count {
+    video: u64,
+    keys: u64,
+    audio: u64,
+    bytes: u64,
+    first: Option<Duration>,
+    error: Option<String>,
+}
+
+/// Channels from `--channels`: "0-6", "0,2,5" or a mix.
+fn channels(spec: &str) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if let Some((a, b)) = part.split_once('-') {
+            let (a, b): (u8, u8) = (a.trim().parse()?, b.trim().parse()?);
+            out.extend(a..=b);
+        } else {
+            out.push(part.parse()?);
+        }
+    }
+    Ok(out)
+}
+
+async fn count(mut s: StreamData, secs: u64) -> Count {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(secs);
+    let mut c = Count::default();
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, s.get_data()).await {
+            Err(_) => break,
+            Ok(Err(e)) => {
+                c.error = Some(format!("stream ended: {e}"));
+                break;
+            }
+            Ok(Ok(Err(e))) => c.error = Some(format!("bad packet: {e}")),
+            Ok(Ok(Ok(m))) => {
+                match m {
+                    BcMedia::Iframe(f) => {
+                        c.video += 1;
+                        c.keys += 1;
+                        c.bytes += f.data.len() as u64;
+                    }
+                    BcMedia::Pframe(f) => {
+                        c.video += 1;
+                        c.bytes += f.data.len() as u64;
+                    }
+                    BcMedia::Aac(_) | BcMedia::Adpcm(_) => c.audio += 1,
+                    _ => continue,
+                }
+                c.first.get_or_insert(start.elapsed());
+            }
+        }
+    }
+    let _ = s.shutdown().await;
+    c
+}
+
+fn report(label: &str, c: &Count, secs: u64) {
+    if c.video == 0 {
+        println!(
+            "  ✘ {label}: no video{}",
+            c.error
+                .as_deref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default()
+        );
+        return;
+    }
+    println!(
+        "  ✔ {label}: {} frames ({} key)  {:.1} fps  {} kbps  audio {}  first after {} ms{}",
+        c.video,
+        c.keys,
+        c.video as f64 / secs as f64,
+        c.bytes * 8 / 1000 / secs.max(1),
+        c.audio,
+        c.first.map_or(0, |d| d.as_millis()),
+        c.error
+            .as_deref()
+            .map(|e| format!("  ({e})"))
+            .unwrap_or_default()
+    );
+}
+
+pub async fn run(a: &Args, password: &str) -> Result<()> {
+    let chans = if a.channels == "0" {
+        (0..=6).collect()
+    } else {
+        channels(&a.channels).context("bad --channels")?
+    };
+    println!(
+        "One connection to {}:{}, channels {chans:?}",
+        a.host, a.port
+    );
+    let cam = connect(a, password, chans[0]).await?;
+    println!("✔ signed in once");
+
+    let mut views = Vec::new();
+    for &ch in &chans {
+        views.push((ch, cam.for_channel(ch).await));
+    }
+
+    println!("Live, all at once, {} s:", a.seconds);
+    let mut tasks = Vec::new();
+    for (ch, v) in &views {
+        match v.start_video(a.stream, 0, false).await {
+            Ok(s) => tasks.push((*ch, Some(tokio::spawn(count(s, a.seconds))))),
+            Err(e) => {
+                println!("  ✘ channel {ch}: start failed: {e}");
+                tasks.push((*ch, None));
+            }
+        }
+    }
+    for (ch, t) in tasks {
+        if let Some(t) = t {
+            report(&format!("channel {ch}"), &t.await?, a.seconds);
+        }
+    }
+
+    println!("Playback of two channels at once, 10 s:");
+    let today = cam.get_time().await.ok().flatten();
+    match today {
+        None => println!("  ✘ could not read the recorder's clock"),
+        Some(t) => {
+            let day = |h, m, s| XmlTime {
+                year: t.year(),
+                month: u8::from(t.month()),
+                day: t.day(),
+                hour: h,
+                minute: m,
+                second: s,
+            };
+            let mut tasks = Vec::new();
+            for (ch, v) in views.iter().take(2) {
+                let recs = match v
+                    .search_recordings(a.stream, day(0, 0, 0), day(23, 59, 59))
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        println!("  ✘ channel {ch}: search failed: {e}");
+                        continue;
+                    }
+                };
+                let Some(rec) = recs.last() else {
+                    println!("  ✘ channel {ch}: no recordings today");
+                    continue;
+                };
+                match v.start_replay(rec, rec.start, 1, 0).await {
+                    Ok(s) => tasks.push((*ch, tokio::spawn(count(s, 10)))),
+                    Err(e) => println!("  ✘ channel {ch}: playback failed: {e}"),
+                }
+            }
+            for (ch, t) in tasks {
+                report(&format!("channel {ch} playback"), &t.await?, 10);
+            }
+        }
+    }
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), cam.logout()).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::channels;
+
+    #[test]
+    fn channel_lists() {
+        assert_eq!(channels("0-3").unwrap(), [0, 1, 2, 3]);
+        assert_eq!(channels("1, 4,6-7").unwrap(), [1, 4, 6, 7]);
+        assert!(channels("x").is_err());
+    }
+}
