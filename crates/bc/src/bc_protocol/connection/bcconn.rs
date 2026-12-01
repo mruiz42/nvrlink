@@ -39,6 +39,9 @@ pub struct BcConnection {
 	poll_commander: Sender<PollCommand>,
 	rx_thread: RwLock<JoinSet<Result<()>>>,
 	cancel: CancellationToken,
+	/// Set once the socket is done (the device closed it, or reading or writing failed).
+	/// nvrlink patch: a shared connection must be replaced then, not reused.
+	closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BcConnection {
@@ -53,11 +56,13 @@ impl BcConnection {
 			receiver: ReceiverStream::new(poll_commanded),
 		};
 
+		let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 		let mut rx_thread = JoinSet::<Result<()>>::new();
 		let thread_poll_commander = poll_commander.clone();
 		let thread_cancel = cancel.clone();
+		let thread_closed = closed.clone();
 		rx_thread.spawn(async move {
-			tokio::select! {
+			let r = tokio::select! {
 				_ = thread_cancel.cancelled() => {
 					Result::Ok(())
 				},
@@ -68,12 +73,15 @@ impl BcConnection {
 					}
 					Result::Ok(())
 				} => v
-			}
+			};
+			thread_closed.store(true, std::sync::atomic::Ordering::Relaxed);
+			r
 		});
 
 		let thread_cancel = cancel.clone();
+		let thread_closed = closed.clone();
 		rx_thread.spawn(async move {
-			tokio::select! {
+			let r = tokio::select! {
 				_ = thread_cancel.cancelled() => Result::Ok(()),
 				v = async {
 					let mut stream = ReceiverStream::new(sinker_rx);
@@ -82,7 +90,9 @@ impl BcConnection {
 					}
 					Ok(())
 				} => v
-			}
+			};
+			thread_closed.store(true, std::sync::atomic::Ordering::Relaxed);
+			r
 		});
 
 		let thread_cancel = cancel.clone();
@@ -105,7 +115,13 @@ impl BcConnection {
 			poll_commander,
 			rx_thread: RwLock::new(rx_thread),
 			cancel,
+			closed,
 		})
+	}
+
+	/// Whether the socket is done: nothing more will arrive (nvrlink patch).
+	pub fn is_closed(&self) -> bool {
+		self.closed.load(std::sync::atomic::Ordering::Relaxed) || self.cancel.is_cancelled()
 	}
 
 	pub(super) async fn send(&self, bc: Bc) -> crate::Result<()> {

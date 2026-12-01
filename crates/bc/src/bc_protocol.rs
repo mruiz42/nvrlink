@@ -518,6 +518,12 @@ impl BcCamera {
 		}
 	}
 
+	/// Whether the connection is gone (the device closed it or it failed): a new
+	/// `BcCamera` is needed. nvrlink patch.
+	pub fn is_closed(&self) -> bool {
+		self.connection.is_closed()
+	}
+
 	/// The channel this camera (or channel view) talks to.
 	pub fn channel_id(&self) -> u8 {
 		self.channel_id

@@ -154,6 +154,19 @@ impl BcCamera {
 	pub async fn start_video(
 		&self,
 		stream: StreamKind,
+		buffer_size: usize,
+		strict: bool,
+	) -> Result<StreamData> {
+		self.start_video_with_handle(stream, None, buffer_size, strict)
+			.await
+	}
+
+	/// [`BcCamera::start_video`] with an explicit preview `handle` (nvrlink patch). `None`
+	/// uses the stream's usual handle (0 / 256 / 1024) plus the channel.
+	pub async fn start_video_with_handle(
+		&self,
+		stream: StreamKind,
+		handle_override: Option<u32>,
 		mut buffer_size: usize,
 		strict: bool,
 	) -> Result<StreamData> {
@@ -201,11 +214,17 @@ impl BcCamera {
 			//  - mainStream is 0
 			//  - subStream is 256
 			//  - externStram is 1024
-			let handle = match stream {
-				StreamKind::Main => 0,
-				StreamKind::Sub => 256,
-				StreamKind::Extern => 1024,
-			};
+			// nvrlink patch: plus the channel. An NVR treats a second preview with the
+			// same handle on one connection as replacing the first, so every channel
+			// needs its own (any unique value works; a lone camera is channel 0, so its
+			// handles are unchanged).
+			let handle = handle_override.unwrap_or(
+				match stream {
+					StreamKind::Main => 0,
+					StreamKind::Sub => 256,
+					StreamKind::Extern => 1024,
+				} + u32::from(channel_id),
+			);
 
 			let stream_name = match stream {
 				StreamKind::Main => "mainStream",
@@ -655,6 +674,39 @@ mod tests {
 		cam.test_set_ability("preview", true).await;
 		let mut sd = cam
 			.start_video(StreamKind::Extern, 4, false)
+			.await
+			.expect("ok");
+		tokio::time::timeout(tokio::time::Duration::from_millis(500), sd.shutdown())
+			.await
+			.expect("did not hang")
+			.expect("ok");
+	}
+
+	#[tokio::test]
+	async fn start_video_handle_includes_the_channel() {
+		// nvrlink patch: one connection carries every NVR channel, so each preview
+		// needs its own handle (same one on start and stop).
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_VIDEO)
+			.reply_with_xml(|req, xml| {
+				let p = xml.preview.as_ref().expect("preview on start");
+				assert_eq!(p.channel_id, 5);
+				assert_eq!(p.handle, 256 + 5);
+				reply_200_empty(req)
+			})
+			.expect_msg(MSG_ID_VIDEO_STOP)
+			.reply_with_xml(|req, xml| {
+				let p = xml.preview.as_ref().expect("preview on stop");
+				assert_eq!(p.handle, 256 + 5);
+				reply_200_empty(req)
+			})
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("preview", true).await;
+		let ch5 = cam.for_channel(5).await;
+		let mut sd = ch5
+			.start_video(StreamKind::Sub, 4, false)
 			.await
 			.expect("ok");
 		tokio::time::timeout(tokio::time::Duration::from_millis(500), sd.shutdown())

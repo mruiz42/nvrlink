@@ -17,6 +17,9 @@ use bc::bcmedia::model::BcMedia;
 
 use crate::{Args, connect};
 
+/// Preview handle for (stream base, channel); `None`: the library's default.
+type HandleFor = fn(u32, u8) -> Option<u32>;
+
 #[derive(Default)]
 struct Count {
     video: u64,
@@ -121,21 +124,43 @@ pub async fn run(a: &Args, password: &str) -> Result<()> {
         views.push((ch, cam.for_channel(ch).await));
     }
 
-    println!("Live, all at once, {} s:", a.seconds);
-    let mut tasks = Vec::new();
-    for (ch, v) in &views {
-        match v.start_video(a.stream, 0, false).await {
-            Ok(s) => tasks.push((*ch, Some(tokio::spawn(count(s, a.seconds))))),
-            Err(e) => {
-                println!("  ✘ channel {ch}: start failed: {e}");
-                tasks.push((*ch, None));
+    // Each preview request carries a handle; the library's default is the same for every
+    // channel (0 main / 256 sub), which may make a second preview replace the first.
+    let base: u32 = if a.stream == bc::bc_protocol::StreamKind::Main {
+        0
+    } else {
+        256
+    };
+    let schemes: [(&str, HandleFor); 4] = [
+        ("default handle (same for all)", |_, _| None),
+        ("A: handle = base + channel", |b, ch| {
+            Some(b + u32::from(ch))
+        }),
+        ("B: handle = channel", |_, ch| Some(u32::from(ch))),
+        ("C: handle = 2000 + channel", |_, ch| {
+            Some(2000 + u32::from(ch))
+        }),
+    ];
+    for (name, handle) in schemes {
+        println!("Live, all at once, {} s, {name}:", a.seconds);
+        let mut tasks = Vec::new();
+        for (ch, v) in &views {
+            match v
+                .start_video_with_handle(a.stream, handle(base, *ch), 0, false)
+                .await
+            {
+                Ok(s) => tasks.push((*ch, tokio::spawn(count(s, a.seconds)))),
+                Err(e) => println!("  ✘ channel {ch}: start failed: {e}"),
             }
         }
-    }
-    for (ch, t) in tasks {
-        if let Some(t) = t {
-            report(&format!("channel {ch}"), &t.await?, a.seconds);
+        let mut ok = 0;
+        for (ch, t) in tasks {
+            let c = t.await?;
+            ok += usize::from(c.video > 0);
+            report(&format!("channel {ch}"), &c, a.seconds);
         }
+        println!("  → {ok} of {} channels sent video", views.len());
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 
     println!("Playback of two channels at once, 10 s:");
