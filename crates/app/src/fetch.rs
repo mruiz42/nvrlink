@@ -348,13 +348,11 @@ async fn download_into(
     out: &mut Out,
 ) -> Result<bool> {
     let offset = device_offset(guard, cam).await?.unwrap_or(0);
-    // The range is display time; the device works in its own.
     let shift = crate::pipeline::shift(guard, cam).await?;
-    let (from, to) = (from + shift, to + shift);
+    let (from, to, days) = device_span(from, to, shift);
     // The recordings of each day the range touches.
     let mut recs = Vec::new();
-    let mut day = Day::from_local(from);
-    while day.start() <= to {
+    for day in days {
         let _turn = guard.replay_turn().await;
         let found = tokio::time::timeout(
             REQUEST,
@@ -364,7 +362,6 @@ async fn download_into(
         .context("searching recordings timed out")?
         .context("searching recordings")?;
         recs.extend(found.iter().map(|r| (from_xml(&r.start), from_xml(&r.end))));
-        day = day.add_days(1);
     }
     let parts = pieces(from, to, &recs);
     if parts.is_empty() {
@@ -429,6 +426,19 @@ async fn download_into(
         let _ = data.shutdown().await;
     }
     Ok(true)
+}
+
+/// A display-time range in the device's own time (device = display + `shift`), and the
+/// device days to search for its recordings.
+fn device_span(from: i64, to: i64, shift: i64) -> (i64, i64, Vec<Day>) {
+    let (from, to) = (from + shift, to + shift);
+    let mut days = Vec::new();
+    let mut day = Day::from_local(from);
+    while day.start() <= to {
+        days.push(day);
+        day = day.add_days(1);
+    }
+    (from, to, days)
 }
 
 /// Where saved clips go: Movies/nvrlink on macOS, Videos/nvrlink elsewhere.
@@ -679,6 +689,24 @@ mod tests {
         assert_eq!(std::fs::read(&got).unwrap(), b"new");
         assert!(!tmp.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_display_range_is_shifted_into_device_days() {
+        let at = |d: u8, h: i64, m: i64| {
+            crate::clock::days_from_civil(2026, 12, d) * 86_400 + h * 3600 + m * 60
+        };
+        let day = |d: u8| Day::from_local(at(d, 0, 0));
+        // Display 15:50–16:10 on Dec 1, device 8 h ahead: 23:50–00:10, two device days.
+        let (from, to, days) = device_span(at(1, 15, 50), at(1, 16, 10), 8 * 3600);
+        assert_eq!((from, to), (at(1, 23, 50), at(2, 0, 10)));
+        assert_eq!(days, [day(1), day(2)]);
+        // Display 23:50–00:10 across midnight, same shift: one device day.
+        let (from, to, days) = device_span(at(1, 23, 50), at(2, 0, 10), 8 * 3600);
+        assert_eq!((from, to), (at(2, 7, 50), at(2, 8, 10)));
+        assert_eq!(days, [day(2)]);
+        // No shift: unchanged.
+        assert_eq!(device_span(at(1, 9, 0), at(1, 9, 5), 0).0, at(1, 9, 0));
     }
 
     #[test]
