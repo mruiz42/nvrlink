@@ -242,17 +242,10 @@ impl Arrangement {
         }
     }
 
-    /// Select `key`, or clear the selection if it is already selected.
-    pub fn toggle_select(&mut self, key: &str) {
-        if self.selected.as_deref() == Some(key) {
-            self.selected = None;
-        } else {
-            self.selected = Some(key.to_owned());
-        }
-    }
-
-    pub fn deselect(&mut self) -> bool {
-        self.selected.take().is_some()
+    /// Select `key`. The selection sticks (its sound keeps playing) until another camera
+    /// is selected.
+    pub fn select(&mut self, key: &str) {
+        self.selected = Some(key.to_owned());
     }
 
     /// The selected camera: the one shown alone, else the one clicked last, if it is
@@ -478,26 +471,24 @@ mod tests {
         let k = keys(3);
         let mut a = Arrangement::new(&k);
         assert_eq!(a.selected(), None);
-        a.toggle_select(&k[1]);
+        a.select(&k[1]);
         assert_eq!(a.selected(), Some(k[1].as_str()));
-        // Clicking another camera moves the selection; clicking it again clears it.
-        a.toggle_select(&k[2]);
+        // Clicking another camera moves the selection; clicking it again keeps it.
+        a.select(&k[2]);
         assert_eq!(a.selected(), Some(k[2].as_str()));
-        a.toggle_select(&k[2]);
-        assert_eq!(a.selected(), None);
+        a.select(&k[2]);
+        assert_eq!(a.selected(), Some(k[2].as_str()));
         // The camera shown alone is selected, and stays selected back in the grid.
-        a.toggle_select(&k[1]);
+        a.select(&k[1]);
         a.focus_on(&k[0]);
         assert_eq!(a.selected(), Some(k[0].as_str()));
         a.unfocus();
         assert_eq!(a.selected(), Some(k[0].as_str()));
-        a.toggle_select(&k[1]);
+        a.select(&k[1]);
         // A camera taken out of the layout is no longer selected.
         let s = a.slot_of(&k[1]).unwrap();
         a.slots[s] = None;
         assert_eq!(a.selected(), None);
-        assert!(a.deselect());
-        assert!(!a.deselect());
     }
 
     #[test]

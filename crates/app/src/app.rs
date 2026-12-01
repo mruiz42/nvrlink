@@ -1222,8 +1222,9 @@ impl App {
                 && !focused
                 && resp.clicked()
             {
-                // A click selects the camera (its sound plays); clicking it again clears that.
-                self.arrangement.toggle_select(k);
+                // A click selects the camera (its sound plays); it stays selected until
+                // another camera is clicked.
+                self.arrangement.select(k);
             }
             if let Some(k) = &key
                 && !focused
@@ -1772,13 +1773,8 @@ impl eframe::App for App {
                     i.key_pressed(egui::Key::ArrowDown),
                 )
             });
-            // Esc: back to the grid, or (in the grid) clear the selection.
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                if self.arrangement.is_focused() {
-                    self.arrangement.unfocus();
-                } else {
-                    self.arrangement.deselect();
-                }
+            if self.arrangement.is_focused() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.arrangement.unfocus();
             }
             // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
             if self.playback_on && (up || down) {
