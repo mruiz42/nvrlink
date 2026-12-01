@@ -21,6 +21,14 @@ Sound, a proper single-camera view, and connections that hold up.
 - **Snapshot** saves the current picture at full resolution to `Pictures/nvrlink`, named
   after the camera and the time.
 
+### Playback
+- **Cameras stay in step:** every playback tile follows one shared clock, so they show
+  the same moment instead of drifting apart. A tile that falls too far behind catches up
+  by starting again at the current time.
+- Several playback tiles play together reliably on the shared connection.
+- Faster than 1×, Auto quality plays SD, so a 4K camera can keep up.
+- Playback opens on **one camera**; choose a bigger layout for several.
+
 ### Connections
 - **One connection per recorder.** Recorders accept only a few connections in total
   (7 on the test NVR, counting every app and device); nvrlink used one per tile, so

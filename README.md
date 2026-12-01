@@ -124,8 +124,9 @@ time.
 - **🔔** opens the event list: click an event to watch that camera on its own, and
   **↑** / **↓** step through the events of every camera. **‹ Back to grid** (or Esc)
   returns to the layout at the same moment.
-- Playback has its own layout, 2×2 to start with, so the recorder isn't asked to play
-  back every camera at once.
+- Playback has its own layout, one camera to start with (**←** / **→** switch camera);
+  pick a bigger layout to play several cameras in step. Playing many at once is heavy
+  for a recorder, especially faster than 1×.
 - **● Live** goes back to live view.
 
 **Alerts:** while nvrlink is open, a detection makes the camera's tile flash and adds it

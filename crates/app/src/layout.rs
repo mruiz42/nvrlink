@@ -203,8 +203,10 @@ pub struct Arrangement {
     selected: Option<ChannelKey>,
 }
 
+/// One camera: playing several recordings at once is heavy for a recorder, especially
+/// faster than 1x. More is one click away in the toolbar.
 fn default_playback_preset() -> String {
-    "4".to_owned()
+    "1".to_owned()
 }
 
 /// A camera's stream, pinned from the tile's menu.
@@ -496,13 +498,13 @@ mod tests {
         let mut a = Arrangement::new(&keys(7));
         a.set_preset("9");
         a.enter_playback();
-        assert_eq!(a.preset, "4", "playback opens with the 2x2 default");
-        assert_eq!(a.page_count(), 2);
-        a.set_preset("1");
+        assert_eq!(a.preset, "1", "playback opens on one camera");
+        assert_eq!(a.page_count(), 7);
+        a.set_preset("4");
         a.leave_playback();
         assert_eq!(a.preset, "9", "live layout restored");
         a.enter_playback();
-        assert_eq!(a.preset, "1", "playback layout remembered");
+        assert_eq!(a.preset, "4", "playback layout remembered");
         // Entering twice must not overwrite the saved live layout.
         a.enter_playback();
         a.leave_playback();
@@ -512,7 +514,8 @@ mod tests {
     #[test]
     fn focus_shows_one_camera_without_changing_the_layout() {
         let mut a = Arrangement::new(&keys(7));
-        a.enter_playback(); // 2x2, two pages
+        a.enter_playback();
+        a.set_preset("4"); // 2x2, two pages
         a.focus_on("c5");
         assert!(a.is_focused());
         assert_eq!(a.preset().id, "1");
@@ -560,6 +563,7 @@ mod tests {
     fn focus_keeps_the_grid_page_underneath() {
         let mut a = Arrangement::new(&keys(7));
         a.enter_playback();
+        a.set_preset("4");
         a.next_page(); // page 1 of the 2x2
         a.focus_on("c6");
         // Removing another camera while focused must not reset the grid's page.
@@ -583,7 +587,7 @@ mod tests {
     fn old_saves_get_the_playback_default() {
         let a: Arrangement =
             serde_json::from_str(r#"{"preset":"9","slots":["c0"],"page":0}"#).unwrap();
-        assert_eq!(a.playback_preset, "4");
+        assert_eq!(a.playback_preset, "1");
         assert_eq!(a.live_preset, None);
     }
 
