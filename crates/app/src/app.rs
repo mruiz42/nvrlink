@@ -925,17 +925,10 @@ impl App {
             return;
         };
         // The moment in the recording, else the recorder's time now.
-        // The recorder's clock: read at sign-in, else as alerts or playback learnt it.
-        let offset = self
-            .guard
-            .as_ref()
-            .and_then(|g| g.offset())
-            .or_else(|| self.playback.as_ref().and_then(|pb| pb.offset()));
-        let when = pos.unwrap_or_else(|| match (offset, &self.alert_service) {
-            (Some(o), _) => crate::clock::now_local(o),
-            (None, Some(a)) => a.now_local(),
-            (None, None) => crate::clock::now_local(0),
-        });
+        // The recorder's clock (the session reads it once for everyone; UTC if the
+        // device never said).
+        let offset = self.guard.as_ref().and_then(|g| g.offset()).unwrap_or(0);
+        let when = pos.unwrap_or_else(|| crate::clock::now_local(offset));
         let dir = crate::snapshot::pictures_dir().join("nvrlink");
         let result = Arc::new(std::sync::Mutex::new(None));
         let out = result.clone();

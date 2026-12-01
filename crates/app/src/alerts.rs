@@ -428,12 +428,11 @@ impl Task {
     /// One connection's worth of following alerts. `Ok` only when stopped.
     async fn session(&self, state: &mut State) -> anyhow::Result<()> {
         let cam = pipeline::connect(&self.opts).await?;
-        state.offset = cam
-            .get_time()
+        state.offset = pipeline::device_offset(&self.opts.guard, &cam)
             .await
             .ok()
             .flatten()
-            .map_or(0, |t| i64::from(t.offset().whole_seconds()));
+            .unwrap_or(0);
         let offset = state.offset;
         self.offset.store(offset, Ordering::Relaxed);
         let mut pushes = cam.listen_alarms().await?;

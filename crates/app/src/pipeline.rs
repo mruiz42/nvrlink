@@ -342,13 +342,13 @@ pub fn spawn(
     repaint: Repaint,
     rt: &tokio::runtime::Handle,
 ) {
-    // Live: a small queue, so it shows the newest picture, never a backlog. Playback: a
-    // deep one. The recorder sends recordings in bursts, ahead of when they're shown, and
-    // the reader must keep draining them: it shares one connection with every other
-    // stream, and a reader that waits holds them all up.
+    // Live: a small queue, so it shows the newest picture, never a backlog. Playback: the
+    // recorder sends recordings in bursts, ahead of when they're shown; the reader keeps
+    // them in its own backlog (it must never wait: it shares one connection with every
+    // other stream).
     let depth = match &source {
-        // About 40 s at 15 fps, more at higher speeds (the recorder sends faster then).
-        Source::Replay(o) => 600 * o.speed.clamp(1, 4) as usize,
+        // Playback keeps its burst in the reader's backlog (see `Backlog`).
+        Source::Replay(_) => 32,
         _ => 8,
     };
     let (tx, rx) = sync_channel::<Au>(depth);
@@ -687,6 +687,23 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     if o.guard.rejected() {
         return Err(Rejected.into());
     }
+    // After a failure, check the connection still works before handing it out again. The
+    // check runs outside the lock, so other callers aren't held up while it waits.
+    if o.guard.suspect.swap(false, Ordering::Relaxed) {
+        let cam = o.guard.conn.lock().await.clone();
+        if let Some(cam) = cam.filter(|c| !c.is_closed())
+            && !answers(&cam).await
+        {
+            log::info!("the recorder connection stopped working; connecting again");
+            let mut conn = o.guard.conn.lock().await;
+            // Unless someone replaced it meanwhile.
+            if conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cam)) {
+                *conn = None;
+            }
+            drop(conn);
+            let _ = tokio::time::timeout(Duration::from_secs(2), cam.shutdown()).await;
+        }
+    }
     let mut conn = o.guard.conn.lock().await;
     if o.guard.rejected() {
         return Err(Rejected.into());
@@ -694,31 +711,61 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     if o.guard.closed.load(Ordering::Relaxed) {
         return Err(SignedOut.into());
     }
-    // After a failure, a connection that no longer answers at all is replaced. Any reply,
-    // even an error, shows it is alive; a busy recorder gets a generous wait.
-    if o.guard.suspect.swap(false, Ordering::Relaxed)
-        && let Some(cam) = conn.as_ref().filter(|c| !c.is_closed())
-        && tokio::time::timeout(Duration::from_secs(8), cam.version())
-            .await
-            .is_err()
-    {
-        log::info!("the recorder connection stopped answering; connecting again");
-        let _ = cam.shutdown().await;
-        *conn = None;
-    }
     if let Some(cam) = conn.as_ref().filter(|c| !c.is_closed()) {
         return Ok(cam.for_channel(o.channel).await);
     }
     *conn = None;
     let cam = sign_in(o).await?;
-    if let Ok(Ok(Some(t))) = tokio::time::timeout(Duration::from_secs(3), cam.get_time()).await {
-        o.guard
-            .offset
-            .store(i64::from(t.offset().whole_seconds()), Ordering::Relaxed);
-    }
+    // A new sign-in reads the clock again (it may have changed, e.g. for DST).
+    o.guard.offset.store(i64::MIN, Ordering::Relaxed);
+    let _ = device_offset(&o.guard, &cam).await;
     let view = cam.for_channel(o.channel).await;
     *conn = Some(Arc::new(cam));
     Ok(view)
+}
+
+/// Whether the connection still works: any reply within 5 s, even an error one, shows it
+/// does; no reply, or an error saying the socket is gone, shows it doesn't.
+async fn answers(cam: &BcCamera) -> bool {
+    match tokio::time::timeout(Duration::from_secs(5), cam.version()).await {
+        Err(_) => false,
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => !transport_gone(&e),
+    }
+}
+
+/// Errors that mean the connection itself is gone, not that the device refused something.
+fn transport_gone(e: &bc::Error) -> bool {
+    use bc::Error as E;
+    matches!(
+        e,
+        E::Io(_)
+            | E::DroppedConnection
+            | E::DroppedConnectionTry(_)
+            | E::BroadcastDroppedConnectionTry(_)
+            | E::ConnectionShutdown
+            | E::TokioBcSendError
+            | E::TimeoutDisconnected
+            | E::ConnectionUnavailable
+            | E::DroppedSubscriber
+            | E::JoinError(_)
+    )
+}
+
+/// The recorder's UTC offset in seconds: as the session knows it, else read from `cam`
+/// (at most 3 s) and kept for everyone. `None` when the device doesn't say.
+pub(crate) async fn device_offset(guard: &LoginGuard, cam: &BcCamera) -> Result<Option<i64>> {
+    if let Some(o) = guard.offset() {
+        return Ok(Some(o));
+    }
+    let t = tokio::time::timeout(Duration::from_secs(3), cam.get_time())
+        .await
+        .context("the recorder didn't tell its time")??;
+    let o = t.map(|t| i64::from(t.offset().whole_seconds()));
+    if let Some(o) = o {
+        guard.offset.store(o, Ordering::Relaxed);
+    }
+    Ok(o)
 }
 
 /// A new connection to the recorder, signed in.
@@ -949,31 +996,72 @@ async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
     }
 }
 
-/// Queue `au` for the decoder, waiting at most half a second for room: a moment's wait
-/// rides out a burst, but this reader shares the connection with every other stream, so
-/// it must not hold it for long.
-async fn send_briefly(tx: &SyncSender<Au>, mut au: Au) -> Result<(), TrySendError<Au>> {
-    let until = Instant::now() + Duration::from_millis(500);
-    loop {
-        match tx.try_send(au) {
-            Err(TrySendError::Full(back)) if Instant::now() < until => {
-                au = back;
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            r => return r,
+/// Most playback data held back for the decoder per tile (about a minute of an HD
+/// stream): bounds memory however far ahead the recorder sends.
+const BACKLOG_BYTES: usize = 64 << 20;
+
+/// A playback tile's frames received but not yet taken by the decoder. The reader never
+/// waits for the decoder (it shares the connection with every other stream), so bursts
+/// from the recorder wait here; past [`BACKLOG_BYTES`] video skips to the next key frame.
+#[derive(Default)]
+struct Backlog {
+    queue: std::collections::VecDeque<Au>,
+    bytes: usize,
+    /// Dropping video until a key frame (after skipping some).
+    need_key: bool,
+}
+
+impl Backlog {
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Add `au`; false when it was dropped for lack of room.
+    fn push(&mut self, au: Au) -> bool {
+        let video = au.audio.is_none();
+        if video && self.need_key && !au.key {
+            return false;
         }
+        if self.bytes + au.data.len() > BACKLOG_BYTES {
+            if video {
+                self.need_key = true;
+            }
+            return false;
+        }
+        if video {
+            self.need_key = false;
+        }
+        self.bytes += au.data.len();
+        self.queue.push_back(au);
+        true
+    }
+
+    /// Hand the decoder what it has room for; false when it has gone.
+    fn feed(&mut self, tx: &SyncSender<Au>) -> bool {
+        while let Some(au) = self.queue.pop_front() {
+            let n = au.data.len();
+            match tx.try_send(au) {
+                Ok(()) => self.bytes -= n,
+                Err(TrySendError::Full(au)) => {
+                    self.queue.push_front(au);
+                    return true;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        true
     }
 }
 
 /// Playback audio: queued behind the video frames before it, so the decode thread passes
 /// it on as their time comes. Only at 1× and only for the camera being heard.
-fn replay_audio(tile: &Tile, tx: &SyncSender<Au>, speed: u32, codec: AudioCodec, data: Vec<u8>) {
+fn replay_audio(tile: &Tile, backlog: &mut Backlog, speed: u32, codec: AudioCodec, data: Vec<u8>) {
     tile.has_audio.store(true, Ordering::Relaxed);
     if speed != 1 || !tile.audible() {
         return;
     }
-    // Like video, never wait: a full queue drops the sound.
-    let _ = tx.try_send(Au {
+    // In the backlog with the video, so it reaches the decode thread in order.
+    backlog.push(Au {
         data,
         key: false,
         codec: None,
@@ -1016,12 +1104,11 @@ async fn stream_replay(
         return Ok(());
     }
     // Frames carry Unix times; the NVR's search and play messages use its local time.
-    let offset = cam
-        .get_time()
+    let offset = device_offset(&o.live.guard, cam)
         .await
         .ok()
         .flatten()
-        .map_or(0, |t| i64::from(t.offset().whole_seconds()));
+        .unwrap_or(0);
     let mut at = from;
     let mut empty_days = 0;
     while !tile.stopped() {
@@ -1064,7 +1151,7 @@ async fn stream_replay(
         }
         tile.set_state("waiting for video…");
         let mut got_video = false;
-        let mut need_key = false;
+        let mut backlog = Backlog::default();
         let mut rate = DeliveryRate::new();
         // (Unix seconds, µs counter) of the last key frame, to place P-frames in time.
         let mut base: Option<(i64, u32)> = None;
@@ -1073,8 +1160,18 @@ async fn stream_replay(
                 let _ = stream.shutdown().await;
                 return Ok(());
             }
-            let media = match tokio::time::timeout(Duration::from_secs(15), stream.get_data()).await
-            {
+            if !backlog.feed(tx) {
+                let _ = stream.shutdown().await;
+                return Ok(());
+            }
+            // With frames waiting for the decoder, look back often to hand them over.
+            let wait = if backlog.is_empty() {
+                Duration::from_secs(15)
+            } else {
+                Duration::from_millis(10)
+            };
+            let media = match tokio::time::timeout(wait, stream.get_data()).await {
+                Err(_) if !backlog.is_empty() => continue,
                 Err(_) => break, // the device stopped sending: treat as the end
                 Ok(Err(_)) => break,
                 Ok(Ok(Err(e))) => {
@@ -1088,11 +1185,11 @@ async fn stream_replay(
                 BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
                 BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
                 BcMedia::Aac(a) => {
-                    replay_audio(tile, tx, o.speed, AudioCodec::Aac, a.data);
+                    replay_audio(tile, &mut backlog, o.speed, AudioCodec::Aac, a.data);
                     continue;
                 }
                 BcMedia::Adpcm(a) => {
-                    replay_audio(tile, tx, o.speed, AudioCodec::Adpcm, a.data);
+                    replay_audio(tile, &mut backlog, o.speed, AudioCodec::Adpcm, a.data);
                     continue;
                 }
                 _ => continue,
@@ -1128,28 +1225,22 @@ async fn stream_replay(
                 });
                 tile.set_state("playing");
             }
-            // Never wait for the decoder: this reader shares the connection with every
-            // other stream. The queue is deep, so it is only full when decoding can't
-            // keep up; then skip to the next key frame, as live view does.
-            if need_key && !au.key {
-                continue;
-            }
-            match send_briefly(tx, au).await {
-                Ok(()) => need_key = false,
-                Err(TrySendError::Full(_)) => {
-                    log::debug!(
-                        "playback {}: decoder behind, skipping to a key frame",
-                        tile.name
-                    );
-                    need_key = true;
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    let _ = stream.shutdown().await;
-                    return Ok(());
-                }
+            if !backlog.push(au) {
+                log::debug!(
+                    "playback {}: decoder far behind, skipping to a key frame",
+                    tile.name
+                );
             }
         }
         let _ = stream.shutdown().await;
+        // The recording's stream is closed, so waiting here holds up nothing else: let the
+        // decoder show the rest before the next recording starts.
+        while !backlog.is_empty() && !tile.stopped() {
+            if !backlog.feed(tx) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         // Continue with whatever comes after this recording.
         at = end.max(at + 1);
     }
@@ -1233,6 +1324,56 @@ mod tests {
             .expect("must fail");
         assert!(e.downcast_ref::<Rejected>().is_some());
         assert!(is_fatal(&e));
+    }
+
+    fn au(len: usize, key: bool) -> Au {
+        Au {
+            data: vec![0; len],
+            key,
+            codec: None,
+            pts_us: None,
+            pos: None,
+            audio: None,
+        }
+    }
+
+    #[test]
+    fn backlog_feeds_the_decoder_in_order_without_waiting() {
+        let (tx, rx) = sync_channel(2);
+        let mut b = Backlog::default();
+        for (i, key) in [true, false, false, false].into_iter().enumerate() {
+            assert!(b.push(au(10 + i, key)));
+        }
+        // Room for two: the rest stay in the backlog, and feeding never blocks.
+        assert!(b.feed(&tx));
+        assert_eq!(b.queue.len(), 2);
+        assert_eq!(rx.try_recv().unwrap().data.len(), 10);
+        assert_eq!(rx.try_recv().unwrap().data.len(), 11);
+        assert!(b.feed(&tx));
+        assert!(b.is_empty());
+        assert_eq!(b.bytes, 0);
+        assert_eq!(rx.try_recv().unwrap().data.len(), 12);
+        drop(rx);
+        assert!(b.push(au(1, true)));
+        assert!(!b.feed(&tx), "the decoder has gone");
+    }
+
+    #[test]
+    fn a_full_backlog_skips_to_the_next_key_frame() {
+        let mut b = Backlog::default();
+        assert!(b.push(au(BACKLOG_BYTES - 10, true)));
+        // No room: dropped, and every P-frame after it until a key frame.
+        assert!(!b.push(au(20, false)));
+        assert!(!b.push(au(1, false)));
+        // Sound isn't held to key frames: it goes in while there is room.
+        let mut sound = au(5, false);
+        sound.audio = Some(AudioCodec::Aac);
+        assert!(b.push(sound));
+        b.queue.clear();
+        b.bytes = 0;
+        assert!(!b.push(au(1, false)), "still waiting for a key frame");
+        assert!(b.push(au(1, true)));
+        assert!(b.push(au(1, false)));
     }
 
     #[tokio::test]

@@ -303,11 +303,10 @@ impl Playback {
                 // password was rejected or playback has closed (only this task holds
                 // `shared` then).
                 let offset = loop {
-                    let r = retrying(&opts, |cam| async move {
-                        Ok(cam
-                            .get_time()
-                            .await?
-                            .map(|t| i64::from(t.offset().whole_seconds())))
+                    let guard = opts.guard.clone();
+                    let r = retrying(&opts, |cam| {
+                        let guard = guard.clone();
+                        async move { pipeline::device_offset(&guard, &cam).await }
                     })
                     .await;
                     match r {
