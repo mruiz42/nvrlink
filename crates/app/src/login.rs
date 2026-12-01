@@ -83,10 +83,65 @@ impl Remembered {
 
     /// Delete the saved password (if any) from the credential store.
     pub fn forget_password(&mut self) {
+        self.forget_password_with(&mut keychain_forget);
+    }
+
+    /// `forget_password` with the delete passed in (tests use a fake keychain).
+    fn forget_password_with(&mut self, forget: &mut Forget) {
         if self.saved_password {
-            creds::forget(&self.user, &self.host, self.port);
+            forget(self);
             self.saved_password = false;
         }
+    }
+}
+
+/// Deletes one device's saved password; the real one is `keychain_forget`.
+pub type Forget<'a> = dyn FnMut(&Remembered) + 'a;
+
+/// Delete `r`'s entry from the OS credential store.
+pub fn keychain_forget(r: &Remembered) {
+    creds::forget(&r.user, &r.host, r.port);
+}
+
+/// At start: delete every remembered device's saved password that went 14 days without
+/// a sign-in (not just the last connection's, which `LoginForm::new` also covers).
+pub fn expire_saved(devices: &mut [Remembered], now: u64, forget: &mut Forget) {
+    for d in devices
+        .iter_mut()
+        .filter(|d| creds::expired(d.last_sign_in, now))
+    {
+        d.forget_password_with(forget);
+    }
+}
+
+/// Sign out, or a rejected password: delete the saved password of the device `is`
+/// picks, in the device list and in the last connection. Other devices keep theirs.
+pub fn forget_saved_password(
+    devices: &mut [Remembered],
+    last: &mut Option<Remembered>,
+    is: impl Fn(&Remembered) -> bool,
+    forget: &mut Forget,
+) {
+    for d in devices.iter_mut().filter(|d| is(d)) {
+        d.forget_password_with(forget);
+    }
+    if let Some(r) = last.as_mut().filter(|r| is(r)) {
+        // Same keychain entry as the listed device's (if it's listed): delete it once more
+        // in case it isn't; a missing entry is not an error.
+        r.forget_password_with(forget);
+    }
+}
+
+/// Remove device: drop it from the device list, and from the last connection (which the
+/// sign-in form would otherwise open on), falling back to the next device.
+pub fn forget_device(
+    devices: &mut Vec<Remembered>,
+    last: &mut Option<Remembered>,
+    is: impl Fn(&Remembered) -> bool,
+) {
+    devices.retain(|d| !is(d));
+    if last.as_ref().is_some_and(&is) {
+        *last = devices.first().cloned();
     }
 }
 
@@ -681,5 +736,135 @@ mod tests {
         let (msg, forget) = friendly_error(&weak);
         assert!(!forget);
         assert!(msg.contains("encrypted"));
+    }
+
+    fn dev(host: &str, user: &str, saved: bool, last_sign_in: u64) -> Remembered {
+        Remembered {
+            host: host.into(),
+            user: user.into(),
+            saved_password: saved,
+            last_sign_in,
+            ..Default::default()
+        }
+    }
+
+    /// A fake keychain: records the accounts it was asked to delete.
+    fn recorder(deleted: &mut Vec<String>) -> impl FnMut(&Remembered) + '_ {
+        |r| deleted.push(format!("{}@{}:{}", r.user, r.host, r.port))
+    }
+
+    const DAY: u64 = 24 * 60 * 60;
+
+    #[test]
+    fn every_expired_device_loses_its_saved_password() {
+        let now = 100 * DAY;
+        let mut devs = vec![
+            dev("192.0.2.10", "admin", true, now - DAY),
+            dev("192.0.2.11", "admin", true, now - 15 * DAY),
+            dev("192.0.2.12", "viewer", true, now - 30 * DAY),
+            dev("192.0.2.13", "admin", false, now - 30 * DAY),
+        ];
+        let mut deleted = Vec::new();
+        expire_saved(&mut devs, now, &mut recorder(&mut deleted));
+        assert_eq!(deleted, ["admin@192.0.2.11:9000", "viewer@192.0.2.12:9000"]);
+        let saved: Vec<bool> = devs.iter().map(|d| d.saved_password).collect();
+        assert_eq!(saved, [true, false, false, false]);
+    }
+
+    #[test]
+    fn sign_out_deletes_only_that_devices_password() {
+        let mut devs = vec![
+            dev("192.0.2.10", "admin", true, 1),
+            dev("192.0.2.11", "admin", true, 1),
+        ];
+        let mut last = Some(dev("192.0.2.11", "admin", true, 1));
+        let mut deleted = Vec::new();
+        let target = dev("192.0.2.11", "admin", false, 0);
+        forget_saved_password(
+            &mut devs,
+            &mut last,
+            |r| r.same_device(&target),
+            &mut recorder(&mut deleted),
+        );
+        // Listed and last connection are one keychain entry; deleting it twice is harmless.
+        assert!(deleted.iter().all(|a| a == "admin@192.0.2.11:9000"));
+        assert!(!deleted.is_empty());
+        assert!(
+            devs[0].saved_password,
+            "the other device keeps its password"
+        );
+        assert!(!devs[1].saved_password);
+        assert_eq!(devs.len(), 2, "signing out keeps the device listed");
+        assert!(!last.unwrap().saved_password);
+    }
+
+    #[test]
+    fn a_rejection_on_another_device_leaves_the_last_connection_alone() {
+        let mut devs = vec![
+            dev("192.0.2.10", "admin", true, 1),
+            dev("192.0.2.11", "admin", true, 1),
+        ];
+        let mut last = Some(dev("192.0.2.10", "admin", true, 1));
+        let mut deleted = Vec::new();
+        let target = dev("192.0.2.11", "admin", false, 0);
+        forget_saved_password(
+            &mut devs,
+            &mut last,
+            |r| r.same_device(&target),
+            &mut recorder(&mut deleted),
+        );
+        assert_eq!(deleted, ["admin@192.0.2.11:9000"]);
+        assert!(last.unwrap().saved_password);
+        assert!(devs[0].saved_password);
+    }
+
+    #[test]
+    fn removing_a_device_drops_it_from_the_list_and_the_last_connection() {
+        let mut devs = vec![
+            dev("192.0.2.10", "admin", false, 1),
+            dev("192.0.2.11", "admin", false, 1),
+        ];
+        let mut last = Some(dev("192.0.2.10", "admin", false, 1));
+        let target = dev("192.0.2.10", "admin", false, 0);
+        forget_device(&mut devs, &mut last, |r| r.same_device(&target));
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].host, "192.0.2.11");
+        assert_eq!(last.unwrap().host, "192.0.2.11");
+
+        // Removing the last one leaves no last connection to prefill the form with.
+        let mut last = Some(dev("192.0.2.11", "admin", false, 1));
+        let target = dev("192.0.2.11", "admin", false, 0);
+        forget_device(&mut devs, &mut last, |r| r.same_device(&target));
+        assert!(devs.is_empty());
+        assert!(last.is_none());
+    }
+
+    #[test]
+    fn upsert_moves_the_device_first_and_keeps_what_it_knew() {
+        let mut devs = vec![
+            dev("192.0.2.10", "admin", false, 1),
+            Remembered {
+                label: "Recorder".into(),
+                channel_count: 8,
+                ..dev("192.0.2.11", "admin", false, 1)
+            },
+        ];
+        upsert(&mut devs, dev("192.0.2.11", "admin", true, 2));
+        assert_eq!(devs.len(), 2);
+        assert_eq!(devs[0].host, "192.0.2.11");
+        assert_eq!(devs[0].label, "Recorder");
+        assert_eq!(devs[0].channel_count, 8);
+        assert!(devs[0].saved_password);
+        assert_eq!(devs[0].last_sign_in, 2);
+        // A new name and count win over the old ones.
+        upsert(
+            &mut devs,
+            Remembered {
+                label: "NVR".into(),
+                channel_count: 4,
+                ..dev("192.0.2.11", "admin", true, 3)
+            },
+        );
+        assert_eq!((devs[0].label.as_str(), devs[0].channel_count), ("NVR", 4));
     }
 }

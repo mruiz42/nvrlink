@@ -498,6 +498,11 @@ impl App {
             let info = s.remembered("");
             app.add_device(s, info);
         } else if app.login.is_some() && !init.host_override {
+            login::expire_saved(
+                &mut app.known,
+                creds::now_secs(),
+                &mut login::keychain_forget,
+            );
             // Saved devices with a saved password connect by themselves; the sign-in form
             // is only for when there are none.
             for info in app.known.clone() {
@@ -601,20 +606,17 @@ impl App {
         }
         self.connecting
             .retain(|c| device_prefix(&c.info.host, c.info.port) != prefix);
-        for k in &mut self.known {
-            if device_prefix(&k.host, k.port) == prefix && forget_password {
-                k.forget_password();
-            }
-        }
-        if let Some(r) = &mut self.remembered
-            && device_prefix(&r.host, r.port) == prefix
-            && forget_password
-        {
-            r.saved_password = false;
+        let is = |r: &Remembered| device_prefix(&r.host, r.port) == prefix;
+        if forget_password {
+            login::forget_saved_password(
+                &mut self.known,
+                &mut self.remembered,
+                is,
+                &mut login::keychain_forget,
+            );
         }
         if forget_device {
-            self.known
-                .retain(|k| device_prefix(&k.host, k.port) != prefix);
+            login::forget_device(&mut self.known, &mut self.remembered, is);
             self.arrangement.remove_device(prefix);
             self.offline.remove(prefix);
         }
@@ -731,16 +733,12 @@ impl App {
                     if rejected {
                         // The saved password no longer works: delete it (and never try it
                         // again: devices lock the account after a few wrong passwords).
-                        for k in &mut self.known {
-                            if k.same_device(&c.info) {
-                                k.forget_password();
-                            }
-                        }
-                        if let Some(r) = &mut self.remembered
-                            && r.same_device(&c.info)
-                        {
-                            r.saved_password = false;
-                        }
+                        login::forget_saved_password(
+                            &mut self.known,
+                            &mut self.remembered,
+                            |r| r.same_device(&c.info),
+                            &mut login::keychain_forget,
+                        );
                     }
                     self.offline.insert(prefix, e);
                 }
