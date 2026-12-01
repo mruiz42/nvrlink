@@ -1226,7 +1226,10 @@ mod tests {
         let before = pb.started;
         pb.settle(false);
         assert!(pb.seeking.is_none());
-        assert_eq!(pb.started, before, "the clock only restarts when video arrives");
+        assert_eq!(
+            pb.started, before,
+            "the clock only restarts when video arrives"
+        );
     }
 
     #[test]
@@ -1240,7 +1243,10 @@ mod tests {
             end: 5_010,
         };
         pb.select(&item);
-        assert_eq!(pb.focus_request.take().as_deref(), Some("192.0.2.10:9000/ch3"));
+        assert_eq!(
+            pb.focus_request.take().as_deref(),
+            Some("192.0.2.10:9000/ch3")
+        );
     }
 
     #[test]
