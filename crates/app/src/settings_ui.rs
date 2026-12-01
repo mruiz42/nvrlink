@@ -12,7 +12,6 @@ pub enum Section {
     #[default]
     Account,
     Video,
-    Cameras,
     Display,
     Alerts,
     About,
@@ -24,7 +23,6 @@ impl Section {
         Some(match s {
             "account" => Section::Account,
             "video" => Section::Video,
-            "cameras" => Section::Cameras,
             "display" => Section::Display,
             "alerts" => Section::Alerts,
             "about" => Section::About,
@@ -32,10 +30,9 @@ impl Section {
         })
     }
 
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 5] = [
         Section::Account,
         Section::Video,
-        Section::Cameras,
         Section::Display,
         Section::Alerts,
         Section::About,
@@ -44,7 +41,6 @@ impl Section {
         match self {
             Section::Account => "Account",
             Section::Video => "Video",
-            Section::Cameras => "Cameras",
             Section::Display => "Display",
             Section::Alerts => "Alerts",
             Section::About => "About",
@@ -56,17 +52,15 @@ impl Section {
 pub struct Context<'a> {
     /// "user @ host:port", when signed in to a device.
     pub account: Option<String>,
-    /// The device's cameras, for the Cameras section.
+    /// The device's cameras, for the per-camera lists under Video and Alerts.
     pub cameras: &'a [Camera],
     /// Hardware decoding was turned off on the command line (`--hw off`).
     pub hw_forced_off: bool,
     /// Where alerts come from, and any notification / sound problems.
     pub alert_status: Vec<String>,
-    /// Cameras pinned to HD or SD from their tile menu: (name, "HD" / "SD").
-    pub pins: Vec<(String, &'static str)>,
 }
 
-/// One camera as the Cameras section shows it.
+/// One camera in the per-camera lists.
 pub struct Camera {
     pub key: String,
     pub name: String,
@@ -138,7 +132,6 @@ pub fn show(
                     match section {
                         Section::Account => account(ui, cx, &mut action),
                         Section::Video => video(ui, s, cx, &mut action),
-                        Section::Cameras => cameras(ui, s, cx, &mut action),
                         Section::Display => display(ui, s),
                         Section::Alerts => alerts(ui, s, cx),
                         Section::About => about(ui),
@@ -210,31 +203,50 @@ fn video(ui: &mut egui::Ui, s: &mut Settings, cx: &Context, action: &mut Option<
             ui.radio_value(&mut s.video.resolution, r, r.label());
             ui.indent(r.label(), |ui| help(ui, r.help()));
         }
-        ui.add_space(4.0);
-        help(
-            ui,
-            "Pin a camera to HD or SD under Cameras, or from its tile's right-click menu.",
-        );
     });
-    group(ui, |ui| {
-        ui.label(RichText::new("Pinned cameras").size(14.0));
-        ui.add_space(4.0);
-        if cx.pins.is_empty() {
-            help(ui, "None: every camera follows the stream quality setting.");
-        } else {
-            for (name, pin) in &cx.pins {
-                ui.label(format!("{name}: always {pin}"));
-            }
+    if !cx.cameras.is_empty() {
+        group(ui, |ui| {
+            ui.label(RichText::new("Each camera").size(14.0));
+            help(
+                ui,
+                "Pin a camera to HD or SD whatever the setting above. The tile's right-click \
+                 menu does the same.",
+            );
             ui.add_space(4.0);
-            if ui
-                .button("Clear pins")
-                .on_hover_text("Let every camera follow the stream quality setting again")
-                .clicked()
-            {
-                *action = Some(Action::ClearPins);
+            camera_rows(ui, cx, |ui, cam| {
+                ui.horizontal(|ui| {
+                    for (label, pin, hint) in [
+                        ("Default", None, "Follows the stream quality above"),
+                        (
+                            "HD",
+                            Some(Pin::Hd),
+                            "Always the full-resolution main stream",
+                        ),
+                        ("SD", Some(Pin::Sd), "Always the low-resolution sub stream"),
+                    ] {
+                        if ui
+                            .radio(cam.pin == pin, label)
+                            .on_hover_text(hint)
+                            .clicked()
+                            && cam.pin != pin
+                        {
+                            *action = Some(Action::Pin(cam.key.clone(), pin));
+                        }
+                    }
+                });
+            });
+            if cx.cameras.iter().any(|c| c.pin.is_some()) {
+                ui.add_space(6.0);
+                if ui
+                    .button("Set all to Default")
+                    .on_hover_text("Let every camera follow the stream quality setting again")
+                    .clicked()
+                {
+                    *action = Some(Action::ClearPins);
+                }
             }
-        }
-    });
+        });
+    }
     group(ui, |ui| {
         ui.add_enabled_ui(!cx.hw_forced_off, |ui| {
             toggle(
@@ -262,79 +274,36 @@ fn kind_checkboxes(ui: &mut egui::Ui, kinds: &mut [bool; 4]) {
     }
 }
 
-fn cameras(ui: &mut egui::Ui, s: &mut Settings, cx: &Context, action: &mut Option<Action>) {
-    title(ui, "Cameras");
-    if cx.cameras.is_empty() {
-        group(ui, |ui| {
-            help(
-                ui,
-                "Not signed in to a device (showing recordings from files).",
-            );
+/// One row per camera: its name and model, then `add` for its settings.
+fn camera_rows(ui: &mut egui::Ui, cx: &Context, mut add: impl FnMut(&mut egui::Ui, &Camera)) {
+    for (i, cam) in cx.cameras.iter().enumerate() {
+        if i > 0 {
+            ui.separator();
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&cam.name).strong());
+            if let Some(m) = &cam.model {
+                ui.label(RichText::new(m).weak());
+            }
         });
-        return;
+        ui.indent(("camera", &cam.key), |ui| add(ui, cam));
     }
-    let a = &mut s.alerts;
-    for cam in cx.cameras {
-        group(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&cam.name).size(15.0).strong());
-                if let Some(m) = &cam.model {
-                    ui.label(RichText::new(m).weak());
-                }
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Quality");
-                ui.add_space(6.0);
-                for (label, pin, hint) in [
-                    ("Default", None, "Follows Stream quality under Video"),
-                    (
-                        "HD",
-                        Some(Pin::Hd),
-                        "Always the full-resolution main stream",
-                    ),
-                    ("SD", Some(Pin::Sd), "Always the low-resolution sub stream"),
-                ] {
-                    if ui
-                        .radio(cam.pin == pin, label)
-                        .on_hover_text(hint)
-                        .clicked()
-                        && cam.pin != pin
-                    {
-                        *action = Some(Action::Pin(cam.key.clone(), pin));
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            let mut on = a.camera_on(&cam.key);
-            ui.add_enabled_ui(a.enabled, |ui| {
-                if ui.checkbox(&mut on, "Alerts").changed() {
-                    a.set_camera(&cam.key, on);
-                }
-                ui.add_enabled_ui(on, |ui| {
-                    ui.indent(("kinds", &cam.key), |ui| {
-                        let own = a.has_own_kinds(&cam.key);
-                        let mut want = own;
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut want, false, "Same as all cameras");
-                            ui.radio_value(&mut want, true, "Its own choice");
-                        });
-                        if want != own {
-                            a.set_own_kinds(&cam.key, want);
-                        }
-                        if let Some(kinds) = a.camera_kinds.get_mut(&cam.key) {
-                            ui.horizontal_wrapped(|ui| kind_checkboxes(ui, kinds));
-                        }
-                    });
-                });
-            });
-        });
-    }
-    if !s.alerts.enabled {
-        help(
-            ui,
-            "Alerts are off for every camera. Turn them on under Alerts.",
-        );
+}
+
+/// The kinds switched on, for "Default (Person, Vehicle)".
+fn kinds_summary(kinds: &[bool; 4]) -> String {
+    let on: Vec<&str> = [Kind::Person, Kind::Vehicle, Kind::Animal, Kind::Motion]
+        .into_iter()
+        .filter(|k| kinds[k.index()])
+        .map(|k| match k {
+            Kind::Motion => "Any motion",
+            k => k.label(),
+        })
+        .collect();
+    if on.is_empty() {
+        "nothing".into()
+    } else {
+        on.join(", ")
     }
 }
 
@@ -405,7 +374,7 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
             });
         });
         group(ui, |ui| {
-            ui.label(RichText::new("What to alert on (all cameras)").size(14.0));
+            ui.label(RichText::new("What to alert on").size(14.0));
             ui.add_space(4.0);
             kind_checkboxes(ui, &mut a.kinds);
             help(
@@ -423,11 +392,37 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
             });
         });
         if !cx.cameras.is_empty() {
-            help(
-                ui,
-                "Switch alerts off for a camera, or give it its own choice of what to alert \
-                 on, under Cameras.",
-            );
+            group(ui, |ui| {
+                ui.label(RichText::new("Each camera").size(14.0));
+                help(
+                    ui,
+                    "Switch alerts off for a camera, or give it its own choice of what to \
+                     alert on.",
+                );
+                ui.add_space(4.0);
+                let default = format!("Default ({})", kinds_summary(&a.kinds));
+                camera_rows(ui, cx, |ui, cam| {
+                    let mut on = a.camera_on(&cam.key);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.checkbox(&mut on, "Alerts").changed() {
+                            a.set_camera(&cam.key, on);
+                        }
+                        ui.add_enabled_ui(on, |ui| {
+                            let own = a.has_own_kinds(&cam.key);
+                            let mut want = own;
+                            ui.radio_value(&mut want, false, &default)
+                                .on_hover_text("What to alert on, above");
+                            ui.radio_value(&mut want, true, "Its own choice");
+                            if want != own {
+                                a.set_own_kinds(&cam.key, want);
+                            }
+                        });
+                    });
+                    if on && let Some(kinds) = a.camera_kinds.get_mut(&cam.key) {
+                        ui.horizontal_wrapped(|ui| kind_checkboxes(ui, kinds));
+                    }
+                });
+            });
         }
     });
 }

@@ -437,19 +437,6 @@ impl App {
             account,
             cameras: &cameras,
             hw_forced_off: matches!(self.hw, HwMode::Off),
-            pins: {
-                let mut v: Vec<(String, &'static str)> = self
-                    .arrangement
-                    .pins
-                    .iter()
-                    .map(|(k, p)| {
-                        let name = self.channel(k).map_or(k.clone(), |c| c.name.clone());
-                        (name, if *p == Pin::Hd { "HD" } else { "SD" })
-                    })
-                    .collect();
-                v.sort();
-                v
-            },
             alert_status: {
                 let mut v = Vec::new();
                 if let Some(svc) = &self.alert_service {
