@@ -192,6 +192,41 @@ pub fn forget_unencrypted(
     }
 }
 
+/// Remember for this device (the form's offer): `host`:`port` in `devices` may connect
+/// without encryption from now on.
+pub fn remember_unencrypted(devices: &mut [Remembered], host: &str, port: u16) {
+    for d in devices
+        .iter_mut()
+        .filter(|d| d.host == host && d.port == port)
+    {
+        d.allow_unencrypted = true;
+    }
+}
+
+/// What to do with a session (or a finished sign-in) whose permission to skip encryption
+/// may have been withdrawn since it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recheck {
+    /// Still allowed (or it encrypts anyway and was never allowed otherwise): nothing.
+    Keep,
+    /// No longer allowed, but it is encrypted: keep it, requiring AES from now on.
+    RequireAes,
+    /// No longer allowed and not encrypted: end it.
+    Refuse,
+}
+
+/// `allowed`: whether the device may still connect without encryption (see
+/// `allows_unencrypted`); `encryption`: what the session agreed to, if it signed in.
+pub fn recheck(allowed: bool, encryption: Option<bc::bc_protocol::Encryption>) -> Recheck {
+    if allowed {
+        Recheck::Keep
+    } else if encryption.is_some_and(|e| e.is_strong()) {
+        Recheck::RequireAes
+    } else {
+        Recheck::Refuse
+    }
+}
+
 /// Whether a sign-in to `host`:`port` may accept a device that won't encrypt: with
 /// `--allow-unencrypted` (`cli`, every device, this run), or when that exact device in
 /// `known` (the device list) has a remembered exception. Never any other address or port.
@@ -230,8 +265,12 @@ pub fn upsert(
         if r.channel_count == 0 {
             r.channel_count = old.channel_count;
         }
-        // A sign-in doesn't drop an exception; only Remove exception or Remove device do.
-        r.allow_unencrypted |= old.allow_unencrypted;
+        // The exception comes from the list only: `r` may be a stale copy (a sign-in started
+        // before Remove exception) and must not bring it back. A new one is added with
+        // `remember_unencrypted`.
+        r.allow_unencrypted = old.allow_unencrypted;
+    } else {
+        r.allow_unencrypted = false;
     }
     devices.insert(0, r);
     while devices.len() > MAX_DEVICES {
@@ -462,6 +501,9 @@ struct Attempt {
     user: String,
     password: Arc<String>,
     using_saved: bool,
+    /// Encryption may be skipped only because of the device's exception (not the offer or
+    /// `--allow-unencrypted`): checked again when the sign-in ends.
+    via_exception: bool,
 }
 
 /// Connect without encryption, offered after `host`:`port` refused encryption. Kept only
@@ -592,13 +634,34 @@ impl LoginForm {
     }
 
     /// The devices of `known` (the device list) allowed to connect without encryption.
-    pub fn with_exceptions(mut self, known: &[Remembered]) -> Self {
-        self.exceptions = known
-            .iter()
-            .filter(|k| k.allow_unencrypted)
-            .map(|k| (k.host.clone(), k.port))
-            .collect();
-        self
+    /// Set before every frame from the live list, so Remove exception applies to a form
+    /// already open.
+    pub fn set_exceptions(&mut self, known: &[Remembered]) {
+        self.exceptions.clear();
+        self.exceptions.extend(
+            known
+                .iter()
+                .filter(|k| k.allow_unencrypted)
+                .map(|k| (k.host.clone(), k.port)),
+        );
+    }
+
+    /// The finished sign-in skipped encryption only on the device's exception, and the
+    /// exception has been removed since. Encrypted after all: it stays, requiring AES from
+    /// now on.
+    fn exception_withdrawn(&self, session: &Session) -> bool {
+        let Some(a) = self.attempt.as_ref().filter(|a| a.via_exception) else {
+            return false;
+        };
+        let allowed = self.allow_weak_for(&a.host, a.port);
+        match recheck(allowed, session.guard.encryption()) {
+            Recheck::Keep => false,
+            Recheck::RequireAes => {
+                session.guard.require_aes();
+                false
+            }
+            Recheck::Refuse => true,
+        }
     }
 
     /// Whether a sign-in to `host`:`port` from this form may accept no encryption.
@@ -704,7 +767,7 @@ impl LoginForm {
             self.error = Some("Fake devices (NVRLINK_FAKE_DEVICES): nothing connects.".into());
             return;
         }
-        let kept = unencrypted.as_ref().and_then(|o| o.password.clone());
+        let kept = self.kept_password(unencrypted.as_ref());
         let (host, port, channels) = match self.validate(kept.is_none()) {
             Ok(v) => v,
             Err(e) => {
@@ -741,6 +804,9 @@ impl LoginForm {
             }
         };
         let user = self.user.trim().to_owned();
+        let via_exception = unencrypted.is_none()
+            && !self.opts.allow_weak
+            && self.allow_weak_for(&host.to_string(), port);
         let opts = ConnectOpts {
             allow_weak: unencrypted.is_some() || self.allow_weak_for(&host.to_string(), port),
             ..self.opts
@@ -752,11 +818,21 @@ impl LoginForm {
             user: user.clone(),
             password: password.clone(),
             using_saved: self.using_saved,
+            via_exception,
         });
         self.pending = Some(sign_in(
             rt, repaint, host, port, user, password, channels, opts,
         ));
         self.error = None;
+    }
+
+    /// The password Connect without encryption reuses from the refused attempt: none when
+    /// one has been typed since (it wins: resending the old one could count toward the
+    /// device's lockout), or when the offer kept none.
+    fn kept_password(&self, offer: Option<&UnencryptedOffer>) -> Option<Arc<String>> {
+        offer
+            .and_then(|o| o.password.clone())
+            .filter(|_| self.password.is_empty())
     }
 
     /// The offer to connect without encryption, under the form while it applies.
@@ -952,6 +1028,20 @@ impl LoginForm {
         }
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
+                Ok(Ok(session)) if self.exception_withdrawn(&session) => {
+                    // Remove exception while it signed in: it went unencrypted on a
+                    // permission it no longer has. End it and ask, as on a refusal.
+                    self.pending = None;
+                    let g = session.guard.clone();
+                    rt.spawn(async move { g.disconnect().await });
+                    self.offer = self.attempt.take().map(UnencryptedOffer::from_attempt);
+                    self.error = Some(
+                        "This device didn't encrypt the connection, and its exception was \
+                         removed meanwhile, so nvrlink disconnected it."
+                            .into(),
+                    );
+                    self.focus_password = true;
+                }
                 Ok(Ok(session)) => {
                     let remembered = session.remembered(self.channels.trim());
                     self.pending = None;
@@ -1164,8 +1254,11 @@ impl LoginForm {
             });
             if let Some(i) = forget {
                 let d = self.devices.remove(i);
-                // Whatever its flag says, as on Remove device (see `forget_device`).
-                keychain_forget(&d);
+                // Whatever its flag says, as on Remove device (see `forget_device`). Fake
+                // devices (offline) have no keychain entry to touch.
+                if !self.offline {
+                    keychain_forget(&d);
+                }
                 if d.same_device(&self.saved) {
                     self.saved.saved_password = false;
                 }
@@ -1331,8 +1424,17 @@ mod tests {
             user: "admin".into(),
             password: Arc::new("pw".into()),
             using_saved: false,
+            via_exception: false,
         });
         assert!(offer.applies("192.0.2.26", "9000", "admin"));
+        // A password typed after the refusal is the one used.
+        let mut f = LoginForm::new(Remembered::default(), opts_strict());
+        assert_eq!(
+            f.kept_password(Some(&offer)).as_deref().map(String::as_str),
+            Some("pw")
+        );
+        f.password = "typed".into();
+        assert!(f.kept_password(Some(&offer)).is_none());
         assert!(offer.applies(" 192.0.2.26 ", " 9000", "admin "));
         assert!(!offer.applies("192.0.2.27", "9000", "admin"));
         assert!(!offer.applies("192.0.2.26", "9001", "admin"));
@@ -1366,10 +1468,56 @@ mod tests {
             excepted("192.0.2.25", 9000),
             dev("192.0.2.10", "admin", false, 1),
         ];
-        let f = LoginForm::new(Remembered::default(), opts).with_exceptions(&known);
+        let mut known = known;
+        let mut f = LoginForm::new(Remembered::default(), opts);
+        f.set_exceptions(&known);
         assert!(f.allow_weak_for("192.0.2.25", 9000));
         assert!(!f.allow_weak_for("192.0.2.10", 9000));
         assert!(!f.allow_weak_for("192.0.2.25", 8000));
+        // Remove exception while the form is open: the next frame's list applies.
+        forget_unencrypted(&mut known, &mut None, |r| r.host == "192.0.2.25");
+        f.set_exceptions(&known);
+        assert!(!f.allow_weak_for("192.0.2.25", 9000));
+    }
+
+    #[test]
+    fn a_stale_copy_never_brings_a_removed_exception_back() {
+        // A sign-in started with the exception (its copy says allowed) …
+        let mut devices = vec![excepted("192.0.2.25", 9000)];
+        let stale = devices[0].clone();
+        // … the user removes it meanwhile, and then the sign-in completes.
+        forget_unencrypted(&mut devices, &mut None, |r| r.host == "192.0.2.25");
+        upsert(&mut devices, stale.clone(), |_| false, &mut |_| {});
+        assert!(!devices[0].allow_unencrypted);
+        // Nor does a copy of a device not in the list add one.
+        let mut empty = Vec::new();
+        upsert(&mut empty, stale, |_| false, &mut |_| {});
+        assert!(!empty[0].allow_unencrypted);
+        // Only Remember for this device does, for that device alone.
+        devices.push(dev("192.0.2.10", "admin", false, 1));
+        remember_unencrypted(&mut devices, "192.0.2.25", 9000);
+        assert!(devices[0].allow_unencrypted && !devices[1].allow_unencrypted);
+    }
+
+    #[test]
+    fn a_withdrawn_exception_ends_unencrypted_sessions_and_tightens_encrypted_ones() {
+        use bc::bc_protocol::Encryption;
+        assert_eq!(recheck(true, Some(Encryption::None)), Recheck::Keep);
+        assert_eq!(
+            recheck(false, Some(Encryption::FullAes)),
+            Recheck::RequireAes
+        );
+        assert_eq!(recheck(false, Some(Encryption::Aes)), Recheck::RequireAes);
+        assert_eq!(recheck(false, Some(Encryption::BcEncrypt)), Recheck::Refuse);
+        assert_eq!(recheck(false, Some(Encryption::None)), Recheck::Refuse);
+        assert_eq!(recheck(false, None), Recheck::Refuse);
+    }
+
+    fn opts_strict() -> ConnectOpts {
+        ConnectOpts {
+            stream: StreamKind::Sub,
+            allow_weak: false,
+        }
     }
 
     fn dev(host: &str, user: &str, saved: bool, last_sign_in: u64) -> Remembered {

@@ -257,8 +257,13 @@ pub struct LoginGuard {
     replay_turn: tokio::sync::Mutex<()>,
     /// The device's UTC offset in seconds (read at sign-in; `i64::MIN` until then).
     offset: std::sync::atomic::AtomicI64,
-    /// Accept devices that don't agree to AES (`--allow-unencrypted`).
-    pub allow_weak: bool,
+    /// Accept a device that doesn't agree to AES (`--allow-unencrypted`, or the device's
+    /// exception). Atomic so Remove exception can revoke it for a running session's later
+    /// reconnects (see `require_aes`).
+    allow_weak: AtomicBool,
+    /// A sign-in of this session stopped because the device refused AES (the app offers
+    /// connecting without it).
+    refused_encryption: AtomicBool,
     /// What the device agreed to at its last sign-in (`None` before one), for Settings →
     /// Devices. A plain mutex: the UI reads it without touching the connection lock.
     encryption: Mutex<Option<bc::bc_protocol::Encryption>>,
@@ -273,7 +278,8 @@ impl LoginGuard {
             suspect: AtomicBool::new(false),
             replay_turn: tokio::sync::Mutex::new(()),
             offset: std::sync::atomic::AtomicI64::new(i64::MIN),
-            allow_weak,
+            allow_weak: AtomicBool::new(allow_weak),
+            refused_encryption: AtomicBool::new(false),
             encryption: Mutex::new(None),
         })
     }
@@ -284,6 +290,19 @@ impl LoginGuard {
     /// Record what the device agreed to at sign-in.
     pub fn note_encryption(&self, e: bc::bc_protocol::Encryption) {
         *lock(&self.encryption) = Some(e);
+    }
+    /// Whether a sign-in through this guard may accept a device that won't encrypt.
+    pub fn allows_weak(&self) -> bool {
+        self.allow_weak.load(Ordering::Relaxed)
+    }
+    /// From now on every sign-in through this guard requires AES (Remove exception on a
+    /// session that is encrypted: it stays, but must not downgrade on a reconnect).
+    pub fn require_aes(&self) {
+        self.allow_weak.store(false, Ordering::Relaxed);
+    }
+    /// A sign-in stopped because the device refused AES: sign in again (with the offer).
+    pub fn refused_encryption(&self) -> bool {
+        self.refused_encryption.load(Ordering::Relaxed)
     }
     /// The device rejected the user name or password: sign in again.
     pub fn rejected(&self) -> bool {
@@ -1022,7 +1041,7 @@ async fn sign_in(o: &LiveOpts) -> Result<BcCamera> {
         .context("timed out connecting")?
         .context("could not connect")?;
     let login = tokio::time::timeout(Duration::from_secs(15), async {
-        if o.guard.allow_weak {
+        if o.guard.allows_weak() {
             cam.login().await
         } else {
             cam.login_require_aes().await
@@ -1030,16 +1049,29 @@ async fn sign_in(o: &LiveOpts) -> Result<BcCamera> {
     })
     .await
     .context("timed out logging in")?;
+    login_outcome(&o.guard, login.map(|_| cam.encryption()))?;
+    Ok(cam)
+}
+
+/// Record what a sign-in through `guard` ended with (`Ok`: the encryption agreed), and
+/// turn bc's error into the app's markers (see `is_fatal`).
+fn login_outcome(
+    guard: &LoginGuard,
+    login: std::result::Result<bc::bc_protocol::Encryption, bc::Error>,
+) -> Result<()> {
     match login {
-        Ok(_) => {
-            o.guard.note_encryption(cam.encryption());
-            Ok(cam)
+        Ok(e) => {
+            guard.note_encryption(e);
+            Ok(())
         }
         Err(e @ (bc::Error::AuthFailed | bc::Error::CameraLoginFail)) => {
-            o.guard.rejected.store(true, Ordering::Relaxed);
+            guard.rejected.store(true, Ordering::Relaxed);
             Err(anyhow::Error::new(e).context(Rejected))
         }
-        Err(e @ bc::Error::WeakEncryption(_)) => Err(anyhow::Error::new(e).context(Unencrypted)),
+        Err(e @ bc::Error::WeakEncryption(_)) => {
+            guard.refused_encryption.store(true, Ordering::Relaxed);
+            Err(anyhow::Error::new(e).context(Unencrypted))
+        }
         Err(e) => Err(anyhow::Error::new(e).context("sign-in did not complete")),
     }
 }
@@ -1987,5 +2019,28 @@ mod tests {
         assert!(is_fatal(&weak));
         let other = anyhow::anyhow!("connection reset").context("sign-in did not complete");
         assert!(!is_fatal(&other));
+    }
+
+    #[test]
+    fn remove_exception_revokes_a_running_sessions_downgrade() {
+        let guard = LoginGuard::new(true);
+        assert!(guard.allows_weak());
+        guard.require_aes();
+        assert!(
+            !guard.allows_weak(),
+            "later sign-ins call login_require_aes"
+        );
+        // That sign-in's refusal is marked, for the app to offer connecting without.
+        let refused = login_outcome(
+            &guard,
+            Err(bc::Error::WeakEncryption(
+                bc::bc_protocol::Encryption::BcEncrypt,
+            )),
+        )
+        .unwrap_err();
+        assert!(is_fatal(&refused));
+        assert!(guard.refused_encryption());
+        assert!(!guard.rejected());
+        assert_eq!(guard.encryption(), None);
     }
 }

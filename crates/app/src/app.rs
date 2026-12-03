@@ -664,10 +664,7 @@ impl App {
         }
         if let Some(f) = app.login.take() {
             app.login_offered = app.known.clone();
-            app.login = Some(
-                f.with_devices(app.known.clone())
-                    .with_exceptions(&app.known),
-            );
+            app.login = Some(f.with_devices(app.known.clone()));
         }
         // Offline screenshots of the found-devices list (fake entries, no network). The
         // remembered devices are left out of the window so no real address shows.
@@ -706,6 +703,9 @@ impl App {
     fn install_fake_devices(&mut self, mode: fake::Mode) {
         let devices = fake::devices(self.channels.len());
         self.known.clear();
+        // The real last connection would come back as the sign-in form's device (and sign
+        // in by itself) once every fake device is removed.
+        self.remembered = None;
         for d in &devices {
             let prefix = device_prefix(&d.info.host, d.info.port);
             match &d.state {
@@ -761,12 +761,15 @@ impl App {
         self.offline.remove(&prefix);
         self.connecting.retain(|c| !c.info.same_device(&info));
         let signed_in: Vec<Remembered> = self.devices.iter().map(|d| d.info.clone()).collect();
+        let mut forget = self.keychain_forget();
         login::upsert(
             &mut self.known,
             info.clone(),
             |d| signed_in.iter().any(|s| s.same_device(d)),
-            &mut login::keychain_forget,
+            &mut forget,
         );
+        // The list decides the exception (`upsert`), never the copy that signed in.
+        info.allow_unencrypted = self.known.first().is_some_and(|k| k.allow_unencrypted);
         self.remembered = Some(info.clone());
         self.devices.push(Device {
             info,
@@ -820,26 +823,27 @@ impl App {
         self.connecting
             .retain(|c| device_prefix(&c.info.host, c.info.port) != prefix);
         let is = |r: &Remembered| device_prefix(&r.host, r.port) == prefix;
+        let mut forget = self.keychain_forget();
         if forget_password {
-            login::forget_saved_password(
-                &mut self.known,
-                &mut self.remembered,
-                is,
-                &mut login::keychain_forget,
-            );
+            login::forget_saved_password(&mut self.known, &mut self.remembered, is, &mut forget);
         }
         if forget_device {
-            login::forget_device(
-                &mut self.known,
-                &mut self.remembered,
-                is,
-                &mut login::keychain_forget,
-            );
+            login::forget_device(&mut self.known, &mut self.remembered, is, &mut forget);
             self.arrangement.remove_device(prefix);
             self.offline.remove(prefix);
         }
         self.reset_playback();
         self.show_login_if_alone();
+    }
+
+    /// Deletes a device's saved password from the keychain; with fake devices nothing
+    /// (they have no entry, and fake mode touches no keychain).
+    fn keychain_forget(&self) -> fn(&Remembered) {
+        if self.fake.is_some() {
+            |_| {}
+        } else {
+            login::keychain_forget
+        }
     }
 
     /// Playback follows the cameras: start it again when devices come or go.
@@ -878,9 +882,10 @@ impl App {
             .or_else(|| self.known.first().cloned())
             .unwrap_or_default();
         self.login_offered = self.known.clone();
-        let form = LoginForm::new(r, self.connect_opts)
-            .with_devices(self.known.clone())
-            .with_exceptions(&self.known);
+        let mut form = LoginForm::new(r, self.connect_opts).with_devices(self.known.clone());
+        if self.fake.is_some() {
+            form = form.offline();
+        }
         self.login = Some(match why {
             Some(e) => form.with_error(e),
             None => form,
@@ -889,6 +894,18 @@ impl App {
 
     /// The Add device window (`prefill`: a device to sign in to again, with `error`).
     fn open_add_device(&mut self, prefill: Option<Remembered>, error: Option<String>) {
+        self.open_add_device_with(prefill, error, false);
+    }
+
+    /// `open_add_device`; `keep_saved`: the saved password stays usable for the retry
+    /// (the encryption offer, where it was never sent). Everywhere else the window asks
+    /// for the password: after a rejection it has just been deleted.
+    fn open_add_device_with(
+        &mut self,
+        prefill: Option<Remembered>,
+        error: Option<String>,
+        keep_saved: bool,
+    ) {
         let offered: Vec<Remembered> = self
             .known
             .iter()
@@ -901,16 +918,15 @@ impl App {
             .cloned()
             .collect();
         let mut r = prefill.unwrap_or_default();
-        // The window never signs in by itself. With an error shown it doesn't anyway
-        // (`with_error`), and the saved password stays usable for the retry.
-        if error.is_none() {
+        // The window never signs in by itself: with `keep_saved` the error stops it
+        // (`with_error`).
+        if !(keep_saved && error.is_some()) {
             r.saved_password = false;
         }
         let mut form = LoginForm::new(r, self.connect_opts)
             .compact()
             .with_devices(offered.clone())
-            .with_added(&self.known)
-            .with_exceptions(&self.known);
+            .with_added(&self.known);
         if let Some(e) = error {
             form = form.with_error(e);
         }
@@ -926,23 +942,40 @@ impl App {
     /// connect it without.
     fn open_unencrypted_offer(&mut self, info: Remembered) {
         let msg = format!("{}: {}.", info.title(), login::WONT_ENCRYPT);
-        self.open_add_device(Some(info), Some(msg));
+        // Its flag may come from a copy: what the list says now counts.
+        let saved = self
+            .known
+            .iter()
+            .any(|k| k.same_device(&info) && k.saved_password);
+        let info = Remembered {
+            saved_password: saved,
+            ..info
+        };
+        self.open_add_device_with(Some(info), Some(msg), true);
         self.login = self.login.take().map(LoginForm::with_unencrypted_offer);
     }
 
     /// Remove exception (Settings → Devices): the device must encrypt again. A session
     /// running without encryption ends now, keeping its saved password, so its next
-    /// sign-in asks again; one that is encrypted after all carries on (user's call, Q2).
+    /// sign-in asks again; one that is encrypted after all carries on (user's call, Q2),
+    /// requiring AES on its reconnects (Q-R1). A sign-in under way is checked when it ends
+    /// (`poll_devices`); an open form reads the list every frame. With
+    /// `--allow-unencrypted` every device may skip encryption this run anyway, so only the
+    /// saved exception goes.
     fn forget_unencrypted(&mut self, prefix: &str) {
         login::forget_unencrypted(&mut self.known, &mut self.remembered, |r| {
             device_prefix(&r.host, r.port) == prefix
         });
-        let unencrypted = self
-            .devices
-            .iter()
-            .any(|d| d.prefix == prefix && !d.guard.encryption().is_some_and(|e| e.is_strong()));
-        if unencrypted {
-            self.remove_device(prefix, false, false);
+        if self.connect_opts.allow_weak {
+            return;
+        }
+        let Some(d) = self.devices.iter().find(|d| d.prefix == prefix) else {
+            return;
+        };
+        match login::recheck(false, d.guard.encryption()) {
+            login::Recheck::Keep => {}
+            login::Recheck::RequireAes => d.guard.require_aes(),
+            login::Recheck::Refuse => self.remove_device(prefix, false, false),
         }
     }
 
@@ -997,6 +1030,26 @@ impl App {
             let prefix = device_prefix(&c.info.host, c.info.port);
             match r {
                 Some(Ok(session)) => {
+                    let allowed = login::allows_unencrypted(
+                        self.connect_opts.allow_weak,
+                        &self.known,
+                        &c.info.host,
+                        c.info.port,
+                    );
+                    match login::recheck(allowed, session.guard.encryption()) {
+                        login::Recheck::Keep => {}
+                        login::Recheck::RequireAes => session.guard.require_aes(),
+                        login::Recheck::Refuse => {
+                            // Signed in unencrypted on an exception removed meanwhile.
+                            let g = session.guard.clone();
+                            self.rt.spawn(async move { g.disconnect().await });
+                            self.offline.insert(prefix, Offline::wont_encrypt());
+                            if self.login.is_none() {
+                                self.open_unencrypted_offer(c.info);
+                            }
+                            continue;
+                        }
+                    }
                     c.info.last_sign_in = creds::now_secs();
                     self.add_device(session, c.info);
                 }
@@ -1034,13 +1087,32 @@ impl App {
             .filter(|d| d.guard.rejected())
             .map(|d| d.info.clone())
             .collect();
-        for info in rejected {
+        for mut info in rejected {
             let prefix = device_prefix(&info.host, info.port);
             self.remove_device(&prefix, true, false);
+            // Just deleted: the window must ask for the password, not offer "saved".
+            info.saved_password = false;
             let msg = "The device rejected the password (was it changed?). Please sign in again.";
             self.offline.insert(prefix, Offline::because(msg));
             if self.login.is_none() {
                 self.open_add_device(Some(info), Some(msg.to_owned()));
+            }
+        }
+        // A session that refused AES on a reconnect (its exception removed, or a device
+        // that stopped encrypting): its tiles have stopped; sign it out and offer, as at
+        // sign-in. The saved password stays: it was never sent.
+        let refused: Vec<Remembered> = self
+            .devices
+            .iter()
+            .filter(|d| d.guard.refused_encryption())
+            .map(|d| d.info.clone())
+            .collect();
+        for info in refused {
+            let prefix = device_prefix(&info.host, info.port);
+            self.remove_device(&prefix, false, false);
+            self.offline.insert(prefix, Offline::wont_encrypt());
+            if self.login.is_none() {
+                self.open_unencrypted_offer(info);
             }
         }
         if self.connecting.is_empty() {
@@ -2479,8 +2551,12 @@ impl App {
         } else if row.clicked() {
             side.push(SideAction::Pick(ch.key.clone()));
         }
-        let marked = self.arrangement.selected() == Some(ch.key.as_str())
-            || (slot.is_none() && self.sidebar_pick.as_deref() == Some(ch.key.as_str()));
+        let pick = self.sidebar_pick.as_deref();
+        let marked = marked_row(
+            pick,
+            pick.is_some_and(|p| self.arrangement.slot_of(p).is_none()),
+            self.arrangement.selected(),
+        ) == Some(ch.key.as_str());
         let fill = if marked {
             Some(ACCENT.gamma_multiply(0.35))
         } else if row.hovered() {
@@ -3168,6 +3244,16 @@ fn bell_rect(row: Rect) -> Rect {
 }
 
 /// The bell's tooltip. `enabled`: alerts are on at all (Settings → Alerts).
+/// The one sidebar camera row shown selected: a camera picked in the sidebar that has no
+/// tile (`pick_unplaced`) wins over the grid's selection, so two rows never light up.
+fn marked_row<'a>(
+    pick: Option<&'a str>,
+    pick_unplaced: bool,
+    selected: Option<&'a str>,
+) -> Option<&'a str> {
+    pick.filter(|_| pick_unplaced).or(selected)
+}
+
 fn bell_tip(muted: bool, enabled: bool) -> String {
     let tip = if muted {
         "Alerts muted for this camera. Click to turn them on"
@@ -3425,6 +3511,7 @@ impl App {
     fn login_form(&mut self, ui: &mut egui::Ui) -> Option<LoginEvent> {
         let rt = self.rt.handle().clone();
         let form = self.login.as_mut()?;
+        form.set_exceptions(&self.known);
         let ev = form.show(ui, &rt, &self.repaint);
         // Devices forgotten (×) in the form's list.
         let still = form.devices().to_vec();
@@ -3453,8 +3540,6 @@ impl App {
             remember,
             remember_unencrypted,
         } = ev;
-        // Only ever for this device (its address and port), see `login::allows_unencrypted`.
-        remembered.allow_unencrypted = remember_unencrypted;
         if remember {
             match creds::save(
                 &remembered.user,
@@ -3476,7 +3561,20 @@ impl App {
         }
         self.login = None;
         self.login_window = false;
+        let (host, port) = (remembered.host.clone(), remembered.port);
         self.add_device(session, remembered);
+        if remember_unencrypted {
+            // Only ever for this device (its address and port), see
+            // `login::allows_unencrypted`.
+            login::remember_unencrypted(&mut self.known, &host, port);
+            if let Some(r) = self
+                .remembered
+                .as_mut()
+                .filter(|r| r.host == host && r.port == port)
+            {
+                r.allow_unencrypted = true;
+            }
+        }
     }
 }
 
@@ -3758,12 +3856,22 @@ impl eframe::App for App {
                 modifiers: Default::default(),
             },
             _ => {
-                let mut muted: Vec<&String> = self.settings.alerts.cameras.keys().collect();
-                muted.sort();
+                // Channel indices, never keys: settings load from real storage even in
+                // scripted runs, and their keys hold real device addresses.
+                let row = |k: &str| self.channels.iter().position(|c| c.key == k);
+                let slots: Vec<Option<usize>> = self
+                    .arrangement
+                    .slots
+                    .iter()
+                    .map(|s| s.as_deref().and_then(row))
+                    .collect();
+                let muted: Vec<usize> = (0..self.channels.len())
+                    .filter(|&i| !self.settings.alerts.camera_on(&self.channels[i].key))
+                    .collect();
                 eprintln!(
-                    "test drag done; slots: {:?}; selected: {:?}; muted: {muted:?}",
-                    self.arrangement.slots,
-                    self.arrangement.selected()
+                    "test drag done; slots (channel rows): {slots:?}; selected: {:?}; \
+                     muted: {muted:?}",
+                    self.arrangement.selected().and_then(row)
                 );
                 self.test_drag = None;
                 return;
@@ -3817,6 +3925,17 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_sidebar_row_is_marked() {
+        use super::marked_row;
+        // Picked in the sidebar (no tile) while another camera is selected in the grid.
+        assert_eq!(marked_row(Some("a"), true, Some("b")), Some("a"));
+        // The pick got a tile since: the grid's selection shows.
+        assert_eq!(marked_row(Some("a"), false, Some("b")), Some("b"));
+        assert_eq!(marked_row(None, false, Some("b")), Some("b"));
+        assert_eq!(marked_row(None, false, None), None);
+    }
+
     use super::*;
 
     #[test]
