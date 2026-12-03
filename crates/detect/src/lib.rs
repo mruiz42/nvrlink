@@ -18,9 +18,9 @@ pub mod verify;
 use std::fmt;
 use std::path::Path;
 
-// The tract backend is wired in with the model-backed slice; keep the pinned dependency (and
-// the lock file) settled now so parallel work doesn't conflict on it.
-use tract_onnx as _;
+use std::sync::Arc;
+
+use tract_onnx::prelude::*;
 
 pub use catalog::{MODEL_BASE_URL, MODELS, ModelSpec, find, identify};
 pub use moving::{FrameDetections, Luma, Params, Verdict, box_changed, verdict};
@@ -57,8 +57,6 @@ pub enum DetectError {
     BadImage(String),
     /// The model output doesn't have the YOLOX layout this crate expects.
     BadOutput(String),
-    /// The tract backend isn't wired in yet (arrives with the model-backed slice).
-    BackendMissing,
     /// tract failed to parse, optimise or run the model.
     Model(String),
 }
@@ -68,7 +66,6 @@ impl fmt::Display for DetectError {
         match self {
             Self::BadImage(m) => write!(f, "bad image: {m}"),
             Self::BadOutput(m) => write!(f, "unexpected model output: {m}"),
-            Self::BackendMissing => write!(f, "the inference backend isn't available yet"),
             Self::Model(m) => write!(f, "model error: {m}"),
         }
     }
@@ -80,12 +77,23 @@ impl std::error::Error for DetectError {}
 /// every [`Params`] preset can filter the result further but none needs a lower cut.
 pub const MIN_SCORE: f32 = 0.30;
 
+/// The optimised, runnable tract plan. Shared read-only, so [`Detector`] is `Send + Sync`.
+type Plan = Arc<TypedRunnableModel>;
+
 /// A loaded YOLOX model. Loaded once, then reused for every frame.
 ///
 /// Not cheap to create (0.1 to 0.4 s), so build it on a worker thread, not the UI thread.
-#[derive(Debug)]
 pub struct Detector {
     spec: ModelSpec,
+    plan: Plan,
+}
+
+impl fmt::Debug for Detector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Detector")
+            .field("spec", &self.spec)
+            .finish()
+    }
 }
 
 impl Detector {
@@ -96,10 +104,15 @@ impl Detector {
     ///
     /// # Errors
     /// [`DetectError::Model`] if tract can't parse or optimise the file.
-    /// [`DetectError::BackendMissing`] until the tract backend lands.
     pub fn load(path: &Path, spec: &ModelSpec) -> Result<Self, DetectError> {
-        let _ = (path, spec);
-        Err(DetectError::BackendMissing)
+        let side = spec.input as usize;
+        let plan = tract_onnx::onnx()
+            .model_for_path(path)
+            .and_then(|m| m.with_input_fact(0, f32::fact([1, 3, side, side]).into()))
+            .and_then(|m| m.into_optimized())
+            .and_then(|m| m.into_runnable())
+            .map_err(|e| DetectError::Model(format!("{}: {e:#}", path.display())))?;
+        Ok(Self { spec: *spec, plan })
     }
 
     /// The model this detector runs.
@@ -116,7 +129,29 @@ impl Detector {
     /// [`DetectError::BadImage`] for inconsistent buffers, [`DetectError::BadOutput`] if the
     /// model's output isn't the expected YOLOX shape, [`DetectError::Model`] if inference fails.
     pub fn detect(&self, image: &Image) -> Result<Vec<Detection>, DetectError> {
-        let _ = image;
-        Err(DetectError::BackendMissing)
+        let side = self.spec.input as usize;
+        let lb = pre::letterbox(image, self.spec.input)?;
+        let input = tract_ndarray::Array4::from_shape_vec((1, 3, side, side), lb.data)
+            .map_err(|e| DetectError::Model(e.to_string()))?;
+        let outputs = self
+            .plan
+            .run(tvec!(Tensor::from(input).into()))
+            .map_err(|e| DetectError::Model(format!("{e:#}")))?;
+        let out = outputs
+            .first()
+            .ok_or_else(|| DetectError::BadOutput("the model has no output".into()))?;
+        let view = out
+            .to_plain_array_view::<f32>()
+            .map_err(|e| DetectError::BadOutput(format!("{e:#}")))?;
+        let raw = view
+            .as_slice()
+            .ok_or_else(|| DetectError::BadOutput("output isn't contiguous".into()))?;
+        let found = post::decode(raw, self.spec.input, lb.scale, MIN_SCORE)?;
+        Ok(post::detections(
+            &found,
+            lb.scale,
+            image.width(),
+            image.height(),
+        ))
     }
 }

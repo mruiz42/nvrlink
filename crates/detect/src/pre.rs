@@ -150,8 +150,13 @@ pub struct Letterbox {
     pub scale: f32,
 }
 
-/// Resizes `image` (bilinear) to fit a `size` x `size` canvas, keeping aspect ratio, placed at
-/// the top-left; the rest is padded with 114.
+/// Resizes `image` to fit a `size` x `size` canvas, keeping aspect ratio, placed at the
+/// top-left; the rest is padded with 114.
+///
+/// Bilinear alone aliases when shrinking by 2x or more (a 2560x1440 main stream into 640),
+/// which measurably lowers scores on fine texture (a night animal went from 0.62 to 0.50), so
+/// large reductions first average whole `k` x `k` blocks (see [`box_reduce`]) and bilinear
+/// does the remainder.
 ///
 /// # Errors
 /// [`DetectError::BadImage`] if the buffers don't match the declared size.
@@ -162,14 +167,22 @@ pub fn letterbox(image: &Image, size: u32) -> Result<Letterbox, DetectError> {
     let scale = (size as f32 / sw as f32).min(size as f32 / sh as f32);
     let dw = ((sw as f32 * scale) as usize).clamp(1, s);
     let dh = ((sh as f32 * scale) as usize).clamp(1, s);
-    let rgb = (*image).to_rgb();
+    let full = (*image).to_rgb();
+    let k = (1.0 / scale).floor() as usize;
+    let reduced;
+    let (rgb, rw, rh, step) = if k >= 2 {
+        reduced = box_reduce(&full, sw, sh, k);
+        (&reduced.0[..], reduced.1, reduced.2, scale * k as f32)
+    } else {
+        (&full[..], sw, sh, scale)
+    };
     let n = s * s;
     let mut data = vec![PAD; 3 * n];
     for dy in 0..dh {
-        let (y0, y1, fy) = taps(dy, scale, sh);
+        let (y0, y1, fy) = taps(dy, step, rh);
         for dx in 0..dw {
-            let (x0, x1, fx) = taps(dx, scale, sw);
-            let at = |x: usize, y: usize, c: usize| f32::from(rgb[(y * sw + x) * 3 + c]);
+            let (x0, x1, fx) = taps(dx, step, rw);
+            let at = |x: usize, y: usize, c: usize| f32::from(rgb[(y * rw + x) * 3 + c]);
             for c in 0..3 {
                 let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
                 let bot = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
@@ -179,6 +192,36 @@ pub fn letterbox(image: &Image, size: u32) -> Result<Letterbox, DetectError> {
         }
     }
     Ok(Letterbox { data, scale })
+}
+
+/// Averages `k` x `k` pixel blocks of a packed RGB image; edge blocks average what exists.
+/// Returns the reduced pixels and their width and height (`ceil(dim / k)`), so reduced pixel
+/// `j` covers source pixels `j * k .. (j + 1) * k` and coordinates scale by exactly `k`.
+fn box_reduce(rgb: &[u8], w: usize, h: usize, k: usize) -> (Vec<u8>, usize, usize) {
+    let (rw, rh) = (w.div_ceil(k), h.div_ceil(k));
+    let mut out = Vec::with_capacity(rw * rh * 3);
+    let mut sums = vec![0u32; rw * 3];
+    for ry in 0..rh {
+        sums.fill(0);
+        let rows = ry * k..((ry + 1) * k).min(h);
+        for y in rows.clone() {
+            let row = rgb[y * w * 3..(y + 1) * w * 3].as_chunks::<3>().0;
+            for (x, px) in row.iter().enumerate() {
+                let acc = &mut sums[x / k * 3..x / k * 3 + 3];
+                for c in 0..3 {
+                    acc[c] += u32::from(px[c]);
+                }
+            }
+        }
+        for rx in 0..rw {
+            let cols = ((rx + 1) * k).min(w) - rx * k;
+            let count = (rows.len() * cols) as u32;
+            for c in 0..3 {
+                out.push(((sums[rx * 3 + c] + count / 2) / count) as u8);
+            }
+        }
+    }
+    (out, rw, rh)
 }
 
 /// The two source samples and the blend weight for destination pixel `d`.
@@ -248,6 +291,38 @@ mod tests {
         };
         let lb = letterbox(&img, 1).unwrap();
         assert_eq!(lb.data[0], 50.0);
+    }
+
+    #[test]
+    fn box_reduce_averages_blocks_and_partial_edges() {
+        // 3x2 grey values reduced by 2: one full 2x2 block and a 1x2 edge block.
+        let img: Vec<u8> = [0, 10, 100, 20, 30, 200]
+            .into_iter()
+            .flat_map(|v| [v, v, v])
+            .collect();
+        let (out, w, h) = box_reduce(&img, 3, 2, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out, [15, 15, 15, 150, 150, 150]);
+    }
+
+    #[test]
+    fn large_downscale_averages_instead_of_aliasing() {
+        // 8x8 checkerboard of 0/200 into a 2x2 canvas: bilinear alone would pick single
+        // pixels (0 or 200); the block average gives 100 everywhere.
+        let data: Vec<u8> = (0..64)
+            .flat_map(|i| {
+                let v = if (i % 8 + i / 8) % 2 == 0 { 0 } else { 200 };
+                [v, v, v]
+            })
+            .collect();
+        let img = Image::Rgb {
+            width: 8,
+            height: 8,
+            data: &data,
+        };
+        let lb = letterbox(&img, 2).unwrap();
+        assert_eq!(lb.scale, 0.25);
+        assert!(lb.data[..4].iter().all(|&v| (v - 100.0).abs() < 1.0));
     }
 
     #[test]
