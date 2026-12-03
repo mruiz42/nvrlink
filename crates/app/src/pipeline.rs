@@ -292,13 +292,34 @@ impl LoginGuard {
     }
     /// Sign out and close the session's connection (signing out of the app). Nothing
     /// connects through this guard afterwards.
+    ///
+    /// Waits at most [`DISCONNECT_LOCK_WAIT`] for the connection: a sign-in under way can
+    /// hold it for tens of seconds, and sign-out and quit mustn't hang on it. That
+    /// sign-in then closes its own connection when it finishes (see [`connect`]).
     pub async fn disconnect(&self) {
+        self.disconnect_within(DISCONNECT_LOCK_WAIT).await;
+    }
+
+    async fn disconnect_within(&self, wait: Duration) {
         self.closed.store(true, Ordering::Relaxed);
-        if let Some(cam) = self.conn.lock().await.take() {
-            let _ = tokio::time::timeout(Duration::from_secs(2), cam.logout()).await;
-            let _ = cam.shutdown().await;
+        let Ok(mut conn) = tokio::time::timeout(wait, self.conn.lock()).await else {
+            log::info!("signing out while a sign-in is under way; it closes when done");
+            return;
+        };
+        if let Some(cam) = conn.take() {
+            drop(conn);
+            close(&cam).await;
         }
     }
+}
+
+/// How long signing out waits for the connection lock (see [`LoginGuard::disconnect`]).
+const DISCONNECT_LOCK_WAIT: Duration = Duration::from_secs(3);
+
+/// Sign out of `cam` (briefly: the device may be gone) and close its connection.
+async fn close(cam: &BcCamera) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), cam.logout()).await;
+    let _ = cam.shutdown().await;
 }
 
 /// Error marker: the app signed out (nothing should retry).
@@ -851,6 +872,11 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
     // the last known one if that fails.
     if let Ok(Some(off)) = read_offset(&cam).await {
         o.guard.offset.store(off, Ordering::Relaxed);
+    }
+    // Signed out meanwhile (sign-out doesn't wait for a sign-in): don't keep it.
+    if o.guard.closed.load(Ordering::Relaxed) {
+        close(&cam).await;
+        return Err(SignedOut.into());
     }
     let view = cam.for_channel(o.channel).await;
     *conn = Some(Arc::new(cam));
@@ -1660,6 +1686,24 @@ mod tests {
         assert!(e.downcast_ref::<SignedOut>().is_some());
         // Pipelines stop instead of retrying.
         assert!(is_fatal(&e));
+    }
+
+    #[tokio::test]
+    async fn signing_out_does_not_wait_long_for_a_busy_connection() {
+        let guard = LoginGuard::new(false);
+        // A sign-in under way holds the connection.
+        let held = guard.conn.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            guard.disconnect_within(Duration::from_millis(50)),
+        )
+        .await
+        .expect("gives up waiting");
+        assert!(
+            guard.closed.load(Ordering::Relaxed),
+            "nothing connects again"
+        );
+        drop(held);
     }
 
     #[tokio::test]
