@@ -3,7 +3,7 @@
 | Package | What it installs | Updated |
 |---|---|---|
 | `nvrlink-bin` | The Linux release archive: binary + bundled FFmpeg in `/opt/nvrlink`, `/usr/bin/nvrlink` symlink | Every release |
-| `nvrlink-git` | Built from `main` against Arch's own `ffmpeg` (9.x) | Only when the PKGBUILD itself changes; `pkgver()` follows git |
+| `nvrlink-git` | Built from `main` against Arch's own `ffmpeg` (9.x) | Displayed version refreshed on every release (CI); builds always follow `main` |
 
 Both install a desktop entry and conflict with each other (`provides=nvrlink`).
 
@@ -24,6 +24,9 @@ lag behind the AUR's `pkgver`.
    `ssh://aur@aur.archlinux.org/nvrlink-bin.git`; commit and push.
 
 ## nvrlink-git
-Same steps 3–5 in `nvrlink-git/` with `ssh://aur@aur.archlinux.org/nvrlink-git.git`.
+**Automatic:** the same workflow clones `main`, runs `pkgver()` (no compile) and pushes the
+refreshed `pkgver` and `.SRCINFO`, so the AUR page shows the current version.
+
+**By hand** (when dependencies or build steps change): same steps 3–5 in `nvrlink-git/` with `ssh://aur@aur.archlinux.org/nvrlink-git.git`.
 Users get new commits by rebuilding (`yay -S nvrlink-git` or `yay -Syu --devel`), so the
 AUR copy only needs a push when dependencies or build steps change.
