@@ -9,7 +9,10 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use detect::{Detection, Detector, Image, Label, MODELS, ModelSpec, verify};
+use detect::{
+    Detection, Detector, FrameDetections, Image, Label, MODELS, ModelSpec, Params, Verdict,
+    verdict, verify,
+};
 
 /// A decoded fixture: packed RGB.
 struct Fixture {
@@ -271,6 +274,115 @@ fn nv12_frames_give_the_same_labels_as_rgb() {
         expect(name, "carpark (NV12)", &dets, Label::Vehicle, 0.60);
         expect(name, "carpark (NV12)", &dets, Label::Person, 0.50);
     });
+}
+
+/// The picture shifted right by `dx` pixels, the left edge repeated: a camera that panned.
+fn panned(fx: &Fixture, dx: usize) -> Fixture {
+    let (w, h) = (fx.width as usize, fx.height as usize);
+    let mut rgb = Vec::with_capacity(fx.rgb.len());
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x.saturating_sub(dx)) * 3;
+            rgb.extend_from_slice(&fx.rgb[i..i + 3]);
+        }
+    }
+    Fixture {
+        width: fx.width,
+        height: fx.height,
+        rgb,
+    }
+}
+
+/// What the event verdict is for two frames, detecting on each the way the app's worker does.
+fn two_frame_verdict(d: &Detector, a: &Fixture, b: &Fixture, params: &Params) -> Verdict {
+    let (da, db) = (d.detect(&a.image()).unwrap(), d.detect(&b.image()).unwrap());
+    verdict(
+        &[
+            FrameDetections {
+                luma: a.image().luma().unwrap(),
+                detections: &da,
+            },
+            FrameDetections {
+                luma: b.image().luma().unwrap(),
+                detections: &db,
+            },
+        ],
+        params,
+    )
+}
+
+fn labels(v: &Verdict) -> Vec<Label> {
+    v.found.iter().map(|(l, _)| *l).collect()
+}
+
+#[test]
+fn a_parked_scene_that_does_not_change_gives_no_verdict() {
+    let still = Fixture::load("carpark.png");
+    for_each_model(|name, d| {
+        for params in [Params::LOW, Params::NORMAL, Params::HIGH] {
+            let v = two_frame_verdict(d, &still, &still, &params);
+            assert!(v.is_empty(), "{name}: {:?}", v.found);
+        }
+    });
+}
+
+#[test]
+fn a_scene_that_changes_keeps_its_vehicles() {
+    // The whole picture shifts 8 px, so every box's pixels change; the cars count.
+    let a = Fixture::load("carpark.png");
+    let b = panned(&a, 8);
+    for_each_model(|name, d| {
+        let v = two_frame_verdict(d, &a, &b, &Params::NORMAL);
+        assert!(
+            labels(&v).contains(&Label::Vehicle),
+            "{name}: {:?}",
+            v.found
+        );
+    });
+}
+
+#[test]
+fn one_frame_cannot_be_compared_so_detections_are_kept() {
+    let a = Fixture::load("carpark.png");
+    for_each_model(|name, d| {
+        let dets = d.detect(&a.image()).unwrap();
+        let v = verdict(
+            &[FrameDetections {
+                luma: a.image().luma().unwrap(),
+                detections: &dets,
+            }],
+            &Params::NORMAL,
+        );
+        assert_eq!(
+            labels(&v),
+            [Label::Person, Label::Vehicle],
+            "{name}: {:?}",
+            v.found
+        );
+    });
+}
+
+#[test]
+fn low_sensitivity_drops_what_normal_keeps() {
+    // The grey night-style person scores about 0.56 (Standard): above Normal's 0.45, below
+    // Low's 0.60. Vehicles stay either way.
+    let a = Fixture::load("carpark_grey.png");
+    let Some(d) = detector(&MODELS[0]) else {
+        return;
+    };
+    let dets = d.detect(&a.image()).unwrap();
+    let single = |p: &Params| {
+        verdict(
+            &[FrameDetections {
+                luma: a.image().luma().unwrap(),
+                detections: &dets,
+            }],
+            p,
+        )
+    };
+    assert!(labels(&single(&Params::NORMAL)).contains(&Label::Person));
+    assert!(!labels(&single(&Params::LOW)).contains(&Label::Person));
+    assert!(labels(&single(&Params::LOW)).contains(&Label::Vehicle));
 }
 
 #[test]
