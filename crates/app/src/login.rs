@@ -133,23 +133,51 @@ pub fn forget_saved_password(
 }
 
 /// Remove device: drop it from the device list, and from the last connection (which the
-/// sign-in form would otherwise open on), falling back to the next device.
+/// sign-in form would otherwise open on), falling back to the next device. Its keychain
+/// entry goes too.
+///
+/// The entry is deleted whatever `saved_password` says: nothing will point at it again,
+/// and the flag can be stale (a copy in the sign-in form, a failed earlier delete).
+/// Deleting a missing entry is harmless.
 pub fn forget_device(
     devices: &mut Vec<Remembered>,
     last: &mut Option<Remembered>,
     is: impl Fn(&Remembered) -> bool,
+    forget: &mut Forget,
 ) {
-    devices.retain(|d| !is(d));
-    if last.as_ref().is_some_and(&is) {
+    let mut gone: Vec<Remembered> = Vec::new();
+    devices.retain(|d| {
+        let keep = !is(d);
+        if !keep {
+            gone.push(d.clone());
+        }
+        keep
+    });
+    if let Some(r) = last.as_ref().filter(|r| is(r)) {
+        gone.push(r.clone());
         *last = devices.first().cloned();
+    }
+    gone.dedup_by(|a, b| same_entry(a, b));
+    for r in &gone {
+        forget(r);
     }
 }
 
+/// The same keychain entry (user, address and port).
+fn same_entry(a: &Remembered, b: &Remembered) -> bool {
+    a.same_device(b) && a.user == b.user
+}
+
 /// Put `r` first in the device list, replacing the same device (keeping its name if `r`
-/// has none).
-pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered) {
+/// has none). Keychain entries nothing points at any more are deleted through `forget`:
+/// the replaced device's when `r` signs in as another user, and those of devices pushed
+/// off the end of the list.
+pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered, forget: &mut Forget) {
     if let Some(i) = devices.iter().position(|d| d.same_device(&r)) {
         let old = devices.remove(i);
+        if old.user != r.user {
+            forget(&old);
+        }
         if r.label.is_empty() {
             r.label = old.label;
         }
@@ -158,7 +186,9 @@ pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered) {
         }
     }
     devices.insert(0, r);
-    devices.truncate(MAX_DEVICES);
+    for dropped in devices.drain(MAX_DEVICES.min(devices.len())..) {
+        forget(&dropped);
+    }
 }
 
 /// What a background sign-in ends with: the session, or (message, password rejected).
@@ -671,8 +701,9 @@ impl LoginForm {
                 });
             });
             if let Some(i) = forget {
-                let mut d = self.devices.remove(i);
-                d.forget_password();
+                let d = self.devices.remove(i);
+                // Whatever its flag says, as on Remove device (see `forget_device`).
+                keychain_forget(&d);
                 if d.same_device(&self.saved) {
                     self.saved.saved_password = false;
                 }
@@ -826,17 +857,80 @@ mod tests {
         ];
         let mut last = Some(dev("192.0.2.10", "admin", false, 1));
         let target = dev("192.0.2.10", "admin", false, 0);
-        forget_device(&mut devs, &mut last, |r| r.same_device(&target));
+        let mut deleted = Vec::new();
+        forget_device(
+            &mut devs,
+            &mut last,
+            |r| r.same_device(&target),
+            &mut recorder(&mut deleted),
+        );
         assert_eq!(devs.len(), 1);
         assert_eq!(devs[0].host, "192.0.2.11");
         assert_eq!(last.unwrap().host, "192.0.2.11");
+        // Its keychain entry goes even though no password was flagged as saved; the
+        // listed device and the last connection share it, so it's deleted once.
+        assert_eq!(deleted, ["admin@192.0.2.10:9000"]);
 
         // Removing the last one leaves no last connection to prefill the form with.
         let mut last = Some(dev("192.0.2.11", "admin", false, 1));
         let target = dev("192.0.2.11", "admin", false, 0);
-        forget_device(&mut devs, &mut last, |r| r.same_device(&target));
+        let mut deleted = Vec::new();
+        forget_device(
+            &mut devs,
+            &mut last,
+            |r| r.same_device(&target),
+            &mut recorder(&mut deleted),
+        );
         assert!(devs.is_empty());
         assert!(last.is_none());
+        assert_eq!(deleted, ["admin@192.0.2.11:9000"]);
+    }
+
+    #[test]
+    fn removing_a_device_also_deletes_a_stale_last_connections_entry() {
+        let mut devs = vec![dev("192.0.2.10", "admin", true, 1)];
+        // The last connection was the same device under another user.
+        let mut last = Some(dev("192.0.2.10", "viewer", true, 1));
+        let target = dev("192.0.2.10", "admin", false, 0);
+        let mut deleted = Vec::new();
+        forget_device(
+            &mut devs,
+            &mut last,
+            |r| r.same_device(&target),
+            &mut recorder(&mut deleted),
+        );
+        assert_eq!(deleted, ["admin@192.0.2.10:9000", "viewer@192.0.2.10:9000"]);
+    }
+
+    #[test]
+    fn upsert_as_another_user_deletes_the_old_users_entry() {
+        let mut devs = vec![dev("192.0.2.10", "admin", true, 1)];
+        let mut deleted = Vec::new();
+        upsert(
+            &mut devs,
+            dev("192.0.2.10", "viewer", true, 2),
+            &mut recorder(&mut deleted),
+        );
+        assert_eq!(deleted, ["admin@192.0.2.10:9000"]);
+        assert_eq!(devs.len(), 1);
+        assert_eq!(devs[0].user, "viewer");
+    }
+
+    #[test]
+    fn upsert_deletes_the_entry_of_a_device_pushed_off_the_list() {
+        let mut devs: Vec<Remembered> = (0..MAX_DEVICES)
+            .map(|i| dev(&format!("192.0.2.{}", 10 + i), "admin", true, 1))
+            .collect();
+        let mut deleted = Vec::new();
+        upsert(
+            &mut devs,
+            dev("192.0.2.100", "admin", true, 2),
+            &mut recorder(&mut deleted),
+        );
+        assert_eq!(devs.len(), MAX_DEVICES);
+        assert_eq!(devs[0].host, "192.0.2.100");
+        let oldest = format!("admin@192.0.2.{}:9000", 10 + MAX_DEVICES - 1);
+        assert_eq!(deleted, [oldest]);
     }
 
     #[test]
@@ -849,7 +943,12 @@ mod tests {
                 ..dev("192.0.2.11", "admin", false, 1)
             },
         ];
-        upsert(&mut devs, dev("192.0.2.11", "admin", true, 2));
+        let mut deleted = Vec::new();
+        upsert(
+            &mut devs,
+            dev("192.0.2.11", "admin", true, 2),
+            &mut recorder(&mut deleted),
+        );
         assert_eq!(devs.len(), 2);
         assert_eq!(devs[0].host, "192.0.2.11");
         assert_eq!(devs[0].label, "Recorder");
@@ -864,7 +963,9 @@ mod tests {
                 channel_count: 4,
                 ..dev("192.0.2.11", "admin", true, 3)
             },
+            &mut recorder(&mut deleted),
         );
         assert_eq!((devs[0].label.as_str(), devs[0].channel_count), ("NVR", 4));
+        assert!(deleted.is_empty(), "the same user keeps its keychain entry");
     }
 }

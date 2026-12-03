@@ -553,7 +553,7 @@ impl App {
         self.arrangement.reconcile_device(&prefix, &keys);
         self.offline.remove(&prefix);
         self.connecting.retain(|c| !c.info.same_device(&info));
-        login::upsert(&mut self.known, info.clone());
+        login::upsert(&mut self.known, info.clone(), &mut login::keychain_forget);
         self.remembered = Some(info.clone());
         self.devices.push(Device {
             info,
@@ -616,7 +616,12 @@ impl App {
             );
         }
         if forget_device {
-            login::forget_device(&mut self.known, &mut self.remembered, is);
+            login::forget_device(
+                &mut self.known,
+                &mut self.remembered,
+                is,
+                &mut login::keychain_forget,
+            );
             self.arrangement.remove_device(prefix);
             self.offline.remove(prefix);
         }
