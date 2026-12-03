@@ -525,6 +525,13 @@ impl App {
             app.login_offered = app.known.clone();
             app.login = Some(f.with_devices(app.known.clone()));
         }
+        // Offline screenshots of the found-devices list (fake entries, no network). The
+        // remembered devices are left out of the window so no real address shows.
+        if crate::discover::fake_enabled() && app.login.is_none() {
+            app.open_add_device(None, None);
+            app.login_offered.clear();
+            app.login = app.login.take().map(|f| f.with_devices(Vec::new()));
+        }
         app
     }
 
@@ -685,7 +692,8 @@ impl App {
         r.saved_password = false;
         let mut form = LoginForm::new(r, self.connect_opts)
             .compact()
-            .with_devices(offered.clone());
+            .with_devices(offered.clone())
+            .with_added(&self.known);
         if let Some(e) = error {
             form = form.with_error(e);
         }
