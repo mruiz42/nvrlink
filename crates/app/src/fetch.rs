@@ -604,7 +604,7 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !made {
-            eprintln!("skipping: no ffmpeg CLI with libx264");
+            skip("no ffmpeg CLI with libx264");
             return;
         }
         let mut input = video::ff::format::input(&raw).unwrap();
@@ -678,6 +678,19 @@ mod tests {
         let asecs = a.duration() as f64 * f64::from(a.time_base());
         assert!((2.3..=2.7).contains(&asecs), "sound lasts {asecs} s");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A test that can't run here. With `NVRLINK_REQUIRE_FFMPEG=1` (CI's Linux job, which
+    /// has the `ffmpeg` CLI) it fails instead; otherwise it says so straight to stderr,
+    /// which the test harness doesn't capture as it does `eprintln!`. (The same as the
+    /// video crate's `tests/common::skip`, which a unit test here can't reach.)
+    fn skip(why: &str) {
+        use std::io::Write;
+        if std::env::var_os("NVRLINK_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+            panic!("{why} (NVRLINK_REQUIRE_FFMPEG=1: this machine must run every FFmpeg test)");
+        }
+        let test = std::thread::current().name().unwrap_or("?").to_owned();
+        let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {why}");
     }
 
     fn scratch(name: &str) -> PathBuf {
