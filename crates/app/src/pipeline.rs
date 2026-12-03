@@ -361,6 +361,13 @@ impl std::fmt::Display for Unencrypted {
 
 impl std::error::Error for Unencrypted {}
 
+/// Whether video crosses the network encrypted. Only `FullAes` covers media: under plain
+/// `Aes` bc decrypts message bodies only, so the video is in the clear. bc's `is_strong`
+/// (any AES) stays as it is because the login downgrade rule depends on it.
+pub fn video_encrypted(e: bc::bc_protocol::Encryption) -> bool {
+    matches!(e, bc::bc_protocol::Encryption::FullAes)
+}
+
 /// Whether `e` means "stop trying": the password was rejected or encryption refused.
 pub fn is_fatal(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Rejected>().is_some()

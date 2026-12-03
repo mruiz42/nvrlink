@@ -94,7 +94,8 @@ impl Default for Video {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Display {
-    /// Codec, size, fps, bitrate and encryption at the bottom of each tile.
+    /// Codec, size, fps and bitrate at the bottom of each tile (an encryption warning
+    /// shows regardless).
     pub tile_info: bool,
     /// Camera name at the top of each tile.
     pub tile_names: bool,

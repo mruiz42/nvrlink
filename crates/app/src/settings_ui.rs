@@ -368,8 +368,9 @@ fn display(ui: &mut egui::Ui, s: &mut Settings) {
             ui,
             &mut s.display.tile_info,
             "Stream details on tiles",
-            "Codec, resolution, frame rate, decoder, bitrate and encryption at the bottom of \
-             each tile. A warning for unencrypted connections is always shown.",
+            "Codec, resolution, frame rate, decoder and bitrate at the bottom of each tile. \
+             A warning for video that isn't encrypted is always shown. Each device's \
+             encryption is listed in Settings → Devices.",
         );
     });
 }

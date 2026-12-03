@@ -12,7 +12,7 @@ use eframe::egui::{
 use eframe::egui_wgpu;
 use video::HwMode;
 
-use bc::bc_protocol::{Direction, StreamKind};
+use bc::bc_protocol::{Direction, Encryption, StreamKind};
 
 use crate::alerts::{self, AlertService, Alerts};
 use crate::creds;
@@ -476,6 +476,43 @@ fn fetch_names(
         repaint();
     });
     inbox
+}
+
+/// The tile warning for a connection whose video isn't encrypted (`None` when it is, or
+/// before sign-in reports anything). Plain `Aes` says so specifically: commands are
+/// encrypted there but the video is not.
+fn encryption_warning(e: Option<Encryption>) -> Option<&'static str> {
+    match e {
+        Some(e) if pipeline::video_encrypted(e) => None,
+        Some(Encryption::Aes) => Some("⚠ VIDEO NOT ENCRYPTED"),
+        Some(_) => Some("⚠ NOT ENCRYPTED"),
+        None => None,
+    }
+}
+
+/// The stream details at the bottom of a tile: "H.264 1920×1080 · 15 fps · VideoToolbox ·
+/// 850 kbit/s", plus the encryption warning when the video isn't encrypted. Encryption
+/// itself is listed per device in Settings → Devices, not here.
+fn tile_info_line(
+    codec: Option<&str>,
+    (w, h): (u32, u32),
+    fps: f32,
+    backend: Option<&str>,
+    bps: Option<f64>,
+    encryption: Option<Encryption>,
+) -> String {
+    let mut info = format!(
+        "{} {w}×{h} · {fps:.0} fps · {}",
+        codec.unwrap_or("?"),
+        backend.unwrap_or("?")
+    );
+    if let Some(bps) = bps {
+        info.push_str(&format!(" · {}", bitrate(bps)));
+    }
+    if let Some(warning) = encryption_warning(encryption) {
+        info.push_str(&format!(" · {warning}"));
+    }
+    info
 }
 
 /// "850 kbit/s" / "2.4 Mbit/s"
@@ -2613,13 +2650,13 @@ impl App {
         // An unencrypted connection is always flagged, even with stream details hidden.
         if !self.settings.display.tile_info
             && let Some(s) = &st
-            && s.encryption.is_some_and(|e| !e.is_strong())
+            && let Some(warning) = encryption_warning(s.encryption)
         {
             overlay_text(
                 painter,
                 pos2(rect.min.x + 8.0, rect.max.y - 6.0),
                 Align2::LEFT_BOTTOM,
-                "⚠ NOT ENCRYPTED",
+                warning,
                 12.0,
                 Color32::from_rgb(255, 180, 90),
             );
@@ -2627,20 +2664,14 @@ impl App {
         if self.settings.display.tile_info
             && let (Some(s), Some((w, h))) = (&st, res)
         {
-            let mut info = format!(
-                "{} {w}×{h} · {:.0} fps · {}",
-                s.codec.unwrap_or("?"),
+            let info = tile_info_line(
+                s.codec,
+                (w, h),
                 s.fps,
-                s.backend.unwrap_or("?")
+                s.backend,
+                self.bandwidth.rates.get(key).copied(),
+                s.encryption,
             );
-            if let Some(bps) = self.bandwidth.rates.get(key) {
-                info.push_str(&format!(" · {}", bitrate(*bps)));
-            }
-            match s.encryption {
-                Some(e) if e.is_strong() => info.push_str(" · 🔒 AES"),
-                Some(_) => info.push_str(" · ⚠ NOT ENCRYPTED"),
-                None => {}
-            }
             overlay_text(
                 painter,
                 pos2(rect.min.x + 8.0, rect.max.y - 6.0),
@@ -3567,6 +3598,32 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tile_info_has_no_lock_and_warns_unless_video_is_encrypted() {
+        let line = |e| tile_info_line(Some("H.264"), (640, 360), 15.0, Some("software"), None, e);
+        assert_eq!(line(None), "H.264 640×360 · 15 fps · software");
+        let full = line(Some(Encryption::FullAes));
+        assert_eq!(full, "H.264 640×360 · 15 fps · software");
+        let aes = line(Some(Encryption::Aes));
+        assert!(aes.ends_with(" · ⚠ VIDEO NOT ENCRYPTED"), "{aes}");
+        for e in [Encryption::None, Encryption::BcEncrypt, Encryption::Unknown] {
+            assert!(line(Some(e)).ends_with(" · ⚠ NOT ENCRYPTED"), "{e:?}");
+        }
+        for e in [
+            None,
+            Some(Encryption::FullAes),
+            Some(Encryption::Aes),
+            Some(Encryption::None),
+        ] {
+            let l = line(e);
+            assert!(!l.contains("🔒") && !l.contains(" AES"), "{l}");
+        }
+        assert_eq!(
+            tile_info_line(None, (1, 1), 0.0, None, Some(850_000.0), None),
+            "? 1×1 · 0 fps · ? · 850 kbit/s"
+        );
+    }
 
     #[test]
     fn confirmations_name_the_device_and_what_is_lost() {
