@@ -203,15 +203,17 @@ pub fn parse_range(text: &str) -> Result<Vec<Ipv4Addr>, String> {
             "/{prefix} is too big to scan; use /{MIN_RANGE_PREFIX} or smaller (e.g. /24)"
         ));
     }
-    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
-    let net = u32::from(Ipv4Addr::from(octets)) & mask;
-    let size = 1u32 << (32 - prefix);
-    let hosts: Vec<Ipv4Addr> = if size <= 2 {
-        (net..net + size).map(Ipv4Addr::from).collect()
+    // In u64: a network at the top of the address space (255.255.255.0/24) ends past
+    // u32::MAX.
+    let size = 1u64 << (32 - prefix);
+    let net = u64::from(u32::from(Ipv4Addr::from(octets))) & !(size - 1);
+    let (first, end) = if size <= 2 {
+        (net, net + size)
     } else {
-        (net + 1..net + size - 1).map(Ipv4Addr::from).collect()
+        (net + 1, net + size - 1)
     };
-    Ok(hosts)
+    // Every value is below 2^32: `net + size` is at most 2^32 and `end` is exclusive.
+    Ok((first..end).map(|n| Ipv4Addr::from(n as u32)).collect())
 }
 
 /// `NVRLINK_FAKE_DISCOVERY=1`: fake devices, no network.
@@ -637,6 +639,12 @@ mod tests {
         );
         assert_eq!(parse_range("192.0.2.8/30").unwrap().len(), 2);
         assert_eq!(parse_range("192.0.2.8/31").unwrap().len(), 2);
+        // The top of the address space doesn't overflow.
+        assert_eq!(parse_range("255.255.255.0/24").unwrap().len(), 254);
+        assert_eq!(
+            parse_range("255.255.255.255/32").unwrap(),
+            vec![Ipv4Addr::BROADCAST]
+        );
         for bad in [
             "",
             "hello",
