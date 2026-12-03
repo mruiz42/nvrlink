@@ -123,6 +123,9 @@ pub struct BcCamera {
 	/// Shared by every channel view of one connection (`for_channel`, nvrlink patch), so
 	/// replies are never routed to the wrong view.
 	message_num: Arc<AtomicU16>,
+	/// One snapshot at a time per connection (shared by every channel view, nvrlink
+	/// patch): their chunks share one msg-id wildcard, so two at once could swap pictures.
+	snap_lock: Arc<tokio::sync::Mutex<()>>,
 	// Reolink protocol requires plaintext credentials in the logout
 	// payload (see `logout.rs`). The Baichuan session encrypts the
 	// wire so the plaintext does not leave the host outside that case.
@@ -484,6 +487,7 @@ impl BcCamera {
 			// every 65 536 keepalives if a previous-session subscription
 			// somehow lingered; randomising removes the alignment.
 			message_num: Arc::new(AtomicU16::new(rand::random::<u16>())),
+			snap_lock: Default::default(),
 			channel_id: options.channel_id,
 			logged_in: AtomicBool::new(false),
 			encryption: std::sync::atomic::AtomicU8::new(Encryption::UNKNOWN),
@@ -513,6 +517,7 @@ impl BcCamera {
 				self.encryption.load(std::sync::atomic::Ordering::Relaxed),
 			),
 			message_num: self.message_num.clone(),
+			snap_lock: self.snap_lock.clone(),
 			credentials: self.credentials.clone(),
 			abilities: RwLock::new(self.abilities.read().await.clone()),
 		}
@@ -630,6 +635,7 @@ impl BcCamera {
 		Self {
 			connection: mock.into_arc(),
 			message_num: Arc::new(AtomicU16::new(0)),
+			snap_lock: Default::default(),
 			channel_id: 0,
 			logged_in: AtomicBool::new(true),
 			encryption: std::sync::atomic::AtomicU8::new(0x12),
