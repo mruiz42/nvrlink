@@ -160,8 +160,22 @@ impl Talk {
             let mut wait = ASK_RETRY_FIRST;
             let config = loop {
                 match ask(&o).await {
-                    Ok(c) => break c,
-                    Err(e) => log::debug!("talk on {}: {e:#}; asking again in {wait:?}", o.channel),
+                    Ok(c) => {
+                        log::info!(
+                            "talk on channel {}: {}",
+                            o.channel,
+                            if c.is_some() {
+                                "offered"
+                            } else {
+                                "not offered (the camera doesn't talk)"
+                            }
+                        );
+                        break c;
+                    }
+                    Err(e) => log::info!(
+                        "talk on channel {}: couldn't ask ({e:#}); asking again in {wait:?}",
+                        o.channel
+                    ),
                 }
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(ASK_RETRY_MAX);
@@ -369,12 +383,22 @@ async fn stream(
 async fn ask(opts: &LiveOpts) -> anyhow::Result<Option<TalkConfig>> {
     let cam = pipeline::connect(opts).await?;
     if !may_talk(&cam.get_abilityinfo().await?, opts.channel) {
+        log::info!("talk: this login may not talk (two_way_audio is read-only)");
         return Ok(None);
     }
     match cam.talk_ability().await {
-        Ok(ability) => Ok(talk_config(&ability, opts.channel)),
+        Ok(ability) => {
+            let config = talk_config(&ability, opts.channel);
+            if config.is_none() {
+                log::info!("talk: the camera's talk format isn't one we can send: {ability:?}");
+            }
+            Ok(config)
+        }
         // The camera said no: it doesn't talk (not a failure to retry).
-        Err(bc::bc_protocol::Error::MissingAbility { .. }) => Ok(None),
+        Err(e @ bc::bc_protocol::Error::MissingAbility { .. }) => {
+            log::info!("talk: {e}");
+            Ok(None)
+        }
         Err(e) => Err(e.into()),
     }
 }
