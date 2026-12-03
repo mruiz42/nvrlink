@@ -316,6 +316,45 @@ fn to_display_recordings(recs: Vec<Recording>, shift: i64, day: Day) -> Vec<Reco
     out
 }
 
+/// The device months (their 1st days) whose days can touch display month `month`, for a
+/// device `shift` seconds ahead of the display (device time = display time + shift).
+fn device_months(month: Day, shift: i64) -> Vec<Day> {
+    let last = month.add_months(1).start() - 1 + shift;
+    let mut m = Day::from_local(month.start() + shift).first_of_month();
+    let mut out = Vec::new();
+    while m.start() <= last {
+        out.push(m);
+        m = m.add_months(1);
+    }
+    out
+}
+
+/// The days of display month `month` touched by the recorded `days` (day numbers) of device
+/// month `dev_month`.
+///
+/// A device day in another zone overlaps two display days, and the device only says the day
+/// has footage, not when. Both get a dot: a dot on a day that turns out empty costs a
+/// notice when opened, while a missing dot hides footage.
+fn to_display_days(month: Day, dev_month: Day, days: &[u32], shift: i64) -> BTreeSet<u8> {
+    let (first, last) = (month.start(), month.add_months(1).start() - 1);
+    let valid = 1..=u32::from(clock::days_in_month(dev_month.year, dev_month.month));
+    let mut out = BTreeSet::new();
+    for &d in days.iter().filter(|d| valid.contains(d)) {
+        let start = Day {
+            day: d as u8,
+            ..dev_month
+        }
+        .start()
+            - shift;
+        for t in [start, start + 86_399] {
+            if (first..=last).contains(&t) {
+                out.insert(Day::from_local(t).day);
+            }
+        }
+    }
+    out
+}
+
 /// The camera list the background queries need: key and how to connect.
 pub type Cameras = Vec<(ChannelKey, LiveOpts)>;
 
@@ -614,8 +653,6 @@ impl Playback {
         }
         let (shared, cams, repaint) = (self.shared.clone(), cams.clone(), repaint.clone());
         rt.spawn(async move {
-            let start = to_xml(month.start());
-            let last = month.add_months(1).start() - 1;
             let mut days = BTreeSet::new();
             let mut failed = None;
             for (_, opts) in &cams {
@@ -623,14 +660,23 @@ impl Playback {
                 match retrying(opts, |cam| {
                     let guard = guard.clone();
                     async move {
-                        // Searches take turns with playback set-ups on the connection.
-                        let _turn = guard.replay_turn().await;
-                        Ok(cam.record_days(start, to_xml(last)).await?)
+                        // The device's own months covering this display month (two when
+                        // its clock is in another zone), as fetch_day does for days.
+                        let shift = pipeline::shift(&guard, &cam).await?;
+                        let mut found = BTreeSet::new();
+                        for dm in device_months(month, shift) {
+                            let last = dm.add_months(1).start() - 1;
+                            // Searches take turns with playback set-ups on the connection.
+                            let _turn = guard.replay_turn().await;
+                            let d = cam.record_days(to_xml(dm.start()), to_xml(last)).await?;
+                            found.extend(to_display_days(month, dm, &d, shift));
+                        }
+                        Ok(found)
                     }
                 })
                 .await
                 {
-                    Ok(d) => days.extend(d.into_iter().map(|d| d as u8)),
+                    Ok(d) => days.extend(d),
                     Err(e) => failed = Some(e),
                 }
             }
@@ -1600,6 +1646,43 @@ mod tests {
                 ("b", disp(1, -1), disp(1, 1)),
                 ("c", disp(1, 17), disp(1, 18)),
             ]
+        );
+    }
+
+    #[test]
+    fn device_month_days_move_onto_the_display_days() {
+        let month = Day {
+            year: 2026,
+            month: 12,
+            day: 1,
+        };
+        let jan = month.add_months(1);
+        let nov = month.add_months(-1);
+        // Display in UTC-8, the device's calendar in UTC: device = display + 8 h.
+        let ahead = 8 * 3600;
+        assert_eq!(device_months(month, ahead), [month, jan]);
+        // Device Dec 2 is display Dec 1 16:00 – Dec 2 15:59: both days get a dot.
+        assert_eq!(
+            to_display_days(month, month, &[2], ahead),
+            BTreeSet::from([1, 2])
+        );
+        // Device Jan 1 starts on display Dec 31; Jan's part isn't this month.
+        assert_eq!(
+            to_display_days(month, jan, &[1], ahead),
+            BTreeSet::from([31])
+        );
+        // A device behind the display: device Nov 30 ends on display Dec 1 07:59.
+        let behind = -8 * 3600;
+        assert_eq!(device_months(month, behind), [nov, month]);
+        assert_eq!(
+            to_display_days(month, nov, &[30], behind),
+            BTreeSet::from([1])
+        );
+        // No shift: days map one to one, and nonsense day numbers are dropped.
+        assert_eq!(device_months(month, 0), [month]);
+        assert_eq!(
+            to_display_days(month, month, &[0, 5, 32], 0),
+            BTreeSet::from([5])
         );
     }
 
