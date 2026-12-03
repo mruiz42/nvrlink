@@ -1,5 +1,5 @@
 //! Writes synthetic camera-like clips (Annex-B video plus AAC ADTS or ADPCM audio) to MP4
-//! and reads them                 got.extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));ack. Skipped, loudly, if the `ffmpeg` CLI or this FFmpeg build's mp4
+//! and reads them back. Skipped, loudly, if the `ffmpeg` CLI or this FFmpeg build's mp4
 //! support is missing (see `common::skip`).
 
 use std::path::{Path, PathBuf};
@@ -193,6 +193,48 @@ fn write(codec: Codec, audio: Option<AudioCodec>, adpcm_rate: u32) {
         check.status.success() && errors.trim().is_empty(),
         "{errors}"
     );
+    let _ = std::fs::remove_file(&out);
+}
+
+/// Sound stamped before the first key frame, then a burst of blocks that all carry the
+/// same video time (as a download delivers them): the early ones are dropped, the burst
+/// runs on by its sample count, and the clip is written (audio times never go back).
+#[test]
+fn adpcm_before_the_first_frame_and_in_bursts_keeps_times_rising() {
+    let Some(clip) = make_clip(Codec::H264, "burst") else {
+        common::skip("no ffmpeg CLI with the H264 encoder");
+        return;
+    };
+    let aus = access_units(&clip);
+    let _ = std::fs::remove_file(&clip);
+    let out = std::env::temp_dir().join(format!("nvrlink-mp4-{}-burst.mp4", std::process::id()));
+    let mut w = match Mp4Writer::create(&out, Codec::H264, true) {
+        Ok(w) => w,
+        Err(e) => {
+            common::skip(&format!("no mp4 muxer ({e})"));
+            return;
+        }
+    };
+    let t0 = 1_764_000_000_000i64;
+    let block = adpcm_block(8_000);
+    for (i, (au, key)) in aus.iter().enumerate() {
+        let ms = t0 + i as i64 * 100;
+        w.video(au, *key, ms).unwrap();
+        if i == 0 {
+            // Starts the clip at t0; then 11 blocks from before it (dropped).
+            w.adpcm(&block, 8_000, ms).unwrap();
+            for _ in 0..11 {
+                w.adpcm(&block, 8_000, t0 - 700).unwrap();
+            }
+        }
+        if i == 5 {
+            // A burst: 20 blocks (1.28 s) all stamped at this frame.
+            for _ in 0..20 {
+                w.adpcm(&block, 8_000, ms).unwrap();
+            }
+        }
+    }
+    assert_eq!(w.finish().unwrap(), FRAMES as u64);
     let _ = std::fs::remove_file(&out);
 }
 

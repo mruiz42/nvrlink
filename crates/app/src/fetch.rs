@@ -229,14 +229,17 @@ struct Out {
     writer: Option<Mp4Writer>,
     codec: Option<Codec>,
     adpcm: AdpcmRate,
+    /// Position of the first key frame (where the writer starts its wait for sound).
+    first_key: Option<i64>,
 }
 
 /// The ADPCM rates cameras send, for [`AdpcmRate`] to snap to. Only these two: a factor
 /// of two apart, a rough measurement can't mistake one for the other.
 const ADPCM_RATES: [u32; 2] = [8_000, 16_000];
 
-/// Video time the ADPCM has to span before its rate is decided. Under the 2 s the
-/// writer holds video back waiting for the first sound, so the track is set up with it.
+/// Video time the ADPCM has to span before its rate is decided. If the writer's wait for
+/// the first sound ([`video::AUDIO_WAIT_MS`]) is running out first, the rate is decided
+/// then from what has come (see `Out::write`), so the clip still gets its sound track.
 const ADPCM_RATE_SPAN_MS: i64 = 1_000;
 
 /// Works out the rate of a download's ADPCM sound, which the stream doesn't state
@@ -265,8 +268,14 @@ impl AdpcmRate {
         self.take()
     }
 
-    /// At the end of the download: the rate (a guess from what came, if too little for
-    /// the full span) and every block still held.
+    /// Blocks are held, their rate not yet decided.
+    fn waiting(&self) -> bool {
+        self.rate.is_none() && !self.held.is_empty()
+    }
+
+    /// Decide now (at the end of the download, or before the writer stops waiting for
+    /// sound): the rate (a guess from what came, if too little for the full span) and
+    /// every block still held.
     fn finish(&mut self) -> (u32, Vec<(Vec<u8>, i64)>) {
         if self.rate.is_none() {
             self.rate = Some(self.guess());
@@ -327,6 +336,19 @@ impl Out {
                 }
                 if self.codec != Some(codec) {
                     return Ok(false);
+                }
+                if key && self.first_key.is_none() {
+                    self.first_key = Some(pos);
+                }
+                // The writer sets the clip up without sound once this frame is
+                // AUDIO_WAIT_MS past the first key frame: hand it the held ADPCM first.
+                if self.adpcm.waiting()
+                    && self
+                        .first_key
+                        .is_some_and(|k| pos - k >= video::AUDIO_WAIT_MS)
+                {
+                    let ready = self.adpcm.finish();
+                    self.write_adpcm(ready)?;
                 }
                 if let Some(w) = &mut self.writer {
                     w.video(&data, key, pos).context("writing the clip")?;
@@ -406,6 +428,7 @@ pub async fn save_clip(
         writer: None,
         codec: None,
         adpcm: AdpcmRate::default(),
+        first_key: None,
     };
     let r = download_into(cam, guard, stream, from, to, progress, &mut out).await;
     let (r, writer) = match out.finish() {
@@ -734,6 +757,7 @@ mod tests {
             writer: None,
             codec: None,
             adpcm: AdpcmRate::default(),
+            first_key: None,
         };
         let mut done = false;
         for (i, (data, key)) in aus.into_iter().enumerate() {
@@ -815,6 +839,63 @@ mod tests {
         let mut r = AdpcmRate::default();
         assert!(r.push(vec![0; 804], 0).1.is_empty());
         assert_eq!(r.finish(), (8_000, vec![(vec![0; 804], 0)]));
+    }
+
+    /// ADPCM that starts 1.3 s after the first key frame: its rate span (1 s) would end
+    /// after the writer's 2 s wait for sound, so it's decided early and the clip still
+    /// gets its sound track.
+    #[test]
+    fn late_adpcm_still_gets_a_sound_track() {
+        let dir = scratch("late-adpcm");
+        let raw = dir.join("in.h264");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc=size=160x120:rate=10", "-frames:v", "40"])
+            .args(["-c:v", "libx264", "-bf", "0", "-g", "10", "-f", "h264"])
+            .arg(&raw)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            skip("no ffmpeg CLI with libx264");
+            return;
+        }
+        let mut input = video::ff::format::input(&raw).unwrap();
+        let aus: Vec<(Vec<u8>, bool)> = input
+            .packets()
+            .map(|(_, p)| (p.data().unwrap().to_vec(), p.is_key()))
+            .collect();
+        let out_path = dir.join("out.mp4");
+        let mut out = Out {
+            tmp: out_path.clone(),
+            writer: None,
+            codec: None,
+            adpcm: AdpcmRate::default(),
+            first_key: None,
+        };
+        let mut block = vec![0, 0, 0, 0];
+        block.extend((0..400).map(|j| if j / 40 % 2 == 0 { 0x33 } else { 0xBB }));
+        for (i, (data, key)) in aus.into_iter().enumerate() {
+            let pos = i as i64 * 100;
+            let video = Item::Video {
+                data,
+                key,
+                codec: Codec::H264,
+                pos,
+            };
+            assert!(out.write(video).unwrap());
+            if pos >= 1_300 {
+                let sound = Item::Audio {
+                    codec: AudioCodec::Adpcm,
+                    data: block.clone(),
+                    near: pos,
+                };
+                assert!(out.write(sound).unwrap());
+            }
+        }
+        out.finish().unwrap().unwrap().finish().unwrap();
+        let clip = video::ff::format::input(&out_path).unwrap();
+        assert_eq!(clip.streams().count(), 2, "the clip has a sound track");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A test that can't run here. With `NVRLINK_REQUIRE_FFMPEG=1` (CI's Linux job, which
