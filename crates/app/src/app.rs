@@ -120,6 +120,8 @@ enum SideAction {
     Pick(ChannelKey),
     /// A camera row double-clicked: watch it alone (placing it first if it isn't).
     Open(ChannelKey),
+    /// A camera row's bell clicked: mute or unmute that camera's alerts.
+    ToggleAlerts(ChannelKey),
 }
 
 /// Sign out or Remove device, asked for from the sidebar or Settings and done only once the
@@ -286,6 +288,8 @@ pub enum DragPoint {
     Slot(usize),
     /// Row in the camera sidebar.
     Camera(usize),
+    /// The alerts bell of a row in the camera sidebar.
+    Bell(usize),
     /// Anywhere on the sidebar (the remove-from-layout drop zone).
     Sidebar,
 }
@@ -294,28 +298,34 @@ pub enum DragPoint {
 /// real drag-and-drop path can be exercised without a human.
 pub struct TestDrag {
     pub from: DragPoint,
-    pub to: DragPoint,
+    /// `None`: only move the pointer to `from` and leave it there (a hover).
+    pub to: Option<DragPoint>,
     pub at: Instant,
     step: usize,
 }
 
 impl TestDrag {
-    /// Parse `FROM>TO`, each `slot:N`, `cam:N` or `sidebar`.
+    /// Parse `FROM>TO` (a drag, or a click when both are the same), or just `FROM` (a
+    /// hover); each `slot:N`, `cam:N`, `bell:N` or `sidebar`.
     pub fn parse(spec: &str, at: Instant) -> Result<Self, String> {
         fn point(s: &str) -> Result<DragPoint, String> {
             match s.split_once(':') {
                 Some(("slot", n)) => n.parse().map(DragPoint::Slot).map_err(|e| e.to_string()),
                 Some(("cam", n)) => n.parse().map(DragPoint::Camera).map_err(|e| e.to_string()),
+                Some(("bell", n)) => n.parse().map(DragPoint::Bell).map_err(|e| e.to_string()),
                 None if s == "sidebar" => Ok(DragPoint::Sidebar),
                 _ => Err(format!(
-                    "bad drag point {s:?} (use slot:N, cam:N or sidebar)"
+                    "bad drag point {s:?} (use slot:N, cam:N, bell:N or sidebar)"
                 )),
             }
         }
-        let (a, b) = spec.split_once('>').ok_or("expected FROM>TO")?;
+        let (a, b) = match spec.split_once('>') {
+            Some((a, b)) => (a, Some(point(b)?)),
+            None => (spec, None),
+        };
         Ok(Self {
             from: point(a)?,
-            to: point(b)?,
+            to: b,
             at,
             step: 0,
         })
@@ -1320,6 +1330,7 @@ impl App {
                 .find(|(s, _)| *s == n)
                 .map(|(_, r)| r.center()),
             DragPoint::Camera(i) => self.sidebar_rows.get(i).map(|r| r.center()),
+            DragPoint::Bell(i) => self.sidebar_rows.get(i).map(|r| bell_rect(*r).center()),
             DragPoint::Sidebar => self
                 .sidebar_rect
                 .map(|r| r.center_bottom() - vec2(0.0, 60.0)),
@@ -2291,7 +2302,6 @@ impl App {
                         let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                         ui.painter()
                             .circle_filled(dot.center(), 4.0, status_color(st.as_ref()));
-                        ui.add(egui::Label::new(&ch.name).selectable(false));
                         let place = match slot {
                             None => "not shown".to_owned(),
                             Some(s) if self.arrangement.grid_page_count() > 1 => {
@@ -2299,9 +2309,21 @@ impl App {
                             }
                             Some(_) => String::new(),
                         };
-                        if !place.is_empty() {
-                            ui.weak(place);
-                        }
+                        // The bell sits at the right end: name and place stop short of it.
+                        let room = vec2(
+                            (ui.available_width() - BELL_SPACE).max(0.0),
+                            ui.spacing().interact_size.y,
+                        );
+                        ui.allocate_ui_with_layout(
+                            room,
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(egui::Label::new(&ch.name).selectable(false).truncate());
+                                if !place.is_empty() {
+                                    ui.weak(place);
+                                }
+                            },
+                        );
                     })
                 },
             )
@@ -2312,6 +2334,42 @@ impl App {
         let row = row
             .interact(Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+        // The bell is registered after the row, so it is on top: a click on it toggles
+        // the alerts without selecting the row, and pressing on it drags nothing (egui gives
+        // click and drag to the last widget registered that senses both).
+        let bell_hovered = if ch.is_file() {
+            false
+        } else {
+            let muted = !self.settings.alerts.camera_on(&ch.key);
+            let bell = ui
+                .interact(
+                    bell_rect(rect),
+                    Id::unique(("bell", section.key(), &ch.key)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if muted || row.hovered() || bell.hovered() {
+                let color = if muted {
+                    Color32::from_rgb(255, 180, 90)
+                } else if bell.hovered() {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(150)
+                };
+                bell_icon(
+                    ui.painter(),
+                    bell.rect.center(),
+                    muted,
+                    Stroke::new(1.3, color),
+                );
+            }
+            if bell.clicked() {
+                side.push(SideAction::ToggleAlerts(ch.key.clone()));
+            }
+            let hovered = bell.hovered();
+            bell.on_hover_text(bell_tip(muted, self.settings.alerts.enabled));
+            hovered
+        };
         if row.double_clicked() {
             side.push(SideAction::Open(ch.key.clone()));
         } else if row.clicked() {
@@ -2331,6 +2389,9 @@ impl App {
                 bg,
                 egui::Shape::rect_filled(rect.expand2(vec2(2.0, 1.0)), 3.0, fill),
             );
+        }
+        if bell_hovered {
+            return Some(rect);
         }
         row.on_hover_text({
             let state = st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
@@ -2385,6 +2446,7 @@ impl App {
                     self.sidebar_pick = Some(key);
                 }
             }
+            SideAction::ToggleAlerts(key) => self.settings.alerts.toggle_camera(&key),
             SideAction::Open(key) => {
                 self.sidebar_pick = None;
                 self.arrangement.place_first_free(&key);
@@ -2943,22 +3005,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, badge: usize) -> e
     let stroke = Stroke::new(1.4, color);
     let c = rect.center();
     match icon {
-        Icon::Bell => {
-            // Dome, flared rim and clapper.
-            let pts = vec![
-                c + vec2(-5.5, 4.0),
-                c + vec2(-4.0, 2.0),
-                c + vec2(-4.0, -2.0),
-                c + vec2(-2.5, -5.0),
-                c + vec2(0.0, -6.0),
-                c + vec2(2.5, -5.0),
-                c + vec2(4.0, -2.0),
-                c + vec2(4.0, 2.0),
-                c + vec2(5.5, 4.0),
-            ];
-            painter.add(egui::Shape::closed_line(pts, stroke));
-            painter.circle_filled(c + vec2(0.0, 6.0), 1.6, color);
-        }
+        Icon::Bell => bell_icon(painter, c, false, stroke),
         Icon::Gear => {
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::TAU / 8.0;
@@ -2983,6 +3030,51 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, badge: usize) -> e
         painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::BLACK);
     }
     resp
+}
+
+/// A bell centred on `c` (dome, flared rim and clapper), struck through when `crossed`.
+fn bell_icon(painter: &egui::Painter, c: egui::Pos2, crossed: bool, stroke: Stroke) {
+    let pts = vec![
+        c + vec2(-5.5, 4.0),
+        c + vec2(-4.0, 2.0),
+        c + vec2(-4.0, -2.0),
+        c + vec2(-2.5, -5.0),
+        c + vec2(0.0, -6.0),
+        c + vec2(2.5, -5.0),
+        c + vec2(4.0, -2.0),
+        c + vec2(4.0, 2.0),
+        c + vec2(5.5, 4.0),
+    ];
+    painter.add(egui::Shape::closed_line(pts, stroke));
+    painter.circle_filled(c + vec2(0.0, 6.0), 1.6, stroke.color);
+    if crossed {
+        painter.line_segment([c + vec2(-7.0, -7.0), c + vec2(7.0, 7.0)], stroke);
+    }
+}
+
+/// Room kept free at the right end of a sidebar camera row for its bell.
+const BELL_SPACE: f32 = 22.0;
+
+/// Where a sidebar camera row's bell is.
+fn bell_rect(row: Rect) -> Rect {
+    Rect::from_center_size(
+        egui::pos2(row.right() - 10.0, row.center().y),
+        vec2(18.0, 18.0),
+    )
+}
+
+/// The bell's tooltip. `enabled`: alerts are on at all (Settings → Alerts).
+fn bell_tip(muted: bool, enabled: bool) -> String {
+    let tip = if muted {
+        "Alerts muted for this camera. Click to turn them on"
+    } else {
+        "Mute alerts from this camera"
+    };
+    if enabled {
+        tip.to_owned()
+    } else {
+        format!("{tip}\n(Alerts are off in Settings)")
+    }
 }
 
 /// A speaker centred near `c`, `scale` 1 for toolbar size: sound waves when `on`, a cross
@@ -3525,8 +3617,19 @@ impl eframe::App for App {
         if Instant::now() < t.at {
             return;
         }
-        let (Some(a), Some(b)) = (self.drag_point(t.from), self.drag_point(t.to)) else {
-            return; // geometry not known yet (or the target is not on screen)
+        let Some(a) = self.drag_point(t.from) else {
+            return; // geometry not known yet (or the point is not on screen)
+        };
+        let Some(to) = t.to else {
+            // A hover: move there and stay.
+            raw.events.push(egui::Event::PointerMoved(a));
+            eprintln!("test hover at {a:?}");
+            self.test_drag = None;
+            ctx.request_repaint();
+            return;
+        };
+        let Some(b) = self.drag_point(to) else {
+            return;
         };
         let step = t.step;
         const MOVES: usize = 12;
@@ -3548,7 +3651,13 @@ impl eframe::App for App {
                 modifiers: Default::default(),
             },
             _ => {
-                eprintln!("test drag done; slots: {:?}", self.arrangement.slots);
+                let mut muted: Vec<&String> = self.settings.alerts.cameras.keys().collect();
+                muted.sort();
+                eprintln!(
+                    "test drag done; slots: {:?}; selected: {:?}; muted: {muted:?}",
+                    self.arrangement.slots,
+                    self.arrangement.selected()
+                );
                 self.test_drag = None;
                 return;
             }

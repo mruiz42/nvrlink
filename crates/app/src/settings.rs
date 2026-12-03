@@ -166,6 +166,12 @@ impl Alerts {
         }
     }
 
+    /// Switch a camera's alerts on or off (the sidebar bell); the same setting as the
+    /// per-camera list under Settings → Alerts.
+    pub fn toggle_camera(&mut self, key: &str) {
+        self.set_camera(key, !self.camera_on(key));
+    }
+
     /// The kinds that alert on this camera: its own choice, or the one for all cameras.
     pub fn kinds_for(&self, key: &str) -> [bool; 4] {
         self.camera_kinds.get(key).copied().unwrap_or(self.kinds)
@@ -190,6 +196,20 @@ impl Alerts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggling_a_camera_mutes_then_unmutes_it() {
+        let mut a = Alerts::default();
+        let key = "192.0.2.10:9000/ch0";
+        a.toggle_camera(key);
+        assert!(!a.camera_on(key));
+        assert_eq!(a.cameras.get(key), Some(&false));
+        assert!(a.camera_on("192.0.2.10:9000/ch1"));
+        a.toggle_camera(key);
+        assert!(a.camera_on(key));
+        // Back to the default: nothing stored.
+        assert!(a.cameras.is_empty());
+    }
 
     #[test]
     fn defaults() {
