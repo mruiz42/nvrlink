@@ -23,9 +23,10 @@ use bc::bc_protocol::BcCamera;
 
 use crate::{Args, connect};
 
-/// Tone frequency and level (a fifth of full scale: clearly audible, not harsh).
+/// Tone frequency.
 const TONE_HZ: f32 = 440.0;
-/// Quiet: the camera plays it at its own speaker volume, often loud.
+/// Tone level, a twentieth of full scale: quiet, since the camera plays it at its own
+/// speaker volume, often loud.
 const TONE_LEVEL: f32 = 0.05;
 /// Blocks sent at once before pacing starts, so the speaker doesn't run dry.
 const LEAD_BLOCKS: usize = 4;

@@ -1,4 +1,5 @@
-//! Hold to talk: the computer's microphone through the speaker of the camera shown alone.
+//! Hold to talk: the computer's microphone through the speaker of the selected camera
+//! (clicked, or shown alone), in any layout.
 //!
 //! Offered when the camera answers the talk ability query with a config we can send. The
 //! ability info only rules a camera out when it lists two-way audio as read-only for this
@@ -16,7 +17,8 @@
 //! sent at all. The connection gets [`CONNECT_TIMEOUT`].
 //!
 //! `NVRLINK_FAKE_TALK=1` (with `--file` only) shows the mic button on the first test clip,
-//! opened alone, with no microphone or network behind it; `NVRLINK_FAKE_TALK=on-air`
+//! opened alone (selected in the grid with `NVRLINK_FAKE_TALK_GRID=1`), with no microphone
+//! or network behind it; `NVRLINK_FAKE_TALK=on-air`
 //! shows it held. For offline screenshots.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +52,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// The first and the longest wait before asking a camera again whether it talks.
 const ASK_RETRY_FIRST: Duration = Duration::from_secs(2);
 const ASK_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long the talk ability query may take. A camera that doesn't talk may never answer.
+const ASK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Microphone buffers queued between the audio callback and the encoder thread.
 const QUEUED_BUFFERS: usize = 64;
@@ -127,7 +131,7 @@ enum Link {
 }
 
 /// The env switch for offline screenshots of the talk control (with `--file` only):
-/// `1` shows the mic button on the clip shown alone, `on-air` also shows it held.
+/// `1` shows the mic button on the selected clip, `on-air` also shows it held.
 pub const FAKE_ENV: &str = "NVRLINK_FAKE_TALK";
 
 /// [`FAKE_ENV`]: None when off, else whether the control shows as held.
@@ -382,11 +386,28 @@ async fn stream(
 /// Whether the camera behind `opts` talks: the talk config to use, or None.
 async fn ask(opts: &LiveOpts) -> anyhow::Result<Option<TalkConfig>> {
     let cam = pipeline::connect(opts).await?;
-    if !may_talk(&cam.get_abilityinfo().await?, opts.channel) {
-        log::info!("talk: this login may not talk (two_way_audio is read-only)");
-        return Ok(None);
-    }
-    match cam.talk_ability().await {
+    let listed = match talk_listing(&cam.get_abilityinfo().await?, opts.channel) {
+        Listing::ReadOnly => {
+            log::info!("talk: this login may not talk (two_way_audio is read-only)");
+            return Ok(None);
+        }
+        Listing::ReadWrite => true,
+        Listing::Absent => false,
+    };
+    let reply = match tokio::time::timeout(ASK_TIMEOUT, cam.talk_ability()).await {
+        Ok(reply) => reply,
+        // Silent, and the ability info doesn't say it talks: it doesn't.
+        Err(_) if !listed => {
+            log::info!(
+                "talk: no answer to the talk query in {} s; taken as no talk",
+                ASK_TIMEOUT.as_secs()
+            );
+            return Ok(None);
+        }
+        // It says it talks: a slow moment, ask again.
+        Err(_) => anyhow::bail!("no answer to the talk query in {} s", ASK_TIMEOUT.as_secs()),
+    };
+    match reply {
         Ok(ability) => {
             let config = talk_config(&ability, opts.channel);
             if config.is_none() {
@@ -403,11 +424,20 @@ async fn ask(opts: &LiveOpts) -> anyhow::Result<Option<TalkConfig>> {
     }
 }
 
-/// Whether to ask the camera on `channel` if it talks. No, only when the ability info
-/// lists two-way audio for it as read-only (`two_way_audio_ro`, no `_rw`): this login
-/// may not talk. Not listed at all: ask, since some cameras with a speaker (the E1 Pro,
-/// firmware v3.1) leave it out.
-fn may_talk(info: &AbilityInfo, channel: u8) -> bool {
+/// What the ability info says about two-way audio on a channel.
+#[derive(Debug, PartialEq, Eq)]
+enum Listing {
+    /// `two_way_audio_rw`: this login may talk.
+    ReadWrite,
+    /// Only `two_way_audio_ro`: this login may not talk (don't ask).
+    ReadOnly,
+    /// Not listed: ask the camera, since some with a speaker (the E1 Pro, firmware v3.1)
+    /// leave it out.
+    Absent,
+}
+
+/// Two-way audio for `channel` in the ability info.
+fn talk_listing(info: &AbilityInfo, channel: u8) -> Listing {
     let values: Vec<&str> = [
         &info.system,
         &info.network,
@@ -428,7 +458,13 @@ fn may_talk(info: &AbilityInfo, channel: u8) -> bool {
     .flat_map(|m| m.ability_value.split(','))
     .map(str::trim)
     .collect();
-    values.contains(&"two_way_audio_rw") || !values.contains(&"two_way_audio_ro")
+    if values.contains(&"two_way_audio_rw") {
+        Listing::ReadWrite
+    } else if values.contains(&"two_way_audio_ro") {
+        Listing::ReadOnly
+    } else {
+        Listing::Absent
+    }
 }
 
 /// The talk config to send: the first of each list the device offers (as neolink does),
@@ -753,7 +789,7 @@ impl Hold {
     }
 }
 
-/// The mic button on the picture of the camera shown alone (lower left): whether it is
+/// The mic button on the picture of the selected camera (lower left): whether it is
 /// held down now.
 pub fn mic_button(ui: &mut egui::Ui, tile: Rect, on_air: bool) -> bool {
     let size = 44.0;
@@ -1033,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn may_talk_reads_the_ability_for_the_channel() {
+    fn talk_listing_reads_the_ability_for_the_channel() {
         let token = |channel: Option<u8>, value: &str| AbilityInfoToken {
             sub_module: vec![AbilityInfoSubModule {
                 channel_id: channel,
@@ -1041,20 +1077,26 @@ mod tests {
             }],
         };
         let mut info = AbilityInfo::default();
-        assert!(
-            may_talk(&info, 0),
-            "not listed (the E1 Pro): ask the camera"
-        );
+        assert_eq!(talk_listing(&info, 0), Listing::Absent, "the E1 Pro: ask");
         info.video = Some(token(Some(1), "osd_rw, two_way_audio_rw"));
-        assert!(may_talk(&info, 1));
-        assert!(
-            may_talk(&info, 0),
+        assert_eq!(talk_listing(&info, 1), Listing::ReadWrite);
+        assert_eq!(
+            talk_listing(&info, 0),
+            Listing::Absent,
             "another channel's entry says nothing about 0"
         );
         info.video = Some(token(Some(0), "two_way_audio_ro"));
-        assert!(!may_talk(&info, 0), "read-only can't talk");
-        assert!(may_talk(&info, 1));
+        assert_eq!(
+            talk_listing(&info, 0),
+            Listing::ReadOnly,
+            "read-only can't talk"
+        );
+        assert_eq!(talk_listing(&info, 1), Listing::Absent);
         info.system = Some(token(None, "two_way_audio_rw"));
-        assert!(may_talk(&info, 0), "a single camera's entry has no channel");
+        assert_eq!(
+            talk_listing(&info, 0),
+            Listing::ReadWrite,
+            "a single camera's entry has no channel"
+        );
     }
 }

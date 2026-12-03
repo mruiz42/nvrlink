@@ -322,7 +322,7 @@ pub struct App {
     /// Pan/tilt of the live camera shown alone (if it has it).
     ptz: Option<crate::ptz::Ptz>,
     ptz_speed: f32,
-    /// Hold to talk on the live camera shown alone (if it has a speaker).
+    /// Hold to talk on the selected live camera (if it has a speaker).
     talk: Option<crate::talk::Talk>,
     /// `NVRLINK_FAKE_TALK` with test clips only: a talk control with nothing behind it
     /// (Some(held)), for offline screenshots.
@@ -2938,12 +2938,11 @@ fn speaker(painter: &egui::Painter, c: egui::Pos2, scale: f32, on: bool, stroke:
     }
 }
 
-/// Largest rect with the given aspect ratio centred inside `outer`.
-/// The pan/tilt pad in the lower right of the camera shown alone: the arrow held down.
 /// Smallest tile that gets the PTZ pad and the mic button drawn on it (the pad is 90 px
 /// square, 40 px above the bottom edge; the mic sits at the lower left).
 const CONTROLS_MIN: egui::Vec2 = vec2(220.0, 160.0);
 
+/// The pan/tilt pad in the lower right of the selected camera's tile: the arrow held down.
 fn ptz_pad(ui: &mut egui::Ui, tile: Rect) -> Option<Direction> {
     let cell = 30.0;
     let size = cell * 3.0;
@@ -3009,6 +3008,7 @@ fn ptz_pad(ui: &mut egui::Ui, tile: Rect) -> Option<Direction> {
     held
 }
 
+/// Largest rect with the given aspect ratio centred inside `outer`.
 fn fit(outer: Rect, aspect: f32) -> Rect {
     let (w, h) = (outer.width(), outer.height());
     let size = if w / h > aspect {
@@ -3244,8 +3244,9 @@ impl eframe::App for App {
             && self.confirm.is_none()
             && !egui::Popup::is_any_open(&ctx)
         {
-            // The arrows turn a pan/tilt camera shown alone instead.
-            let arrows = !self.ptz_ready();
+            // The arrows turn a pan/tilt camera shown alone instead. In the grid they
+            // always turn the page (PTZ there is the pad only).
+            let arrows = !(self.arrangement.is_focused() && self.ptz_ready());
             let (up, down) = ctx.input(|i| {
                 if (arrows && i.key_pressed(egui::Key::ArrowRight))
                     || i.key_pressed(egui::Key::PageDown)
