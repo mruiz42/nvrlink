@@ -36,6 +36,8 @@ little CPU.
 - **Single-camera view** with digital zoom and full-resolution snapshots.
 - **Pan and tilt** for cameras that move: a pad on the picture, arrow keys, speed and
   presets.
+- **Two-way talk:** hold to speak through a camera's speaker.
+- **Finds devices** on the network (or a subnet you type) when adding one.
 - **Save clips** as MP4: a marked range or an event in playback, or the last 30 s to
   5 min from live. Downloaded in HD from the recorder, many times faster than real time.
 - **Playback of recordings:** a calendar, a timeline per camera, every camera playing in
@@ -52,7 +54,7 @@ little CPU.
 - **Incoming bandwidth** for the whole recorder and for each camera.
 - **Encrypted connections only** by default (🔒 on every tile).
 
-Not there yet: two-way talk and finding devices on the network. See [Roadmap](#roadmap).
+Not there yet: labelling motion on cameras without AI detection. See [Roadmap](#roadmap).
 
 ## Install
 
@@ -250,7 +252,6 @@ cargo run -p nvrlink -- --file probe-out/Camera_1.h264 --file probe-out/Camera_2
 
 ## Roadmap
 
-- **0.5.1:** two-way talk (#8), and finding devices on the network (#16)
 - **0.6.0:** label motion events on cameras without AI detection, locally (#11)
 
 ## License
