@@ -681,13 +681,17 @@ impl App {
         for d in &devices {
             let prefix = device_prefix(&d.info.host, d.info.port);
             match &d.state {
-                fake::State::Connected(_) => self.devices.push(Device {
-                    info: d.info.clone(),
-                    guard: pipeline::LoginGuard::new(false),
-                    prefix,
-                    alert_service: None,
-                    names: None,
-                }),
+                fake::State::Connected(encryption) => {
+                    let guard = pipeline::LoginGuard::new(false);
+                    guard.note_encryption(*encryption);
+                    self.devices.push(Device {
+                        info: d.info.clone(),
+                        guard,
+                        prefix,
+                        alert_service: None,
+                        names: None,
+                    });
+                }
                 fake::State::Offline(why) => {
                     self.offline.insert(prefix, (*why).to_owned());
                 }
@@ -1019,6 +1023,11 @@ impl App {
                     DeviceState::Offline(why) => settings_ui::RowState::Offline(why.clone()),
                     DeviceState::SignedOut => settings_ui::RowState::SignedOut,
                 },
+                encryption: self
+                    .devices
+                    .iter()
+                    .find(|x| x.prefix == d.prefix)
+                    .and_then(|x| x.guard.encryption()),
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();

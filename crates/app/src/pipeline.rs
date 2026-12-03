@@ -259,6 +259,9 @@ pub struct LoginGuard {
     offset: std::sync::atomic::AtomicI64,
     /// Accept devices that don't agree to AES (`--allow-unencrypted`).
     pub allow_weak: bool,
+    /// What the device agreed to at its last sign-in (`None` before one), for Settings →
+    /// Devices. A plain mutex: the UI reads it without touching the connection lock.
+    encryption: Mutex<Option<bc::bc_protocol::Encryption>>,
 }
 
 impl LoginGuard {
@@ -271,7 +274,16 @@ impl LoginGuard {
             replay_turn: tokio::sync::Mutex::new(()),
             offset: std::sync::atomic::AtomicI64::new(i64::MIN),
             allow_weak,
+            encryption: Mutex::new(None),
         })
+    }
+    /// What the device agreed to at its last sign-in, if it has signed in.
+    pub fn encryption(&self) -> Option<bc::bc_protocol::Encryption> {
+        *lock(&self.encryption)
+    }
+    /// Record what the device agreed to at sign-in.
+    pub fn note_encryption(&self, e: bc::bc_protocol::Encryption) {
+        *lock(&self.encryption) = Some(e);
     }
     /// The device rejected the user name or password: sign in again.
     pub fn rejected(&self) -> bool {
@@ -1022,7 +1034,10 @@ async fn sign_in(o: &LiveOpts) -> Result<BcCamera> {
     .await
     .context("timed out logging in")?;
     match login {
-        Ok(_) => Ok(cam),
+        Ok(_) => {
+            o.guard.note_encryption(cam.encryption());
+            Ok(cam)
+        }
         Err(e @ (bc::Error::AuthFailed | bc::Error::CameraLoginFail)) => {
             o.guard.rejected.store(true, Ordering::Relaxed);
             Err(anyhow::Error::new(e).context(Rejected))

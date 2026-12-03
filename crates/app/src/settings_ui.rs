@@ -70,6 +70,33 @@ pub struct DeviceRow {
     pub title: String,
     pub user: String,
     pub state: RowState,
+    /// What it agreed to at sign-in (connected devices only).
+    pub encryption: Option<bc::bc_protocol::Encryption>,
+}
+
+/// How a device's encryption is listed, with the tooltip that explains it; `None` when not
+/// known (not signed in). Only `FullAes` gets the lock: it alone covers the video.
+pub fn encryption_label(
+    e: Option<bc::bc_protocol::Encryption>,
+) -> Option<(&'static str, &'static str)> {
+    use bc::bc_protocol::Encryption as E;
+    Some(match e? {
+        E::FullAes => ("🔒 Encrypted", "Commands and video are encrypted (AES)."),
+        E::Aes => (
+            "⚠ Video not encrypted",
+            "Commands are encrypted (AES), but the device sends video unencrypted: anyone on \
+             your network can watch it.",
+        ),
+        E::BcEncrypt => (
+            "⚠ Not encrypted",
+            "Only Reolink's weak scrambling (BCEncrypt): anyone on your network can watch the \
+             video and read the commands.",
+        ),
+        E::None | E::Unknown => (
+            "⚠ Not encrypted",
+            "Anyone on your network can watch the video and read the commands.",
+        ),
+    })
 }
 
 /// Where a device's sign-in stands, for its row (and which button it gets).
@@ -109,6 +136,8 @@ pub enum Action {
 }
 
 const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
+/// The tiles' "not encrypted" orange.
+const WARNING_TEXT: Color32 = Color32::from_rgb(255, 180, 90);
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -218,6 +247,16 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
                     RowState::Offline(why) => ui.colored_label(ERROR_TEXT, why),
                     RowState::SignedOut => ui.weak("signed out"),
                 };
+                if let RowState::Connected = d.state
+                    && let Some((label, tip)) = encryption_label(d.encryption)
+                {
+                    let color = if label.starts_with('⚠') {
+                        WARNING_TEXT
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.colored_label(color, label).on_hover_text(tip);
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button("Remove")
@@ -529,4 +568,25 @@ fn about(ui: &mut egui::Ui) {
              Release builds include FFmpeg (LGPL 2.1 or later). See NOTICE.md for details.",
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bc::bc_protocol::Encryption as E;
+
+    #[test]
+    fn only_full_aes_gets_the_lock() {
+        let label = |e| encryption_label(Some(e)).map(|(l, _)| l);
+        assert_eq!(label(E::FullAes), Some("🔒 Encrypted"));
+        assert_eq!(label(E::Aes), Some("⚠ Video not encrypted"));
+        for e in [E::None, E::BcEncrypt, E::Unknown] {
+            assert_eq!(label(e), Some("⚠ Not encrypted"), "{e:?}");
+        }
+        for e in [E::Aes, E::None, E::BcEncrypt, E::Unknown] {
+            let (l, tip) = encryption_label(Some(e)).unwrap();
+            assert!(!l.contains('🔒') && !tip.is_empty(), "{e:?}");
+        }
+        assert_eq!(encryption_label(None), None);
+    }
 }
