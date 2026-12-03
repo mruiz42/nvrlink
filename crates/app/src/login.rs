@@ -172,8 +172,10 @@ fn same_entry(a: &Remembered, b: &Remembered) -> bool {
 /// Put `r` first in the device list, replacing the same device (keeping its name if `r`
 /// has none). Keychain entries nothing points at any more are deleted through `forget`:
 /// the replaced device's when `r` signs in as another user, and those of devices pushed
-/// off the end of the list, unless `in_use` (still signed in: the next launch would ask
-/// for a password it had saved).
+/// off the end of the list. A device still signed in (`in_use`) is never pushed off: the
+/// oldest one that isn't goes instead, and with all of them signed in the list grows past
+/// [`MAX_DEVICES`] until one signs out. (Pushed off while signed in, its saved password
+/// would have nothing left to delete it on sign-out or expiry.)
 pub fn upsert(
     devices: &mut Vec<Remembered>,
     mut r: Remembered,
@@ -193,15 +195,16 @@ pub fn upsert(
         }
     }
     devices.insert(0, r);
-    for dropped in devices.drain(MAX_DEVICES.min(devices.len())..) {
-        if in_use(&dropped) {
+    while devices.len() > MAX_DEVICES {
+        // The oldest device not signed in; never the one just added (index 0).
+        let Some(i) = (1..devices.len()).rev().find(|&i| !in_use(&devices[i])) else {
             log::info!(
-                "{} left the device list; still signed in, so its password stays",
-                dropped.title()
+                "{} devices remembered, all signed in: the list stays over {MAX_DEVICES}",
+                devices.len()
             );
-        } else {
-            forget(&dropped);
-        }
+            break;
+        };
+        forget(&devices.remove(i));
     }
 }
 
@@ -1147,11 +1150,12 @@ mod tests {
     }
 
     #[test]
-    fn upsert_keeps_the_password_of_a_signed_in_device_pushed_off_the_list() {
+    fn upsert_keeps_a_signed_in_device_and_drops_the_oldest_signed_out_one() {
         let mut devs: Vec<Remembered> = (0..MAX_DEVICES)
             .map(|i| dev(&format!("192.0.2.{}", 10 + i), "admin", true, 1))
             .collect();
         let oldest = devs[MAX_DEVICES - 1].clone();
+        let next = devs[MAX_DEVICES - 2].clone();
         let mut deleted = Vec::new();
         upsert(
             &mut devs,
@@ -1160,6 +1164,24 @@ mod tests {
             &mut recorder(&mut deleted),
         );
         assert_eq!(devs.len(), MAX_DEVICES);
+        // Still listed, so sign-out and expiry find its saved password.
+        assert!(devs.iter().any(|d| d.same_device(&oldest)));
+        assert_eq!(deleted, [format!("admin@{}:9000", next.host)]);
+    }
+
+    #[test]
+    fn upsert_grows_past_the_cap_when_every_device_is_signed_in() {
+        let mut devs: Vec<Remembered> = (0..MAX_DEVICES)
+            .map(|i| dev(&format!("192.0.2.{}", 10 + i), "admin", true, 1))
+            .collect();
+        let mut deleted = Vec::new();
+        upsert(
+            &mut devs,
+            dev("192.0.2.100", "admin", true, 2),
+            |_| true,
+            &mut recorder(&mut deleted),
+        );
+        assert_eq!(devs.len(), MAX_DEVICES + 1);
         assert!(deleted.is_empty(), "{deleted:?}");
     }
 
