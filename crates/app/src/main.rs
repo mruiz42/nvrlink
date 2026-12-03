@@ -6,6 +6,7 @@ mod audio;
 mod clips;
 mod clock;
 mod creds;
+mod discover;
 mod fetch;
 mod groups;
 mod layout;

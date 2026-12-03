@@ -2937,6 +2937,7 @@ dependencies = [
  "bytemuck",
  "eframe",
  "env_logger",
+ "get_if_addrs",
  "keyring",
  "log",
  "notify-rust",

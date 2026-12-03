@@ -15,6 +15,7 @@ use eframe::egui::{self, Align, Color32, Layout, RichText, vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::creds;
+use crate::discover::{self, Finder};
 use crate::pipeline::{self, LiveOpts};
 
 /// Storage key for the last connection details (never the password).
@@ -309,6 +310,10 @@ pub struct LoginForm {
     devices: Vec<Remembered>,
     /// Shown in a window over the app (adding a device), not as the whole screen.
     compact: bool,
+    /// Devices found on the network (the Add device window only; started on first draw).
+    finder: Option<Finder>,
+    /// Addresses of devices already added, marked in the found list.
+    added: Vec<String>,
 }
 
 pub enum LoginEvent {
@@ -348,6 +353,8 @@ impl LoginForm {
             auto,
             devices: Vec::new(),
             compact: false,
+            finder: None,
+            added: Vec::new(),
         }
     }
 
@@ -360,6 +367,12 @@ impl LoginForm {
     /// Offer these devices to pick from.
     pub fn with_devices(mut self, devices: Vec<Remembered>) -> Self {
         self.devices = devices;
+        self
+    }
+
+    /// Devices already added (any of `known`), marked in the "On this network" list.
+    pub fn with_added(mut self, known: &[Remembered]) -> Self {
+        self.added = known.iter().map(|k| k.host.clone()).collect();
         self
     }
 
@@ -472,6 +485,87 @@ impl LoginForm {
         self.error = None;
     }
 
+    /// The "On this network" list with its Refresh and Scan buttons. Returns the device
+    /// clicked, if any.
+    fn network_list(&mut self, ui: &mut egui::Ui, width: f32) -> Option<discover::Found> {
+        let f = self.finder.as_mut()?;
+        let busy = f.searching() || f.scanning();
+        let mut clicked = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("On this network").strong());
+            if busy {
+                ui.spinner();
+            }
+        });
+        if f.found().is_empty() {
+            ui.weak(if busy {
+                "Searching…"
+            } else {
+                "Nothing answered. Try Scan this network, or enter the address below."
+            });
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("found-devices")
+            .max_height(150.0)
+            .show(ui, |ui| {
+                for d in f.found() {
+                    let host = d.host.to_string();
+                    let text = if self.added.contains(&host) {
+                        format!("{} · added", d.label())
+                    } else {
+                        d.label()
+                    };
+                    let current = self.host.trim() == host;
+                    if ui
+                        .add_sized([width, 22.0], egui::Button::selectable(current, text))
+                        .on_hover_text("Fill in this address; you still enter the password")
+                        .clicked()
+                    {
+                        clicked = Some(d.clone());
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!f.searching(), egui::Button::new("Refresh"))
+                .on_hover_text("Search the network again")
+                .clicked()
+            {
+                f.search();
+            }
+            if ui
+                .add_enabled(!f.scanning(), egui::Button::new("Scan this network"))
+                .on_hover_text(
+                    "Try port 9000 on every address of this computer's networks, for devices \
+                     that don't answer the search. Shows addresses only; nothing signs in.",
+                )
+                .clicked()
+            {
+                f.scan();
+            }
+        });
+        if let Some(p) = f.problem() {
+            ui.colored_label(Color32::from_rgb(255, 140, 120), p);
+        }
+        clicked
+    }
+
+    /// Fill in a device found on the network (and its user, if it was added before). Never
+    /// signs in: the user still enters the password and presses Connect.
+    fn fill_found(&mut self, d: &discover::Found) {
+        self.error = None;
+        self.notice = None;
+        self.host = d.host.to_string();
+        self.port = d.port.to_string();
+        if let Some(k) = self.devices.iter().find(|k| k.host == self.host) {
+            self.user = k.user.clone();
+            self.channels = k.channels.clone();
+        }
+        self.password.clear();
+        self.auto = false;
+        self.focus_password = true;
+    }
+
     /// Draw the form. Returns an event once sign-in succeeded.
     pub fn show(
         &mut self,
@@ -480,6 +574,12 @@ impl LoginForm {
         repaint: &pipeline::Repaint,
     ) -> Option<LoginEvent> {
         let mut event = None;
+        if self.compact && self.finder.is_none() {
+            self.finder = Some(Finder::start(rt, repaint.clone()));
+        }
+        if let Some(f) = &mut self.finder {
+            f.poll();
+        }
         if self.auto {
             self.auto = false;
             self.submit(rt, repaint.clone());
@@ -537,7 +637,14 @@ impl LoginForm {
             let mut submit = false;
             let mut picked = None;
             let mut forget = None;
+            let mut found = None;
             ui.allocate_ui(vec2(width, 0.0), |ui| {
+                if self.finder.is_some() {
+                    ui.add_enabled_ui(!busy, |ui| found = self.network_list(ui, width));
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                }
                 if !self.devices.is_empty() {
                     ui.add_enabled_ui(!busy, |ui| {
                         ui.label(RichText::new("Your devices").strong());
@@ -679,6 +786,9 @@ impl LoginForm {
             }
             if let Some(d) = picked {
                 self.pick(d);
+            }
+            if let Some(d) = found {
+                self.fill_found(&d);
             }
             if submit && !busy {
                 self.submit(rt, repaint.clone());
