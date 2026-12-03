@@ -45,6 +45,11 @@ pub struct Remembered {
     /// camera, listed under Devices in the sidebar; more, an NVR with a group of its own.
     #[serde(default)]
     pub channel_count: usize,
+    /// The user allowed this device (this address and port only) to connect without
+    /// encryption, and asked to remember that. Read from the device list only, never from
+    /// the last-connection copy (see `allows_unencrypted`).
+    #[serde(default)]
+    pub allow_unencrypted: bool,
 }
 
 impl Default for Remembered {
@@ -58,6 +63,7 @@ impl Default for Remembered {
             last_sign_in: 0,
             label: String::new(),
             channel_count: 0,
+            allow_unencrypted: false,
         }
     }
 }
@@ -164,6 +170,31 @@ pub fn forget_device(
     }
 }
 
+/// Remove exception: the device `is` picks must encrypt again, in the device list and in
+/// the last connection. Other devices keep theirs.
+#[allow(dead_code)] // Settings → Devices' Remove exception, next commit.
+pub fn forget_unencrypted(
+    devices: &mut [Remembered],
+    last: &mut Option<Remembered>,
+    is: impl Fn(&Remembered) -> bool,
+) {
+    for d in devices.iter_mut().filter(|d| is(d)) {
+        d.allow_unencrypted = false;
+    }
+    if let Some(r) = last.as_mut().filter(|r| is(r)) {
+        r.allow_unencrypted = false;
+    }
+}
+
+/// Whether a sign-in to `host`:`port` may accept a device that won't encrypt: with
+/// `--allow-unencrypted` (`cli`, every device, this run), or when that exact device in
+/// `known` (the device list) has a remembered exception. Never any other address or port.
+pub fn allows_unencrypted(cli: bool, known: &[Remembered], host: &str, port: u16) -> bool {
+    cli || known
+        .iter()
+        .any(|k| k.allow_unencrypted && k.host == host && k.port == port)
+}
+
 /// The same keychain entry (user, address and port).
 fn same_entry(a: &Remembered, b: &Remembered) -> bool {
     a.same_device(b) && a.user == b.user
@@ -193,6 +224,8 @@ pub fn upsert(
         if r.channel_count == 0 {
             r.channel_count = old.channel_count;
         }
+        // A sign-in doesn't drop an exception; only Remove exception or Remove device do.
+        r.allow_unencrypted |= old.allow_unencrypted;
     }
     devices.insert(0, r);
     while devices.len() > MAX_DEVICES {
@@ -208,8 +241,39 @@ pub fn upsert(
     }
 }
 
-/// What a background sign-in ends with: the session, or (message, password rejected).
-pub type SignInResult = Result<Session, (String, bool)>;
+/// What a background sign-in ends with.
+pub type SignInResult = Result<Session, SignInError>;
+
+/// Why a sign-in failed: a message a person can act on, and what kind of failure it was.
+#[derive(Clone, Debug)]
+pub struct SignInError {
+    pub msg: String,
+    pub kind: ErrorKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// The device rejected the user name or password.
+    Rejected,
+    /// The device wouldn't agree to encryption; nvrlink stopped before sending the
+    /// password. Connecting without encryption is the user's call.
+    Unencrypted,
+    Other,
+}
+
+impl SignInError {
+    fn other(msg: impl Into<String>) -> Self {
+        Self {
+            msg: msg.into(),
+            kind: ErrorKind::Other,
+        }
+    }
+
+    /// The password is wrong (and a saved one must be deleted).
+    pub fn rejected(&self) -> bool {
+        self.kind == ErrorKind::Rejected
+    }
+}
 
 /// Sign in to a device in the background (the form, or a saved device at start). `channels`
 /// None: every channel the device reports.
@@ -258,11 +322,12 @@ pub fn sign_in(
 }
 
 /// Sign in to a remembered device with its saved password, if it has one that hasn't
-/// expired.
+/// expired. `known`: the device list, which says whether `r` may connect unencrypted.
 pub fn sign_in_saved(
     rt: &tokio::runtime::Handle,
     repaint: pipeline::Repaint,
     r: &Remembered,
+    known: &[Remembered],
     opts: ConnectOpts,
 ) -> Option<Receiver<SignInResult>> {
     if !r.saved_password || creds::expired(r.last_sign_in, creds::now_secs()) {
@@ -281,12 +346,16 @@ pub fn sign_in_saved(
         r.user.clone(),
         Arc::new(password),
         channels,
-        opts,
+        ConnectOpts {
+            allow_weak: allows_unencrypted(opts.allow_weak, known, &r.host, r.port),
+            ..opts
+        },
     ))
 }
 
-/// How to connect, from the command line: stream quality and whether to accept devices
-/// that won't encrypt.
+/// How to connect: stream quality and whether to accept a device that won't encrypt (from
+/// the command line for every device; per device for one sign-in, see
+/// `allows_unencrypted`).
 #[derive(Clone, Copy)]
 pub struct ConnectOpts {
     pub stream: StreamKind,
@@ -329,6 +398,7 @@ impl Session {
             last_sign_in: creds::now_secs(),
             label: String::new(),
             channel_count: self.channels.len(),
+            allow_unencrypted: false,
         }
     }
 }
@@ -364,6 +434,8 @@ pub struct LoginForm {
     /// Another network to scan (empty: this computer's own), and why it was refused.
     scan_range: String,
     range_error: Option<String>,
+    /// Address and port of each device with a remembered encryption exception.
+    exceptions: Vec<(String, u16)>,
 }
 
 pub enum LoginEvent {
@@ -407,6 +479,7 @@ impl LoginForm {
             added: Vec::new(),
             scan_range: String::new(),
             range_error: None,
+            exceptions: Vec::new(),
         }
     }
 
@@ -426,6 +499,21 @@ impl LoginForm {
     pub fn with_added(mut self, known: &[Remembered]) -> Self {
         self.added = known.iter().map(|k| (k.host.clone(), k.port)).collect();
         self
+    }
+
+    /// The devices of `known` (the device list) allowed to connect without encryption.
+    pub fn with_exceptions(mut self, known: &[Remembered]) -> Self {
+        self.exceptions = known
+            .iter()
+            .filter(|k| k.allow_unencrypted)
+            .map(|k| (k.host.clone(), k.port))
+            .collect();
+        self
+    }
+
+    /// Whether a sign-in to `host`:`port` from this form may accept no encryption.
+    fn allow_weak_for(&self, host: &str, port: u16) -> bool {
+        self.opts.allow_weak || self.exceptions.iter().any(|(h, p)| h == host && *p == port)
     }
 
     /// The device list, as changed here (a device forgotten, a password expired).
@@ -531,8 +619,12 @@ impl LoginForm {
         };
         let password = Arc::new(password);
         let user = self.user.trim().to_owned();
+        let opts = ConnectOpts {
+            allow_weak: self.allow_weak_for(&host.to_string(), port),
+            ..self.opts
+        };
         self.pending = Some(sign_in(
-            rt, repaint, host, port, user, password, channels, self.opts,
+            rt, repaint, host, port, user, password, channels, opts,
         ));
         self.error = None;
     }
@@ -709,13 +801,13 @@ impl LoginForm {
                         remember: self.remember,
                     });
                 }
-                Ok(Err((e, rejected))) => {
+                Ok(Err(e)) => {
                     self.pending = None;
-                    if rejected && self.using_saved {
+                    if e.rejected() && self.using_saved {
                         // The saved password no longer works: delete it.
                         self.saved.forget_password();
                     }
-                    self.error = Some(e);
+                    self.error = Some(e.msg);
                     self.focus_password = true;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -904,35 +996,32 @@ impl LoginForm {
     }
 }
 
-/// Turn a connection error into something a person can act on.
-/// Returns the message, and whether the device rejected the credentials.
-fn friendly_error(e: &anyhow::Error) -> (String, bool) {
+/// Turn a connection error into something a person can act on, and say what kind it is.
+fn friendly_error(e: &anyhow::Error) -> SignInError {
     let msg = format!("{e:#}");
     let lower = msg.to_lowercase();
     if lower.contains("timed out connecting") || lower.contains("could not connect") {
-        (
+        SignInError::other(
             "Can't reach the device. Check the address and port, and that this computer can \
-             reach it."
-                .into(),
-            false,
+             reach it.",
         )
     } else if e.downcast_ref::<pipeline::Unencrypted>().is_some() {
-        (
-            "This device didn't agree to an encrypted connection, so nvrlink stopped before \
-             sending your password. Old cameras on a trusted network can be allowed with \
-             --allow-unencrypted."
+        SignInError {
+            msg: "This device didn't agree to an encrypted connection, so nvrlink stopped \
+                  before sending your password. Old cameras on a trusted network can be \
+                  allowed with --allow-unencrypted."
                 .into(),
-            false,
-        )
+            kind: ErrorKind::Unencrypted,
+        }
     } else if e.downcast_ref::<pipeline::Rejected>().is_some() {
-        (
-            "Sign-in failed: wrong user or password. (Reolink devices lock the account for a \
-             while after several wrong attempts.)"
+        SignInError {
+            msg: "Sign-in failed: wrong user or password. (Reolink devices lock the account \
+                  for a while after several wrong attempts.)"
                 .into(),
-            true,
-        )
+            kind: ErrorKind::Rejected,
+        }
     } else {
-        (msg, false)
+        SignInError::other(msg)
     }
 }
 
@@ -941,17 +1030,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_real_rejection_forgets_the_password() {
+    fn sign_in_errors_say_what_kind_they_are() {
         let rejected = anyhow::Error::new(bc::Error::CameraLoginFail).context(pipeline::Rejected);
-        assert!(friendly_error(&rejected).1);
+        assert_eq!(friendly_error(&rejected).kind, ErrorKind::Rejected);
         let dropped =
             anyhow::Error::new(bc::Error::DroppedConnection).context("sign-in did not complete");
-        assert!(!friendly_error(&dropped).1);
+        assert_eq!(friendly_error(&dropped).kind, ErrorKind::Other);
         let weak = anyhow::Error::new(bc::Error::WeakEncryption(bc::bc_protocol::Encryption::None))
             .context(pipeline::Unencrypted);
-        let (msg, forget) = friendly_error(&weak);
-        assert!(!forget);
-        assert!(msg.contains("encrypted"));
+        let e = friendly_error(&weak);
+        assert_eq!(e.kind, ErrorKind::Unencrypted);
+        assert!(e.msg.contains("encrypt"), "{}", e.msg);
+        // Only a rejection means the password is wrong (and gets deleted).
+        assert!(!e.rejected() && friendly_error(&rejected).rejected());
+    }
+
+    fn excepted(host: &str, port: u16) -> Remembered {
+        Remembered {
+            host: host.into(),
+            port,
+            allow_unencrypted: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_old_device_list_loads_without_exceptions() {
+        let old = r#"{"host":"192.0.2.10","port":9000,"user":"admin","channels":""}"#;
+        let r: Remembered = serde_json::from_str(old).unwrap();
+        assert!(!r.allow_unencrypted);
+    }
+
+    #[test]
+    fn an_exception_is_for_that_address_and_port_only() {
+        let known = vec![
+            excepted("192.0.2.25", 9000),
+            dev("192.0.2.10", "admin", false, 1),
+        ];
+        assert!(allows_unencrypted(false, &known, "192.0.2.25", 9000));
+        assert!(!allows_unencrypted(false, &known, "192.0.2.25", 9001));
+        assert!(!allows_unencrypted(false, &known, "192.0.2.26", 9000));
+        assert!(!allows_unencrypted(false, &known, "192.0.2.10", 9000));
+        // --allow-unencrypted: every device, this run.
+        assert!(allows_unencrypted(true, &known, "192.0.2.10", 9000));
+        assert!(allows_unencrypted(true, &[], "192.0.2.99", 9000));
+    }
+
+    #[test]
+    fn upsert_keeps_the_exception_when_signing_in_again() {
+        let mut devices = vec![excepted("192.0.2.25", 9000)];
+        let again = dev("192.0.2.25", "admin", false, 5);
+        upsert(&mut devices, again, |_| false, &mut |_| {});
+        assert!(devices[0].allow_unencrypted);
+        assert_eq!(devices[0].last_sign_in, 5);
+    }
+
+    #[test]
+    fn removing_a_device_drops_its_exception() {
+        let mut devices = vec![excepted("192.0.2.25", 9000), excepted("192.0.2.26", 9000)];
+        let mut last = Some(excepted("192.0.2.25", 9000));
+        forget_device(
+            &mut devices,
+            &mut last,
+            |r| r.host == "192.0.2.25",
+            &mut |_| {},
+        );
+        assert!(!allows_unencrypted(false, &devices, "192.0.2.25", 9000));
+        assert!(allows_unencrypted(false, &devices, "192.0.2.26", 9000));
+    }
+
+    #[test]
+    fn forgetting_an_exception_clears_only_that_device_in_both_copies() {
+        let mut other_port = excepted("192.0.2.25", 8000);
+        other_port.label = "other".into();
+        let mut devices = vec![
+            excepted("192.0.2.25", 9000),
+            other_port,
+            excepted("192.0.2.26", 9000),
+        ];
+        let mut last = Some(excepted("192.0.2.25", 9000));
+        forget_unencrypted(&mut devices, &mut last, |r| {
+            r.host == "192.0.2.25" && r.port == 9000
+        });
+        assert!(!devices[0].allow_unencrypted);
+        assert!(devices[1].allow_unencrypted && devices[2].allow_unencrypted);
+        assert!(!last.unwrap().allow_unencrypted);
+    }
+
+    #[test]
+    fn the_form_allows_weak_only_for_an_excepted_device() {
+        let opts = ConnectOpts {
+            stream: StreamKind::Sub,
+            allow_weak: false,
+        };
+        let known = vec![
+            excepted("192.0.2.25", 9000),
+            dev("192.0.2.10", "admin", false, 1),
+        ];
+        let f = LoginForm::new(Remembered::default(), opts).with_exceptions(&known);
+        assert!(f.allow_weak_for("192.0.2.25", 9000));
+        assert!(!f.allow_weak_for("192.0.2.10", 9000));
+        assert!(!f.allow_weak_for("192.0.2.25", 8000));
     }
 
     fn dev(host: &str, user: &str, saved: bool, last_sign_in: u64) -> Remembered {

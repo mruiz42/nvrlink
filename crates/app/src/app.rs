@@ -626,6 +626,7 @@ impl App {
                     app.rt.handle(),
                     app.repaint.clone(),
                     &info,
+                    &app.known,
                     app.connect_opts,
                 ) {
                     app.connecting.push(Connecting { info, rx });
@@ -639,7 +640,10 @@ impl App {
         }
         if let Some(f) = app.login.take() {
             app.login_offered = app.known.clone();
-            app.login = Some(f.with_devices(app.known.clone()));
+            app.login = Some(
+                f.with_devices(app.known.clone())
+                    .with_exceptions(&app.known),
+            );
         }
         // Offline screenshots of the found-devices list (fake entries, no network). The
         // remembered devices are left out of the window so no real address shows.
@@ -845,7 +849,9 @@ impl App {
             .or_else(|| self.known.first().cloned())
             .unwrap_or_default();
         self.login_offered = self.known.clone();
-        let form = LoginForm::new(r, self.connect_opts).with_devices(self.known.clone());
+        let form = LoginForm::new(r, self.connect_opts)
+            .with_devices(self.known.clone())
+            .with_exceptions(&self.known);
         self.login = Some(match why {
             Some(e) => form.with_error(e),
             None => form,
@@ -871,7 +877,8 @@ impl App {
         let mut form = LoginForm::new(r, self.connect_opts)
             .compact()
             .with_devices(offered.clone())
-            .with_added(&self.known);
+            .with_added(&self.known)
+            .with_exceptions(&self.known);
         if let Some(e) = error {
             form = form.with_error(e);
         }
@@ -890,6 +897,7 @@ impl App {
             self.rt.handle(),
             self.repaint.clone(),
             &info,
+            &self.known,
             self.connect_opts,
         ) {
             Some(rx) => {
@@ -919,8 +927,8 @@ impl App {
                     c.info.last_sign_in = creds::now_secs();
                     self.add_device(session, c.info);
                 }
-                Some(Err((e, rejected))) => {
-                    if rejected {
+                Some(Err(e)) => {
+                    if e.rejected() {
                         // The saved password no longer works: delete it (and never try it
                         // again: devices lock the account after a few wrong passwords).
                         login::forget_saved_password(
@@ -930,7 +938,7 @@ impl App {
                             &mut login::keychain_forget,
                         );
                     }
-                    self.offline.insert(prefix, e);
+                    self.offline.insert(prefix, e.msg);
                 }
                 None => {
                     self.offline
