@@ -57,10 +57,11 @@ OPTIONS:
     --page <N>               Start on this page (1-based)
     --fresh                  Ignore the saved arrangement
     --playback               Start in playback mode
-    --allow-unencrypted      Accept devices that refuse AES encryption (old firmware);
-                             video and commands then cross the network readable
+    --allow-unencrypted      Accept every device that refuses AES encryption, for this run
+                             (old firmware); video and commands then cross the network
+                             readable. One device can be allowed from the sign-in window.
     --test-drag <FROM>TO>    Developer aid: script a mouse drag 2.5 s after start
-                             (FROM/TO: slot:N, cam:N or sidebar)
+                             (FROM/TO: slot:N, cam:N, bell:N or sidebar; FROM alone hovers)
     --open-settings <SECTION> Developer aid: start on the Settings page
                              (account, video, display, alerts or about)
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
