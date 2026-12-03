@@ -322,6 +322,8 @@ pub struct App {
     /// Pan/tilt of the live camera shown alone (if it has it).
     ptz: Option<crate::ptz::Ptz>,
     ptz_speed: f32,
+    /// Hold to talk on the live camera shown alone (if it has a speaker).
+    talk: Option<crate::talk::Talk>,
     /// The name typed for a new preset.
     preset_name: String,
     /// Channel ids whose GPU texture holds a frame.
@@ -506,6 +508,7 @@ impl App {
             clips: Default::default(),
             ptz: None,
             ptz_speed: crate::ptz::DEFAULT_SPEED,
+            talk: None,
             preset_name: String::new(),
             has_video: HashSet::new(),
             arrangement: init.arrangement,
@@ -1654,6 +1657,9 @@ impl App {
                         ui.weak("Scroll to zoom");
                     }
                     self.ptz_toolbar(ui);
+                    if let Some(t) = &self.talk {
+                        t.notice(ui);
+                    }
                 }
                 // Live: save the last moments of the selected camera.
                 if !self.playback_on && self.clip_target(None).is_some() {
@@ -1802,13 +1808,7 @@ impl App {
     /// PTZ follows the live camera shown alone: started when one is shown, stopped (and
     /// any move stopped) otherwise.
     fn sync_ptz(&mut self) {
-        let want = (self.arrangement.is_focused() && !self.playback_on)
-            .then(|| self.arrangement.focus.clone())
-            .flatten()
-            .and_then(|k| match &self.channel(&k)?.source {
-                Source::Live(o) => Some((k.clone(), o.clone())),
-                _ => None,
-            });
+        let want = self.live_alone();
         match (want, &self.ptz) {
             (Some((k, _)), Some(p)) if p.key == k => {}
             (Some((k, o)), _) => {
@@ -1820,6 +1820,33 @@ impl App {
                 ));
             }
             (None, _) => self.ptz = None,
+        }
+    }
+
+    /// The live camera shown alone, if any.
+    fn live_alone(&self) -> Option<(ChannelKey, LiveOpts)> {
+        (self.arrangement.is_focused() && !self.playback_on)
+            .then(|| self.arrangement.focus.clone())
+            .flatten()
+            .and_then(|k| match &self.channel(&k)?.source {
+                Source::Live(o) => Some((k.clone(), o.clone())),
+                _ => None,
+            })
+    }
+
+    /// Talk follows the live camera shown alone, like PTZ; leaving it stops any talk.
+    fn sync_talk(&mut self) {
+        match (self.live_alone(), &self.talk) {
+            (Some((k, _)), Some(t)) if t.key == k => {}
+            (Some((k, o)), _) => {
+                self.talk = Some(crate::talk::Talk::start(
+                    self.rt.handle(),
+                    self.repaint.clone(),
+                    k,
+                    o,
+                ));
+            }
+            (None, _) => self.talk = None,
         }
     }
 
@@ -2342,6 +2369,20 @@ impl App {
                     }
                     if dir.is_some() {
                         ui.ctx().request_repaint();
+                    }
+                }
+                if !self.playback_on
+                    && let Some(t) = &mut self.talk
+                    && t.available()
+                {
+                    // Hold the mic button, or T, to talk. Nothing goes out while the
+                    // window isn't focused or a text field has the keys.
+                    let button = crate::talk::mic_button(ui, rect, t.on_air());
+                    let typing = ui.ctx().egui_wants_keyboard_input();
+                    let (focused, key) = ui.input(|i| (i.focused, i.key_down(egui::Key::T)));
+                    t.hold(focused && (button || (key && !typing)));
+                    if t.on_air() {
+                        crate::talk::on_air_overlay(ui, rect);
                     }
                 }
             }
@@ -3192,6 +3233,10 @@ impl eframe::App for App {
         self.sync_ptz();
         if let Some(p) = &mut self.ptz {
             p.release_if_unseen();
+        }
+        self.sync_talk();
+        if let Some(t) = &mut self.talk {
+            t.release_if_unseen();
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         self.show_confirm(&ctx);

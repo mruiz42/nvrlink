@@ -1,5 +1,6 @@
 //! Camera audio: AAC (ADTS framed, as Reolink cameras send it) through FFmpeg, and the
 //! DVI-4 / IMA ADPCM some older cameras send, decoded here. Output is interleaved f32.
+//! Also the ADPCM encoder for talking through a camera's speaker.
 
 use crate::{Error, INIT, ff};
 
@@ -179,6 +180,80 @@ fn decode_adpcm(data: &[u8]) -> Pcm {
     pcm
 }
 
+/// Whether the talk encoder packs the first of each pair of samples in the high nibble.
+///
+/// Sources disagree: RFC 3551 DVI4 says high first; IMA (WAV), GStreamer's encoder (which
+/// neolink talks with) and this crate's decoder of camera audio use low first, and one
+/// client reports a camera that wanted high first. Low first until a live check on the
+/// devices says otherwise; this is the one place to change it.
+pub const ADPCM_HIGH_NIBBLE_FIRST: bool = false;
+
+/// DVI-4 / IMA ADPCM encoder for talking through a camera's speaker. Its state carries
+/// from block to block, so consecutive blocks join without a click.
+#[derive(Clone, Debug, Default)]
+pub struct AdpcmEncoder {
+    pred: i32,
+    index: i32,
+}
+
+impl AdpcmEncoder {
+    /// One block in the layout [`AudioDecoder`] reads: the predictor (i16 LE) and step
+    /// index the block starts from, a zero byte, then two samples per byte in the order
+    /// [`ADPCM_HIGH_NIBBLE_FIRST`] sets. An odd count repeats its last sample to fill the
+    /// final byte.
+    pub fn encode_block(&mut self, pcm: &[i16]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 + pcm.len().div_ceil(2));
+        // `pred` stays within i16 and `index` within 0..=88 (both clamped below).
+        out.extend_from_slice(&(self.pred as i16).to_le_bytes());
+        out.push(self.index as u8);
+        out.push(0);
+        for pair in pcm.chunks(2) {
+            let first = self.nibble(pair[0]);
+            let second = self.nibble(pair.get(1).copied().unwrap_or(pair[0]));
+            out.push(if ADPCM_HIGH_NIBBLE_FIRST {
+                (first << 4) | second
+            } else {
+                (second << 4) | first
+            });
+        }
+        out
+    }
+
+    /// Encode one sample and step the state exactly as the decoder will.
+    fn nibble(&mut self, sample: i16) -> u8 {
+        let step = STEPS[self.index as usize];
+        let mut diff = i32::from(sample) - self.pred;
+        let mut n = 0u8;
+        if diff < 0 {
+            n = 8;
+            diff = -diff;
+        }
+        let mut delta = step >> 3;
+        if diff >= step {
+            n |= 4;
+            diff -= step;
+            delta += step;
+        }
+        if diff >= step >> 1 {
+            n |= 2;
+            diff -= step >> 1;
+            delta += step >> 1;
+        }
+        if diff >= step >> 2 {
+            n |= 1;
+            delta += step >> 2;
+        }
+        self.pred = if n & 8 != 0 {
+            self.pred - delta
+        } else {
+            self.pred + delta
+        }
+        .clamp(-32768, 32767);
+        self.index = (self.index + INDEX_STEP[usize::from(n & 7)]).clamp(0, 88);
+        n
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,6 +298,79 @@ mod tests {
         // 73): nibble 0 adds 73 / 8 = 9 → -13.
         assert_eq!(ints, [11, 41, -22, -13]);
         assert!(decode_adpcm(&[1, 2]).samples.is_empty());
+    }
+
+    /// A sine at `level` of full scale, as i16, starting at sample `from`.
+    fn sine(from: usize, n: usize, rate: f32, level: f32) -> Vec<i16> {
+        (from..from + n)
+            .map(|i| {
+                ((i as f32 * 440.0 / rate * std::f32::consts::TAU).sin() * level * 32767.0) as i16
+            })
+            .collect()
+    }
+
+    /// Decode a block whatever the nibble order: the decoder reads cameras' audio, low
+    /// nibble first.
+    fn decode_ours(block: &[u8]) -> Vec<i32> {
+        let mut b = block.to_vec();
+        if ADPCM_HIGH_NIBBLE_FIRST {
+            for byte in &mut b[4..] {
+                *byte = byte.rotate_left(4);
+            }
+        }
+        decode_adpcm(&b)
+            .samples
+            .iter()
+            .map(|s| (s * 32768.0) as i32)
+            .collect()
+    }
+
+    #[test]
+    fn adpcm_encoder_round_trips_through_the_decoder() {
+        let mut enc = AdpcmEncoder::default();
+        let per_block = 1024;
+        let mut worst = 0i32;
+        for b in 0..4 {
+            let pcm = sine(b * per_block, per_block, 16_000.0, 0.2);
+            let block = enc.encode_block(&pcm);
+            // 4 header bytes, then two samples per byte.
+            assert_eq!(block.len(), 4 + per_block / 2);
+            let out = decode_ours(&block);
+            assert_eq!(out.len(), per_block);
+            if b > 0 {
+                // After the first block's attack: close to what went in.
+                for (o, i) in out.iter().zip(&pcm) {
+                    worst = worst.max((o - i32::from(*i)).abs());
+                }
+            }
+        }
+        assert!(worst < 800, "worst error {worst}");
+    }
+
+    #[test]
+    fn adpcm_encoder_carries_its_state_into_the_next_header() {
+        let mut enc = AdpcmEncoder::default();
+        let first = enc.encode_block(&sine(0, 64, 8_000.0, 0.5));
+        let last = *decode_ours(&first).last().unwrap();
+        let second = enc.encode_block(&[0; 8]);
+        // The next block starts from where the decoder ended.
+        assert_eq!(i32::from(i16::from_le_bytes([second[0], second[1]])), last);
+        assert!(second[2] <= 88);
+        assert_eq!(second[3], 0);
+    }
+
+    #[test]
+    fn adpcm_encoder_handles_odd_lengths_and_extremes() {
+        let mut enc = AdpcmEncoder::default();
+        assert_eq!(enc.encode_block(&[]).len(), 4);
+        // An odd count fills the last byte with the last sample again.
+        assert_eq!(enc.encode_block(&[1, 2, 3]).len(), 4 + 2);
+        // Full-scale square waves clamp, never overflow.
+        let square: Vec<i16> = (0..512)
+            .map(|i| if i / 8 % 2 == 0 { i16::MAX } else { i16::MIN })
+            .collect();
+        let out = decode_ours(&enc.encode_block(&square));
+        assert!(out.iter().all(|s| (-32768..=32767).contains(s)));
     }
 
     #[test]

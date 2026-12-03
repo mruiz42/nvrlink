@@ -20,6 +20,7 @@ mod render;
 mod settings;
 mod settings_ui;
 mod snapshot;
+mod talk;
 mod zoom;
 
 use std::net::IpAddr;

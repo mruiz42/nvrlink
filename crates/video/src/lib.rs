@@ -15,7 +15,7 @@ pub use ffmpeg_next as ff;
 
 mod audio;
 mod mp4;
-pub use audio::{AudioCodec, AudioDecoder, Pcm};
+pub use audio::{ADPCM_HIGH_NIBBLE_FIRST, AdpcmEncoder, AudioCodec, AudioDecoder, Pcm};
 pub use mp4::{AacConfig, Mp4Writer, adts_payload, parameter_sets};
 
 /// Video codec of a stream.

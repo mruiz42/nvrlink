@@ -93,11 +93,10 @@ mod roundtrip_tests {
 
 	#[test]
 	fn deserialize_adpcm_from_real_wire_shape() {
-		// BcMedia::Adpcm does not round-trip byte-exact through our
-		// own serialize: ser pads on `data.len() % 8` while de pads on
-		// `(data.len() + 4) % 8` because the wire `payload_size`
-		// counts the 4-byte sub-header. We therefore build the raw
-		// wire bytes by hand instead of going through serialize.
+		// The raw wire bytes are built by hand, as a camera sends them,
+		// so this checks the parser against the camera, not against our
+		// own serializer. The padding follows the wire `payload_size`,
+		// which counts the 4-byte sub-header.
 
 		// 4 bytes of predictor state + 1024 bytes of block samples.
 		const DATA_LEN: usize = 1028;
@@ -164,22 +163,25 @@ mod roundtrip_tests {
 	}
 
 	#[test]
-	fn serialize_adpcm_zero_pad_branch() {
-		// ser.rs pads based on `data.len() % 8`. When len is divisible
-		// by 8 the zero-pad branch (line 85) fires. We cannot feed
-		// the resulting bytes back through our own `deserialize` loop
-		// (see the caveat doc on `BcMedia::serialize`), but we can
-		// observe that serialization succeeds and emits the expected
-		// minimum frame length: 4 magic + 8 fixed header + data bytes.
-		let data = vec![0u8; 16]; // 16 % 8 == 0 — zero pad.
+	fn adpcm_serializes_in_the_camera_framing() {
+		// The camera pads on the wire `payload_size` (data + the 4-byte sub-header), so a
+		// talk block of 516 bytes (4 header + 512 samples) carries no padding at all.
+		let data = vec![0u8; 516];
 		let input = BcMedia::Adpcm(BcMediaAdpcm { data: data.clone() });
 		let bytes = input.serialize(Vec::<u8>::new()).expect("serialize");
 		assert_eq!(bytes.len(), 4 + 8 + data.len());
-		// Magic.
 		assert_eq!(
 			u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
 			0x62773130
 		);
+		// And what we write reads back byte-exact, whatever the length.
+		for len in [8usize, 16, 516, 1028] {
+			let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+			match roundtrip(&BcMedia::Adpcm(BcMediaAdpcm { data: data.clone() })) {
+				BcMedia::Adpcm(out) => assert_eq!(out.data, data),
+				other => panic!("expected Adpcm, got {other:?}"),
+			}
+		}
 	}
 
 	#[test]
