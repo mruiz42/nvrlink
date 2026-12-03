@@ -43,6 +43,10 @@ const QUEUED_BLOCKS: usize = 32;
 /// usually let go, and words spoken then must not come out of the camera later.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The first and the longest wait before asking a camera again whether it talks.
+const ASK_RETRY_FIRST: Duration = Duration::from_secs(2);
+const ASK_RETRY_MAX: Duration = Duration::from_secs(30);
+
 /// Microphone buffers queued between the audio callback and the encoder thread.
 const QUEUED_BUFFERS: usize = 64;
 
@@ -104,6 +108,8 @@ pub struct Talk {
     /// One talk at a time on this camera: a new one waits for the last one's playout
     /// and stop, so it doesn't cut it off with its own reset.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// The talk ability query (retried until it answers); stopped with the view.
+    asking: tokio::task::AbortHandle,
 }
 
 impl Talk {
@@ -118,13 +124,17 @@ impl Talk {
         let st = shared.clone();
         let o = opts.clone();
         let rp = repaint.clone();
-        rt.spawn(async move {
-            let config = match ask(&o).await {
-                Ok(c) => c,
-                Err(e) => {
-                    log::debug!("talk on {}: {e:#}", o.channel);
-                    None
+        // A failed query (the connection signing in again, a timeout) says nothing about
+        // the camera: ask again, less often each time, until it answers.
+        let asking = rt.spawn(async move {
+            let mut wait = ASK_RETRY_FIRST;
+            let config = loop {
+                match ask(&o).await {
+                    Ok(c) => break c,
+                    Err(e) => log::debug!("talk on {}: {e:#}; asking again in {wait:?}", o.channel),
                 }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(ASK_RETRY_MAX);
             };
             let mut s = st.lock().unwrap();
             s.available = Some(config.is_some());
@@ -142,6 +152,7 @@ impl Talk {
             session: None,
             sessions: 0,
             turn: Arc::default(),
+            asking: asking.abort_handle(),
         }
     }
 
@@ -263,6 +274,7 @@ impl Drop for Talk {
     fn drop(&mut self) {
         // Leaving the view: never leave the microphone on.
         self.session = None;
+        self.asking.abort();
     }
 }
 
