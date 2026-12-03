@@ -7,6 +7,7 @@ mod clips;
 mod clock;
 mod creds;
 mod discover;
+mod fake;
 mod fetch;
 mod groups;
 mod layout;
@@ -186,7 +187,7 @@ fn file_channel(path: &std::path::Path) -> Result<(String, String, Source)> {
         _ => Codec::H264,
     };
     let index = path.with_file_name(format!("{stem}_index.jsonl"));
-    let key = format!("file:{}", path.display());
+    let key = format!("{}{}", app::FILE_KEY_PREFIX, path.display());
     Ok((
         key,
         stem,
@@ -205,9 +206,14 @@ fn main() -> Result<()> {
     let args = parse_args()?;
     let rt = tokio::runtime::Runtime::new()?;
 
+    // Offline screenshots of devices: the test clips become fake devices' cameras.
+    let fake = fake::mode(!args.files.is_empty() && args.host.is_none());
     let mut channels: Vec<Channel> = Vec::new();
     for (i, f) in args.files.iter().enumerate() {
-        let (key, name, source) = file_channel(f)?;
+        let (mut key, name, source) = file_channel(f)?;
+        if fake.is_some() {
+            key = fake::clip_key(i, args.files.len());
+        }
         channels.push(Channel {
             key,
             name,
@@ -359,6 +365,7 @@ fn main() -> Result<()> {
                 render_state: rs,
                 screenshot,
                 test_drag,
+                fake,
                 rt,
             })))
         }),

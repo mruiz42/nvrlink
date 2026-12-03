@@ -16,6 +16,7 @@ use bc::bc_protocol::{Direction, Encryption, StreamKind};
 
 use crate::alerts::{self, AlertService, Alerts};
 use crate::creds;
+use crate::fake;
 use crate::groups;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Pin, Preset, pick_stream};
 use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session};
@@ -40,6 +41,17 @@ pub struct Channel {
     pub source: Source,
     /// Stable id: keys the GPU textures, so they survive moves between slots.
     pub id: u64,
+}
+
+/// How a `--file` clip's key starts.
+pub const FILE_KEY_PREFIX: &str = "file:";
+
+impl Channel {
+    /// A `--file` clip listed as a file. A clip standing in for a fake device's camera
+    /// (`NVRLINK_FAKE_DEVICES`) is keyed like a device's camera and counts as one.
+    fn is_file(&self) -> bool {
+        self.key.starts_with(FILE_KEY_PREFIX)
+    }
 }
 
 /// Where a snapshot went, for the toolbar.
@@ -262,6 +274,8 @@ pub struct Init {
     pub render_state: egui_wgpu::RenderState,
     pub screenshot: Option<Screenshot>,
     pub test_drag: Option<TestDrag>,
+    /// `NVRLINK_FAKE_DEVICES` (test clips only).
+    pub fake: Option<fake::Mode>,
     pub rt: tokio::runtime::Runtime,
 }
 
@@ -389,6 +403,9 @@ pub struct App {
     playback_on: bool,
     start_playback: bool,
     bandwidth: Bandwidth,
+    /// `NVRLINK_FAKE_DEVICES`: fake devices for screenshots; nothing is saved or
+    /// connected.
+    fake: Option<fake::Mode>,
 }
 
 /// Incoming stream bandwidth, measured once a second from the pipelines' byte counters.
@@ -545,6 +562,7 @@ impl App {
             playback_on: false,
             start_playback: init.start_playback,
             bandwidth: Bandwidth::default(),
+            fake: init.fake,
             channels: init.channels,
             running: HashMap::new(),
             heard: None,
@@ -634,12 +652,40 @@ impl App {
                 app.arrangement.focus_on(&first);
             }
         }
+        if app.fake.is_some() {
+            app.install_fake_devices();
+        }
         if crate::discover::fake_enabled() && app.login.is_none() {
             app.open_add_device(None, None);
             app.login_offered.clear();
             app.login = app.login.take().map(|f| f.with_devices(Vec::new()));
         }
         app
+    }
+
+    /// `NVRLINK_FAKE_DEVICES`: list the fake devices instead of the saved ones (which are
+    /// never shown, so no real address appears), with no connection behind any of them.
+    fn install_fake_devices(&mut self) {
+        let devices = fake::devices(self.channels.len());
+        self.known.clear();
+        for d in &devices {
+            let prefix = device_prefix(&d.info.host, d.info.port);
+            match &d.state {
+                fake::State::Connected(_) => self.devices.push(Device {
+                    info: d.info.clone(),
+                    guard: pipeline::LoginGuard::new(false),
+                    prefix,
+                    alert_service: None,
+                    names: None,
+                }),
+                fake::State::Offline(why) => {
+                    self.offline.insert(prefix, (*why).to_owned());
+                }
+                fake::State::SignedOut => {}
+            }
+            self.known.push(d.info.clone());
+        }
+        self.settings.alerts.set_camera(&fake::muted_key(), false);
     }
 
     /// A device signed in: add its cameras (replacing it if it was there already).
@@ -822,6 +868,10 @@ impl App {
 
     /// Sign in to a saved device again (its saved password), or open the form for it.
     fn reconnect(&mut self, info: Remembered) {
+        if self.fake.is_some() {
+            log::info!("fake devices: not signing in to {}", info.title());
+            return;
+        }
         match login::sign_in_saved(
             self.rt.handle(),
             self.repaint.clone(),
@@ -960,7 +1010,7 @@ impl App {
         let cameras: Vec<settings_ui::Camera> = self
             .channels
             .iter()
-            .filter(|c| matches!(c.source, Source::Live(_)))
+            .filter(|c| !c.is_file())
             .map(|c| settings_ui::Camera {
                 key: c.key.clone(),
                 name: c.name.clone(),
@@ -2020,11 +2070,7 @@ impl App {
     /// Every device the sidebar lists, in a steady order (by name): signed in,
     /// connecting, offline or signed out. None while replaying files.
     fn sidebar_devices(&self) -> Vec<SidebarDevice> {
-        if self
-            .channels
-            .iter()
-            .any(|c| !matches!(c.source, Source::Live(_)))
-        {
+        if self.channels.iter().any(Channel::is_file) {
             return Vec::new();
         }
         let mut out: Vec<SidebarDevice> = Vec::new();
@@ -2075,7 +2121,7 @@ impl App {
         let files: Vec<(String, String)> = self
             .channels
             .iter()
-            .filter(|c| !matches!(c.source, Source::Live(_)))
+            .filter(|c| c.is_file())
             .map(|c| (c.key.clone(), c.name.clone()))
             .collect();
         groups::layout(&input, &files)
@@ -2118,10 +2164,7 @@ impl App {
         }
         self.sidebar_rows = rows;
         ui.add_space(8.0);
-        if self
-            .channels
-            .iter()
-            .all(|c| matches!(c.source, Source::Live(_)))
+        if !self.channels.iter().any(Channel::is_file)
             && ui
                 .button("+ Add device")
                 .on_hover_text("Sign in to another NVR or camera; its cameras join the grid")
@@ -3561,6 +3604,10 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // Fake devices must never reach the saved device list or settings.
+        if self.fake.is_some() {
+            return;
+        }
         eframe::set_value(storage, &self.storage_key, &self.arrangement);
         eframe::set_value(storage, "sidebar", &self.sidebar);
         eframe::set_value(storage, "panel", &self.panel_open);
