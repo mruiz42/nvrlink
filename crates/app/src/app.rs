@@ -104,6 +104,10 @@ enum SideAction {
     Remove(String),
     Add,
     Fold(groups::SectionId),
+    /// A camera row clicked: select it (and show its page); not placed, just mark the row.
+    Pick(ChannelKey),
+    /// A camera row double-clicked: watch it alone (placing it first if it isn't).
+    Open(ChannelKey),
 }
 
 /// Sign out or Remove device, asked for from the sidebar or Settings and done only once the
@@ -354,6 +358,9 @@ pub struct App {
     slot_rects: Vec<(usize, Rect)>,
     sidebar_rows: Vec<Rect>,
     sidebar_rect: Option<Rect>,
+    /// A camera not on the grid, clicked in the sidebar: its row is marked (there's no tile
+    /// to select). Cleared when a tile is clicked.
+    sidebar_pick: Option<ChannelKey>,
     rt: tokio::runtime::Runtime,
     login: Option<LoginForm>,
     /// Connection details to remember (no password); set after an in-app sign-in.
@@ -534,6 +541,7 @@ impl App {
             slot_rects: Vec::new(),
             sidebar_rows: Vec::new(),
             sidebar_rect: None,
+            sidebar_pick: None,
             rt: init.rt,
         };
         if let Some(s) = init.session {
@@ -2086,7 +2094,8 @@ impl App {
         }
         ui.add_space(4.0);
         ui.weak(
-            "Drag a camera onto a tile.\nDrop a tile here to remove it.\nRight-click for more.",
+            "Click a camera to select it, double-click to watch it alone, or drag it onto \
+             a tile.\nDrop a tile here to remove it.\nRight-click a device for more.",
         );
         for a in side {
             self.side_action(a);
@@ -2129,29 +2138,27 @@ impl App {
         folded: bool,
         side: &mut Vec<SideAction>,
     ) {
-        let resp = ui
-            .horizontal(|ui| {
-                let (_, arrow) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::click());
-                egui::collapsing_header::paint_default_icon(
-                    ui,
-                    if folded { 0.0 } else { 1.0 },
-                    &arrow,
-                );
-                if arrow.clicked() {
-                    side.push(SideAction::Fold(section.id.clone()));
+        let resp = ui.horizontal(|ui| {
+            let (_, arrow) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::click());
+            egui::collapsing_header::paint_default_icon(ui, if folded { 0.0 } else { 1.0 }, &arrow);
+            match section.header {
+                groups::Header::Device(d) => device_line(ui, &devices[d], true),
+                groups::Header::Devices => {
+                    ui.strong("Devices");
                 }
-                match section.header {
-                    groups::Header::Device(d) => device_line(ui, &devices[d], true),
-                    groups::Header::Devices => {
-                        ui.strong("Devices");
-                    }
-                    groups::Header::Files => {
-                        ui.strong("Files");
-                    }
+                groups::Header::Files => {
+                    ui.strong("Files");
                 }
-            })
-            .response
-            .interact(Sense::click());
+            }
+            arrow.clicked()
+        });
+        // A click anywhere on the header folds it, not only on the arrow.
+        let arrow_clicked = resp.inner;
+        let resp = resp.response.interact(Sense::click());
+        if arrow_clicked || resp.clicked() {
+            side.push(SideAction::Fold(section.id.clone()));
+        }
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         match section.header {
             groups::Header::Device(d) => {
                 let dev = &devices[d];
@@ -2186,12 +2193,16 @@ impl App {
             key: ch.key.clone(),
             from_slot: None,
         };
+        // The row's background (selected or hovered) goes under its content: reserve it.
+        let bg = ui.painter().add(egui::Shape::Noop);
         let row = ui
             .dnd_drag_source(
                 Id::unique(("sidebar", section.key(), &ch.key)),
                 payload,
                 |ui| {
                     ui.horizontal(|ui| {
+                        // Full width, so the whole row is clickable and highlighted.
+                        ui.set_min_width(ui.available_width());
                         let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                         ui.painter()
                             .circle_filled(dot.center(), 4.0, status_color(st.as_ref()));
@@ -2211,6 +2222,31 @@ impl App {
             )
             .response;
         let rect = row.rect;
+        // Click selects (as on its tile), double-click watches it alone; press and move
+        // still drags it onto a tile.
+        let row = row
+            .interact(Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if row.double_clicked() {
+            side.push(SideAction::Open(ch.key.clone()));
+        } else if row.clicked() {
+            side.push(SideAction::Pick(ch.key.clone()));
+        }
+        let marked = self.arrangement.selected() == Some(ch.key.as_str())
+            || (slot.is_none() && self.sidebar_pick.as_deref() == Some(ch.key.as_str()));
+        let fill = if marked {
+            Some(ACCENT.gamma_multiply(0.35))
+        } else if row.hovered() {
+            Some(Color32::from_white_alpha(10))
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().set(
+                bg,
+                egui::Shape::rect_filled(rect.expand2(vec2(2.0, 1.0)), 3.0, fill),
+            );
+        }
         let row = row.on_hover_text({
             let state = st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
             let t = match &ch.model {
@@ -2227,8 +2263,7 @@ impl App {
             }
         });
         if let Some(d) = device {
-            row.interact(Sense::click())
-                .context_menu(|ui| device_menu(ui, d, side));
+            row.context_menu(|ui| device_menu(ui, d, side));
         }
         Some(rect)
     }
@@ -2265,6 +2300,19 @@ impl App {
             SideAction::Remove(prefix) => self.ask_confirm(prefix, true),
             SideAction::Add => self.open_add_device(None, None),
             SideAction::Fold(id) => self.settings.groups.toggle_collapsed(&id),
+            SideAction::Pick(key) => {
+                if self.arrangement.slot_of(&key).is_some() {
+                    self.sidebar_pick = None;
+                    self.arrangement.select_and_show(&key);
+                } else {
+                    self.sidebar_pick = Some(key);
+                }
+            }
+            SideAction::Open(key) => {
+                self.sidebar_pick = None;
+                self.arrangement.place_first_free(&key);
+                self.arrangement.focus_on(&key);
+            }
         }
     }
 
@@ -2379,6 +2427,7 @@ impl App {
                 // A click selects the camera (its sound plays); it stays selected until
                 // another camera is clicked.
                 self.arrangement.select(k);
+                self.sidebar_pick = None;
             }
             if let Some(k) = &key
                 && !focused

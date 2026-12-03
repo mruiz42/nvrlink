@@ -375,6 +375,36 @@ impl Arrangement {
         self.trim();
     }
 
+    /// Put `key` (not placed yet) into the first empty slot, else after the last one.
+    /// Returns its slot; a camera already placed keeps its own.
+    pub fn place_first_free(&mut self, key: &str) -> usize {
+        if let Some(s) = self.slot_of(key) {
+            return s;
+        }
+        let slot = self
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.slots.len());
+        self.ensure_len(slot + 1);
+        self.slots[slot] = Some(key.to_owned());
+        slot
+    }
+
+    /// Select `key` and turn to the page it is on (if it is placed). Shown alone, the
+    /// single view switches to it instead.
+    pub fn select_and_show(&mut self, key: &str) {
+        let Some(slot) = self.slot_of(key) else {
+            return;
+        };
+        if self.is_focused() {
+            self.focus_on(key);
+            return;
+        }
+        self.selected = Some(key.to_owned());
+        self.page = slot / self.grid_per_page();
+    }
+
     pub fn remove(&mut self, slot: usize) {
         if let Some(s) = self.slots.get_mut(slot) {
             *s = None;
@@ -782,6 +812,38 @@ mod tests {
         a.remove(4);
         assert_eq!(a.slots.len(), 4);
         assert_eq!(a.page, 0, "the empty last page disappears");
+    }
+
+    #[test]
+    fn place_first_free_fills_a_hole_else_appends() {
+        let keys: Vec<ChannelKey> = ["a", "b", "c"].map(String::from).to_vec();
+        let mut a = Arrangement::new(&keys);
+        a.remove(1);
+        assert_eq!(a.place_first_free("d"), 1);
+        assert_eq!(a.place_first_free("e"), 3);
+        assert_eq!(a.place_first_free("a"), 0, "a placed camera keeps its slot");
+        assert_eq!(a.slot_of("e"), Some(3));
+    }
+
+    #[test]
+    fn select_and_show_turns_to_the_cameras_page() {
+        let keys: Vec<ChannelKey> = (0..10).map(|i| format!("k{i}")).collect();
+        let mut a = Arrangement::new(&keys);
+        a.set_preset("4");
+        a.select_and_show("k9");
+        assert_eq!(a.selected(), Some("k9"));
+        assert_eq!(a.page, 2);
+        a.select_and_show("nope");
+        assert_eq!(
+            a.selected(),
+            Some("k9"),
+            "an unplaced camera changes nothing"
+        );
+        // Shown alone: the single view switches camera.
+        a.focus_on("k1");
+        a.select_and_show("k5");
+        assert!(a.is_focused());
+        assert_eq!(a.focus.as_deref(), Some("k5"));
     }
 
     #[test]
