@@ -13,6 +13,7 @@ mod groups;
 mod layout;
 mod logfile;
 mod login;
+mod model;
 mod notify;
 mod pipeline;
 mod playback;
