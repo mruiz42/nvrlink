@@ -106,6 +106,39 @@ enum SideAction {
     Fold(groups::SectionId),
 }
 
+/// Sign out or Remove device, asked for from the sidebar or Settings and done only once the
+/// user confirms (one mis-click would otherwise delete a saved password and the device's
+/// place in the layouts).
+struct Confirm {
+    /// The device's key prefix.
+    prefix: String,
+    /// Its name as listed.
+    title: String,
+    /// Remove device (else Sign out).
+    remove: bool,
+}
+
+impl Confirm {
+    /// The question, what it does, and the button that does it.
+    fn text(&self) -> (String, &'static str, &'static str) {
+        if self.remove {
+            (
+                format!("Remove {}?", self.title),
+                "This signs out, deletes its saved password from the system keychain, and \
+                 drops the device and its cameras from nvrlink and its layouts.",
+                "Remove",
+            )
+        } else {
+            (
+                format!("Sign out of {}?", self.title),
+                "Its cameras stop until you sign in again, and its saved password is deleted \
+                 from the system keychain. It stays listed.",
+                "Sign out",
+            )
+        }
+    }
+}
+
 /// How a device's cameras' keys start.
 pub fn device_prefix(host: &str, port: u16) -> String {
     format!("{host}:{port}/")
@@ -335,6 +368,8 @@ pub struct App {
     login_offered: Vec<Remembered>,
     /// Couldn't save the password to the keychain (shown in the toolbar until dismissed).
     keychain_error: Option<String>,
+    /// Sign out or Remove device, waiting for the user to confirm it.
+    confirm: Option<Confirm>,
     /// Ids keep growing across sessions so GPU textures never collide.
     next_id: u64,
     /// Playback state (kept while switching back to live, so its caches survive).
@@ -455,6 +490,7 @@ impl App {
             login_window: false,
             login_offered: Vec::new(),
             keychain_error: None,
+            confirm: None,
             next_id,
             playback: None,
             playback_on: false,
@@ -560,7 +596,7 @@ impl App {
         self.arrangement.reconcile_device(&prefix, &keys);
         self.offline.remove(&prefix);
         self.connecting.retain(|c| !c.info.same_device(&info));
-        login::upsert(&mut self.known, info.clone());
+        login::upsert(&mut self.known, info.clone(), &mut login::keychain_forget);
         self.remembered = Some(info.clone());
         self.devices.push(Device {
             info,
@@ -623,7 +659,12 @@ impl App {
             );
         }
         if forget_device {
-            login::forget_device(&mut self.known, &mut self.remembered, is);
+            login::forget_device(
+                &mut self.known,
+                &mut self.remembered,
+                is,
+                &mut login::keychain_forget,
+            );
             self.arrangement.remove_device(prefix);
             self.offline.remove(prefix);
         }
@@ -896,17 +937,12 @@ impl App {
             Some(settings_ui::Action::Pin(k, None)) => {
                 self.arrangement.pins.remove(&k);
             }
+            // Both ask first; `show_confirm` closes Settings if the sign-in form takes over.
             Some(settings_ui::Action::SignOut(prefix)) => {
                 self.side_action(SideAction::SignOut(prefix));
-                if self.login.is_some() {
-                    self.settings_open = false;
-                }
             }
             Some(settings_ui::Action::Remove(prefix)) => {
                 self.side_action(SideAction::Remove(prefix));
-                if self.login.is_some() {
-                    self.settings_open = false;
-                }
             }
             Some(settings_ui::Action::SignIn(prefix)) => {
                 if let Some(d) = listed.into_iter().find(|d| d.prefix == prefix) {
@@ -2143,10 +2179,56 @@ impl App {
     fn side_action(&mut self, a: SideAction) {
         match a {
             SideAction::SignIn(info) => self.reconnect(info),
-            SideAction::SignOut(prefix) => self.remove_device(&prefix, true, false),
-            SideAction::Remove(prefix) => self.remove_device(&prefix, true, true),
+            SideAction::SignOut(prefix) => self.ask_confirm(prefix, false),
+            SideAction::Remove(prefix) => self.ask_confirm(prefix, true),
             SideAction::Add => self.open_add_device(None, None),
             SideAction::Fold(id) => self.settings.groups.toggle_collapsed(&id),
+        }
+    }
+
+    /// Ask to confirm Sign out (`remove` false) or Remove device before doing it.
+    fn ask_confirm(&mut self, prefix: String, remove: bool) {
+        let title = self
+            .known
+            .iter()
+            .find(|k| device_prefix(&k.host, k.port) == prefix)
+            .map_or_else(|| prefix.trim_end_matches('/').to_owned(), |k| k.title());
+        self.confirm = Some(Confirm {
+            prefix,
+            title,
+            remove,
+        });
+    }
+
+    /// The Sign out / Remove device question, while one is pending: a modal over the
+    /// window. Escape or a click outside cancels it.
+    fn show_confirm(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.confirm else { return };
+        let (question, detail, verb) = c.text();
+        let mut confirmed = false;
+        let mut cancelled = false;
+        let resp = egui::Modal::new(Id::unique("confirm-device")).show(ctx, |ui| {
+            ui.set_max_width(360.0);
+            ui.label(egui::RichText::new(question).size(16.0).strong());
+            ui.add_space(6.0);
+            ui.label(detail);
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let danger = egui::Button::new(egui::RichText::new(verb).color(Color32::WHITE))
+                    .fill(Color32::from_rgb(190, 60, 50));
+                confirmed = ui.add(danger).clicked();
+                cancelled = ui.button("Cancel").clicked();
+            });
+        });
+        if confirmed {
+            let Some(c) = self.confirm.take() else { return };
+            self.remove_device(&c.prefix, true, c.remove);
+            // Removing or signing out of the last device opens the sign-in form.
+            if self.login.is_some() {
+                self.settings_open = false;
+            }
+        } else if cancelled || resp.should_close() {
+            self.confirm = None;
         }
     }
 
@@ -3050,6 +3132,7 @@ impl eframe::App for App {
         // popup state is remembered from the last frame: this frame's menus aren't drawn yet.
         if !ctx.egui_wants_keyboard_input()
             && !self.settings_open
+            && self.confirm.is_none()
             && !egui::Popup::is_any_open(&ctx)
         {
             // The arrows turn a pan/tilt camera shown alone instead.
@@ -3111,6 +3194,7 @@ impl eframe::App for App {
             p.release_if_unseen();
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        self.show_confirm(&ctx);
         if self.settings_open {
             self.settings_page(ui);
             if self.screenshot.is_some() {
@@ -3320,6 +3404,24 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmations_name_the_device_and_what_is_lost() {
+        let c = Confirm {
+            prefix: "192.0.2.10:9000/".into(),
+            title: "Garage (192.0.2.10)".into(),
+            remove: true,
+        };
+        let (q, detail, verb) = c.text();
+        assert_eq!(q, "Remove Garage (192.0.2.10)?");
+        assert!(detail.contains("keychain") && detail.contains("layouts"));
+        assert_eq!(verb, "Remove");
+        let c = Confirm { remove: false, ..c };
+        let (q, detail, verb) = c.text();
+        assert_eq!(q, "Sign out of Garage (192.0.2.10)?");
+        assert!(detail.contains("keychain") && detail.contains("stays listed"));
+        assert_eq!(verb, "Sign out");
+    }
 
     #[test]
     fn retry_titles() {

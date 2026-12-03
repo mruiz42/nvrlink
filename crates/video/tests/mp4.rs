@@ -1,11 +1,13 @@
-//! Writes synthetic camera-like clips (Annex-B video plus AAC ADTS audio) to MP4 and
-//! reads them back. Skipped if the `ffmpeg` CLI or this FFmpeg build's mp4 support is
-//! missing.
+//! Writes synthetic camera-like clips (Annex-B video plus AAC ADTS or ADPCM audio) to MP4
+//! and reads them                 got.extend(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)));ack. Skipped, loudly, if the `ffmpeg` CLI or this FFmpeg build's mp4
+//! support is missing (see `common::skip`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use video::{Codec, Mp4Writer, ff};
+mod common;
+
+use video::{AudioCodec, AudioDecoder, Codec, Mp4Writer, ff};
 
 const FRAMES: usize = 30;
 
@@ -54,25 +56,34 @@ const SILENT_FRAME: [u8; 13] = [
     0xff, 0xf1, 0x60, 0x40, 0x01, 0xbf, 0xfc, 0x01, 0x18, 0x20, 0x07, 0x00, 0x00,
 ];
 
-fn write(codec: Codec, audio: bool) {
+/// One generated DVI-4 / IMA ADPCM block as a camera sends it: predictor 0 and step index
+/// 0, then 256 bytes (512 samples, 64 ms at 8 kHz) of steps up, then down.
+fn adpcm_block() -> Vec<u8> {
+    let mut b = vec![0, 0, 0, 0];
+    b.extend((0..256).map(|i| if i / 32 % 2 == 0 { 0x33 } else { 0xBB }));
+    b
+}
+
+fn write(codec: Codec, audio: Option<AudioCodec>) {
     // Tests run at the same time: each makes its own clip.
-    let Some(clip) = make_clip(codec, &format!("{codec:?}-{audio}")) else {
-        eprintln!("skipping: ffmpeg/{codec:?} encoder not available");
+    let Some(clip) = make_clip(codec, &format!("{codec:?}-{audio:?}")) else {
+        common::skip(&format!("no ffmpeg CLI with the {codec:?} encoder"));
         return;
     };
     let aus = access_units(&clip);
     let _ = std::fs::remove_file(&clip);
     let out = std::env::temp_dir().join(format!(
-        "nvrlink-mp4-{}-{codec:?}-{audio}.mp4",
+        "nvrlink-mp4-{}-{codec:?}-{audio:?}.mp4",
         std::process::id()
     ));
-    let mut w = match Mp4Writer::create(&out, codec, audio) {
+    let mut w = match Mp4Writer::create(&out, codec, audio.is_some()) {
         Ok(w) => w,
         Err(e) => {
-            eprintln!("skipping: no mp4 muxer ({e})");
+            common::skip(&format!("no mp4 muxer ({e})"));
             return;
         }
     };
+    let mut sent_pcm = Vec::new();
     // Camera time: 100 ms apart, starting at an arbitrary device-local ms. A leading
     // P-frame (before any key frame) must be dropped.
     let t0 = 1_764_000_000_000i64;
@@ -80,24 +91,37 @@ fn write(codec: Codec, audio: bool) {
     for (i, (au, key)) in aus.iter().enumerate() {
         let ms = t0 + i as i64 * 100;
         w.video(au, *key, ms).unwrap();
-        if audio {
-            // 16 kHz: 1024 samples = 64 ms, so a frame and a half per video frame.
-            let n = if i % 2 == 0 { 2 } else { 1 };
-            w.audio(&SILENT_FRAME.repeat(n), ms).unwrap();
+        // 1024 samples at 16 kHz and 512 at 8 kHz are both 64 ms: one and a half
+        // packets per video frame.
+        let n = if i % 2 == 0 { 2 } else { 1 };
+        match audio {
+            Some(AudioCodec::Aac) => w.audio(&SILENT_FRAME.repeat(n), ms).unwrap(),
+            Some(AudioCodec::Adpcm) => {
+                for _ in 0..n {
+                    let block = adpcm_block();
+                    w.adpcm(&block, ms).unwrap();
+                    let pcm = AudioDecoder::new(AudioCodec::Adpcm)
+                        .unwrap()
+                        .decode(&block)
+                        .unwrap();
+                    sent_pcm.extend(pcm.samples.iter().map(|s| (s * 32768.0) as i16));
+                }
+            }
+            None => {}
         }
     }
     assert_eq!(w.finish().unwrap(), FRAMES as u64);
 
-    let input = match ff::format::input(&out) {
+    let mut input = match ff::format::input(&out) {
         Ok(i) => i,
         Err(e) => {
-            eprintln!("skipping read-back: no mov demuxer ({e})");
+            common::skip(&format!("no mov demuxer to read the clip back ({e})"));
             let _ = std::fs::remove_file(&out);
             return;
         }
     };
     let streams: Vec<_> = input.streams().collect();
-    assert_eq!(streams.len(), if audio { 2 } else { 1 });
+    assert_eq!(streams.len(), if audio.is_some() { 2 } else { 1 });
     let v = &streams[0];
     let par = v.parameters();
     let want = match codec {
@@ -114,11 +138,41 @@ fn write(codec: Codec, audio: bool) {
     // 30 frames, 100 ms apart: about 3 s.
     let secs = v.duration() as f64 * f64::from(v.time_base());
     assert!((2.8..=3.2).contains(&secs), "video lasts {secs} s");
-    if audio {
+    if let Some(codec) = audio {
         let a = &streams[1];
-        assert_eq!(a.parameters().id(), ff::codec::Id::AAC);
+        let want = match codec {
+            AudioCodec::Aac => ff::codec::Id::AAC,
+            AudioCodec::Adpcm => ff::codec::Id::PCM_S16LE,
+        };
+        assert_eq!(a.parameters().id(), want);
         let asecs = a.duration() as f64 * f64::from(a.time_base());
         assert!((2.5..=3.5).contains(&asecs), "audio lasts {asecs} s");
+    }
+    drop(streams);
+    if audio == Some(AudioCodec::Adpcm) {
+        // The track holds exactly the decoded camera samples, in order.
+        let mut got = Vec::new();
+        for (st, p) in input.packets() {
+            if st.index() == 1 {
+                let bytes = p.data().unwrap_or_default();
+                got.extend(
+                    bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| i16::from_le_bytes(*b)),
+                );
+            }
+        }
+        assert_eq!(got.len(), sent_pcm.len());
+        assert!(
+            got == sent_pcm,
+            "the PCM read back differs from what was sent"
+        );
+        // The `ffmpeg` CLI on CI (Ubuntu 22.04's 4.4) predates `ipcm` support, so the
+        // decode check below is for the video and AAC clips only.
+        let _ = std::fs::remove_file(&out);
+        return;
     }
     // Every packet decodes cleanly with FFmpeg itself (the CLI made the clip, so it's here).
     let check = Command::new("ffmpeg")
@@ -137,15 +191,20 @@ fn write(codec: Codec, audio: bool) {
 
 #[test]
 fn h264_with_audio() {
-    write(Codec::H264, true);
+    write(Codec::H264, Some(AudioCodec::Aac));
 }
 
 #[test]
 fn h264_without_audio() {
-    write(Codec::H264, false);
+    write(Codec::H264, None);
 }
 
 #[test]
 fn hevc_with_audio() {
-    write(Codec::Hevc, true);
+    write(Codec::Hevc, Some(AudioCodec::Aac));
+}
+
+#[test]
+fn h264_with_adpcm_audio_as_pcm() {
+    write(Codec::H264, Some(AudioCodec::Adpcm));
 }

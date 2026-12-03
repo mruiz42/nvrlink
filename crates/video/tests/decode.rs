@@ -1,8 +1,11 @@
 //! Decodes synthetic H.264 / HEVC clips produced by the `ffmpeg` CLI, in software and in
-//! hardware (when a hardware decoder is available). Skipped if `ffmpeg` is not installed.
+//! hardware (when a hardware decoder is available). Skipped, loudly, if `ffmpeg`
+//! is not installed (see `common::skip`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod common;
 
 use video::{Codec, Decoder, HwMode, ff, sniff_codec};
 
@@ -48,7 +51,7 @@ fn access_units(path: &Path) -> Vec<Vec<u8>> {
 
 fn run(codec: Codec, mode: HwMode) {
     let Some(path) = make_clip(codec, &format!("{mode:?}")) else {
-        eprintln!("skipping: ffmpeg/{codec:?} encoder not available");
+        common::skip(&format!("no ffmpeg CLI with the {codec:?} encoder"));
         return;
     };
     let aus = access_units(&path);

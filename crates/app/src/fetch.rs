@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bc::bc_protocol::{BcCamera, StreamKind};
 use bc::bcmedia::model::{BcMedia, VideoType};
-use video::{Codec, Mp4Writer};
+use video::{AudioCodec, Codec, Mp4Writer};
 
 use crate::clock::{Day, from_xml, to_xml};
 use crate::pipeline::{LoginGuard, device_offset};
@@ -74,8 +74,13 @@ pub enum Item {
         codec: Codec,
         pos: i64,
     },
-    /// AAC; `near` is the latest video position (audio carries no time).
-    Audio { data: Vec<u8>, near: i64 },
+    /// Sound as the camera sent it (AAC frames or one ADPCM block); `near` is the latest
+    /// video position (audio carries no time).
+    Audio {
+        codec: AudioCodec,
+        data: Vec<u8>,
+        near: i64,
+    },
 }
 
 impl Item {
@@ -190,9 +195,8 @@ impl Positions {
         let (data, key, vt, us, time) = match media {
             BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
             BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
-            BcMedia::Aac(a) => {
-                return self.last.map(|near| Item::Audio { data: a.data, near });
-            }
+            BcMedia::Aac(a) => return self.audio(AudioCodec::Aac, a.data),
+            BcMedia::Adpcm(a) => return self.audio(AudioCodec::Adpcm, a.data),
             _ => return None,
         };
         if let (true, Some(t)) = (key, time) {
@@ -211,6 +215,11 @@ impl Positions {
             codec,
             pos,
         })
+    }
+
+    /// Sound, placed at the latest video (none before any).
+    fn audio(&self, codec: AudioCodec, data: Vec<u8>) -> Option<Item> {
+        self.last.map(|near| Item::Audio { codec, data, near })
     }
 }
 
@@ -244,9 +253,14 @@ impl Out {
                     w.video(&data, key, pos).context("writing the clip")?;
                 }
             }
-            Item::Audio { data, near } => {
+            Item::Audio { codec, data, near } => {
                 if let Some(w) = &mut self.writer {
-                    w.audio(&data, near).context("writing the clip")?;
+                    match codec {
+                        AudioCodec::Aac => w.audio(&data, near),
+                        // Written as PCM: MP4 players don't take IMA ADPCM.
+                        AudioCodec::Adpcm => w.adpcm(&data, near),
+                    }
+                    .context("writing the clip")?;
                 }
             }
         }
@@ -480,7 +494,11 @@ mod tests {
         }
     }
     fn a(near: i64) -> Item {
-        Item::Audio { data: vec![], near }
+        Item::Audio {
+            codec: AudioCodec::Aac,
+            data: vec![],
+            near,
+        }
     }
     fn positions(step: Step) -> Vec<i64> {
         match step {
@@ -556,7 +574,7 @@ mod tests {
     /// cut to a range and written: the MP4 holds the range from the key frame before it.
     #[test]
     fn a_download_becomes_a_clip() {
-        use bc::bcmedia::model::{BcMediaIframe, BcMediaPframe};
+        use bc::bcmedia::model::{BcMediaAdpcm, BcMediaIframe, BcMediaPframe};
         let dir = std::env::temp_dir().join(format!("nvrlink-fetch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let raw = dir.join("in.h264");
@@ -586,7 +604,7 @@ mod tests {
             .status()
             .is_ok_and(|s| s.success());
         if !made {
-            eprintln!("skipping: no ffmpeg CLI with libx264");
+            skip("no ffmpeg CLI with libx264");
             return;
         }
         let mut input = video::ff::format::input(&raw).unwrap();
@@ -624,28 +642,55 @@ mod tests {
                     data,
                 })
             };
-            let item = positions.item(media, offset).unwrap();
-            match cutter.push(item) {
-                Step::Write(items) => {
-                    for it in items {
-                        assert!(out.write(it).unwrap());
+            // Each frame comes with 100 ms of ADPCM sound (800 samples at 8 kHz), as an
+            // E1 Pro might send.
+            let mut block = vec![0, 0, 0, 0];
+            block.extend((0..400).map(|j| if j / 40 % 2 == 0 { 0x33 } else { 0xBB }));
+            let sound = BcMedia::Adpcm(BcMediaAdpcm { data: block });
+            let items = [media, sound].map(|m| positions.item(m, offset).unwrap());
+            for item in items {
+                match cutter.push(item) {
+                    Step::Write(items) => {
+                        for it in items {
+                            assert!(out.write(it).unwrap());
+                        }
                     }
+                    Step::Wait => {}
+                    Step::Done => done = true,
                 }
-                Step::Wait => {}
-                Step::Done => {
-                    done = true;
-                    break;
-                }
+            }
+            if done {
+                break;
             }
         }
         assert!(done, "stops after the end");
         // Frames 20 (key, 2.0 s) to 45 (4.5 s).
         assert_eq!(out.writer.take().unwrap().finish().unwrap(), 26);
         let clip = video::ff::format::input(&out_path).unwrap();
-        let v = clip.streams().next().unwrap();
+        let streams: Vec<_> = clip.streams().collect();
+        let v = &streams[0];
         let secs = v.duration() as f64 * f64::from(v.time_base());
         assert!((2.4..=2.7).contains(&secs), "{secs}");
+        // The ADPCM is kept, as 16-bit PCM.
+        assert_eq!(streams.len(), 2, "the clip has a sound track");
+        let a = &streams[1];
+        assert_eq!(a.parameters().id(), video::ff::codec::Id::PCM_S16LE);
+        let asecs = a.duration() as f64 * f64::from(a.time_base());
+        assert!((2.3..=2.7).contains(&asecs), "sound lasts {asecs} s");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A test that can't run here. With `NVRLINK_REQUIRE_FFMPEG=1` (CI's Linux job, which
+    /// has the `ffmpeg` CLI) it fails instead; otherwise it says so straight to stderr,
+    /// which the test harness doesn't capture as it does `eprintln!`. (The same as the
+    /// video crate's `tests/common::skip`, which a unit test here can't reach.)
+    fn skip(why: &str) {
+        use std::io::Write;
+        if std::env::var_os("NVRLINK_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+            panic!("{why} (NVRLINK_REQUIRE_FFMPEG=1: this machine must run every FFmpeg test)");
+        }
+        let test = std::thread::current().name().unwrap_or("?").to_owned();
+        let _ = writeln!(std::io::stderr(), "SKIPPED {test}: {why}");
     }
 
     fn scratch(name: &str) -> PathBuf {

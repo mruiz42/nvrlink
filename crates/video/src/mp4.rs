@@ -3,12 +3,16 @@
 //! Video comes in as Annex-B access units (H.264 or HEVC, exactly as a camera sends them)
 //! with a time in ms; audio as the camera's AAC ADTS packets, which carry no time of their
 //! own and are timed by counting samples from the video time at which sound starts.
+//!
+//! Cameras that send DVI-4 / IMA ADPCM instead get their sound decoded to 16-bit PCM and
+//! written as an `ipcm` track: MP4 has no IMA ADPCM that players open, and 8 kHz mono PCM
+//! is only 16 KB/s.
 
 use std::path::Path;
 
 use ff::ffi;
 
-use crate::{Codec, Decoder, Error, HwMode, ff};
+use crate::{AudioCodec, AudioDecoder, Codec, Decoder, Error, HwMode, ff};
 
 /// Audio further than this from where the sample count puts it is re-timed (a gap).
 const AUDIO_SLIP_MS: i64 = 500;
@@ -50,6 +54,31 @@ impl AacConfig {
             rate,
             channels,
         })
+    }
+}
+
+/// The sound track's format, set by the first audio frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioTrack {
+    Aac(AacConfig),
+    /// Signed 16-bit little-endian PCM (decoded camera ADPCM).
+    Pcm {
+        rate: u32,
+        channels: u16,
+    },
+}
+
+impl AudioTrack {
+    fn rate(self) -> u32 {
+        match self {
+            Self::Aac(c) => c.rate,
+            Self::Pcm { rate, .. } => rate,
+        }
+    }
+
+    /// Same codec (an AAC config change mid-clip keeps the first one, as players do).
+    fn same_kind(self, other: Self) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
     }
 }
 
@@ -119,8 +148,8 @@ pub struct Mp4Writer {
     last_video_ms: Option<i64>,
     /// First video time: the file starts at 0 there.
     origin_ms: Option<i64>,
-    /// Audio: config from the first frame, and the next frame's time in samples.
-    aac: Option<AacConfig>,
+    /// Audio: format from the first frame, and the next frame's time in samples.
+    track: Option<AudioTrack>,
     next_sample: Option<i64>,
     frames: u64,
     /// Video held until the tracks are set up: (data, key, ms).
@@ -128,7 +157,8 @@ pub struct Mp4Writer {
 }
 
 impl Mp4Writer {
-    /// Create `path` for `codec` video, with an AAC track if `audio`.
+    /// Create `path` for `codec` video, with a sound track if `audio` (AAC as sent, or
+    /// ADPCM as PCM: whichever arrives first).
     pub fn create(path: &Path, codec: Codec, audio: bool) -> Result<Self, Error> {
         crate::INIT.call_once(|| {
             let _ = ff::init();
@@ -144,7 +174,7 @@ impl Mp4Writer {
             audio_tb: None,
             last_video_ms: None,
             origin_ms: None,
-            aac: None,
+            track: None,
             next_sample: None,
             frames: 0,
             pending: Vec::new(),
@@ -156,7 +186,7 @@ impl Mp4Writer {
         self.frames
     }
 
-    /// Set up the tracks from the first key frame (and the AAC config, if known yet).
+    /// Set up the tracks from the first key frame (and the sound format, if known yet).
     fn start(&mut self, key_au: &[u8]) -> Result<(), Error> {
         let (w, h) = picture_size(self.codec, key_au)?;
         let sets = parameter_sets(self.codec, key_au);
@@ -182,19 +212,34 @@ impl Mp4Writer {
             st.set_parameters(par);
         }
         if self.with_audio
-            && let Some(cfg) = self.aac
+            && let Some(track) = self.track
         {
             let mut st = self.out.add_stream(ff::codec::Id::None)?;
-            st.set_time_base(ff::Rational(1, cfg.rate as i32));
+            st.set_time_base(ff::Rational(1, track.rate() as i32));
             let mut par = ff::codec::Parameters::new();
             unsafe {
                 let p = par.as_mut_ptr();
                 (*p).codec_type = ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
-                (*p).codec_id = ffi::AVCodecID::AV_CODEC_ID_AAC;
-                (*p).sample_rate = cfg.rate as i32;
-                (*p).frame_size = 1024;
-                ffi::av_channel_layout_default(&mut (*p).ch_layout, i32::from(cfg.channels));
-                set_extradata(p, &cfg.asc);
+                (*p).sample_rate = track.rate() as i32;
+                match track {
+                    AudioTrack::Aac(cfg) => {
+                        (*p).codec_id = ffi::AVCodecID::AV_CODEC_ID_AAC;
+                        (*p).frame_size = 1024;
+                        ffi::av_channel_layout_default(
+                            &mut (*p).ch_layout,
+                            i32::from(cfg.channels),
+                        );
+                        set_extradata(p, &cfg.asc);
+                    }
+                    AudioTrack::Pcm { rate, channels } => {
+                        // The mp4 muxer writes this as an `ipcm` track.
+                        (*p).codec_id = ffi::AVCodecID::AV_CODEC_ID_PCM_S16LE;
+                        (*p).bits_per_coded_sample = 16;
+                        (*p).block_align = 2 * i32::from(channels);
+                        (*p).bit_rate = i64::from(rate) * 16 * i64::from(channels);
+                        ffi::av_channel_layout_default(&mut (*p).ch_layout, i32::from(channels));
+                    }
+                }
             }
             st.set_parameters(par);
         } else {
@@ -211,7 +256,7 @@ impl Mp4Writer {
 
     /// Add a video access unit at `ms` (any time base in ms; the file starts at the first
     /// key frame). Frames before the first key frame are dropped. With audio, video is held
-    /// briefly until the first AAC frame arrives, which sets up the sound track.
+    /// briefly until the first audio frame arrives, which sets up the sound track.
     pub fn video(&mut self, au: &[u8], key: bool, ms: i64) -> Result<(), Error> {
         if !self.started {
             if self.pending.is_empty() && !key {
@@ -219,7 +264,7 @@ impl Mp4Writer {
             }
             self.pending.push((au.to_vec(), key, ms));
             let waited = ms - self.pending[0].2;
-            if !self.with_audio || self.aac.is_some() || waited >= AUDIO_WAIT_MS {
+            if !self.with_audio || self.track.is_some() || waited >= AUDIO_WAIT_MS {
                 self.begin()?;
             }
             return Ok(());
@@ -271,34 +316,76 @@ impl Mp4Writer {
             return Ok(());
         }
         for frame in crate::audio::adts_frames(adts) {
-            let Some(payload) = adts_payload(frame) else {
+            let (Some(payload), Some(cfg)) = (adts_payload(frame), AacConfig::from_adts(frame))
+            else {
                 continue;
             };
-            if self.aac.is_none() {
-                self.aac = AacConfig::from_adts(frame);
-            }
-            if !self.started && self.aac.is_some() && !self.pending.is_empty() {
-                self.begin()?;
-            }
-            let (Some(cfg), true, Some(tb)) = (self.aac, self.started, self.audio_tb) else {
-                // Before any video: nothing to time it against.
-                continue;
-            };
-            let rate = i64::from(cfg.rate);
-            let origin = self.origin_ms.unwrap_or(near_ms);
-            let near = (near_ms - origin).max(0) * rate / 1000;
-            let at = match self.next_sample {
-                Some(n) if (n - near).abs() * 1000 / rate <= AUDIO_SLIP_MS => n,
-                _ => near,
-            };
-            self.next_sample = Some(at + 1024);
-            let mut pkt = ff::Packet::copy(payload);
-            pkt.set_stream(1);
-            pkt.set_pts(Some(at));
-            pkt.set_dts(Some(at));
-            pkt.rescale_ts(ff::Rational(1, cfg.rate as i32), tb);
-            pkt.write_interleaved(&mut self.out)?;
+            self.put_audio(AudioTrack::Aac(cfg), payload, 1024, near_ms)?;
         }
+        Ok(())
+    }
+
+    /// Add one camera ADPCM block (DVI-4 / IMA: predictor state, then 4-bit samples),
+    /// written as 16-bit PCM. `near_ms` as for [`Mp4Writer::audio`].
+    pub fn adpcm(&mut self, block: &[u8], near_ms: i64) -> Result<(), Error> {
+        if !self.with_audio {
+            return Ok(());
+        }
+        let pcm = AudioDecoder::new(AudioCodec::Adpcm)?.decode(block)?;
+        if pcm.samples.is_empty() {
+            return Ok(());
+        }
+        let bytes: Vec<u8> = pcm
+            .samples
+            .iter()
+            .flat_map(|s| ((s * 32768.0).round().clamp(-32768.0, 32767.0) as i16).to_le_bytes())
+            .collect();
+        let frames = (pcm.samples.len() / usize::from(pcm.channels.max(1))) as i64;
+        let track = AudioTrack::Pcm {
+            rate: pcm.rate,
+            channels: pcm.channels.max(1),
+        };
+        self.put_audio(track, &bytes, frames, near_ms)
+    }
+
+    /// Write one audio packet of `samples` samples (per channel) in format `track`. The
+    /// first one sets the sound track up; one in another format is dropped (a track can't
+    /// change codec).
+    fn put_audio(
+        &mut self,
+        track: AudioTrack,
+        payload: &[u8],
+        samples: i64,
+        near_ms: i64,
+    ) -> Result<(), Error> {
+        if self.track.is_none() {
+            self.track = Some(track);
+        }
+        if !self.started && !self.pending.is_empty() {
+            self.begin()?;
+        }
+        let (Some(cur), true, Some(tb)) = (self.track, self.started, self.audio_tb) else {
+            // Before any video: nothing to time it against.
+            return Ok(());
+        };
+        if !cur.same_kind(track) {
+            return Ok(());
+        }
+        let rate = i64::from(cur.rate());
+        let origin = self.origin_ms.unwrap_or(near_ms);
+        let near = (near_ms - origin).max(0) * rate / 1000;
+        let at = match self.next_sample {
+            Some(n) if (n - near).abs() * 1000 / rate <= AUDIO_SLIP_MS => n,
+            _ => near,
+        };
+        self.next_sample = Some(at + samples);
+        let mut pkt = ff::Packet::copy(payload);
+        pkt.set_stream(1);
+        pkt.set_pts(Some(at));
+        pkt.set_dts(Some(at));
+        pkt.set_duration(samples);
+        pkt.rescale_ts(ff::Rational(1, rate as i32), tb);
+        pkt.write_interleaved(&mut self.out)?;
         Ok(())
     }
 

@@ -101,6 +101,10 @@ jobs:
         run: cargo clippy --locked -p nvrlink -p video -p nvrlink-probe --no-deps --all-targets -- -D warnings
 
       - name: Test
+        # Linux has the ffmpeg CLI (installed above) and the mp4 muxer and mov demuxer
+        # (built above), so a test that would skip for want of them fails there instead.
+        env:
+          NVRLINK_REQUIRE_FFMPEG: ${{ runner.os == 'Linux' && '1' || '' }}
         run: cargo test --locked -p nvrlink -p video -p nvrlink-probe
 
       - name: Test vendored protocol crate
