@@ -60,6 +60,8 @@ struct Shared {
     error: Option<String>,
     /// The session (by number) that failed: the hold ends until released.
     failed: Option<u64>,
+    /// The latest session started: errors of older ones are only logged.
+    current: u64,
     /// The microphone gave only silence so far (no permission, or muted).
     quiet_mic: bool,
 }
@@ -67,6 +69,10 @@ struct Shared {
 impl Shared {
     fn fail(&mut self, session: u64, error: String) {
         log::warn!("talk: {error}");
+        // An earlier talk ending badly (its playout, say) mustn't show during this one.
+        if session != self.current {
+            return;
+        }
         self.error = Some(error);
         self.failed = Some(session);
     }
@@ -192,10 +198,13 @@ impl Talk {
     /// Start a talk: the microphone thread, then the stream to the camera once the
     /// microphone runs.
     fn begin(&mut self) {
+        self.sessions += 1;
+        let id = self.sessions;
         let config = {
             let mut s = self.shared.lock().unwrap();
             s.error = None;
             s.quiet_mic = false;
+            s.current = id;
             s.config.clone()
         };
         let Some(config) = config else {
@@ -203,8 +212,6 @@ impl Talk {
             self.hold.fail();
             return;
         };
-        self.sessions += 1;
-        let id = self.sessions;
         let stop = Arc::new(AtomicBool::new(false));
         let (block_tx, block_rx) = mpsc::channel(QUEUED_BLOCKS);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -798,6 +805,18 @@ mod tests {
         let config = talk_config(&ability("adpcm"), 0).unwrap();
         let held = Arc::new(AtomicBool::new(false));
         assert!(rt.block_on(stream(&opts, rx, config, held)).is_err());
+    }
+
+    #[test]
+    fn an_old_talks_error_does_not_show_during_a_new_one() {
+        let mut s = Shared {
+            current: 2,
+            ..Default::default()
+        };
+        s.fail(1, "old".into());
+        assert_eq!((s.error.as_deref(), s.failed), (None, None));
+        s.fail(2, "now".into());
+        assert_eq!((s.error.as_deref(), s.failed), (Some("now"), Some(2)));
     }
 
     #[test]
