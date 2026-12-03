@@ -57,23 +57,26 @@ const SILENT_FRAME: [u8; 13] = [
 ];
 
 /// One generated DVI-4 / IMA ADPCM block as a camera sends it: predictor 0 and step index
-/// 0, then 256 bytes (512 samples, 64 ms at 8 kHz) of steps up, then down.
-fn adpcm_block() -> Vec<u8> {
+/// 0, then 64 ms of samples at `rate` (256 bytes, 512 samples at 8 kHz) of steps up,
+/// then down.
+fn adpcm_block(rate: u32) -> Vec<u8> {
     let mut b = vec![0, 0, 0, 0];
-    b.extend((0..256).map(|i| if i / 32 % 2 == 0 { 0x33 } else { 0xBB }));
+    let bytes = rate as usize * 64 / 1000 / 2;
+    b.extend((0..bytes).map(|i| if i / 32 % 2 == 0 { 0x33 } else { 0xBB }));
     b
 }
 
-fn write(codec: Codec, audio: Option<AudioCodec>) {
+/// `adpcm_rate` is the camera's ADPCM rate (unused for the other audio).
+fn write(codec: Codec, audio: Option<AudioCodec>, adpcm_rate: u32) {
     // Tests run at the same time: each makes its own clip.
-    let Some(clip) = make_clip(codec, &format!("{codec:?}-{audio:?}")) else {
+    let Some(clip) = make_clip(codec, &format!("{codec:?}-{audio:?}-{adpcm_rate}")) else {
         common::skip(&format!("no ffmpeg CLI with the {codec:?} encoder"));
         return;
     };
     let aus = access_units(&clip);
     let _ = std::fs::remove_file(&clip);
     let out = std::env::temp_dir().join(format!(
-        "nvrlink-mp4-{}-{codec:?}-{audio:?}.mp4",
+        "nvrlink-mp4-{}-{codec:?}-{audio:?}-{adpcm_rate}.mp4",
         std::process::id()
     ));
     let mut w = match Mp4Writer::create(&out, codec, audio.is_some()) {
@@ -98,8 +101,8 @@ fn write(codec: Codec, audio: Option<AudioCodec>) {
             Some(AudioCodec::Aac) => w.audio(&SILENT_FRAME.repeat(n), ms).unwrap(),
             Some(AudioCodec::Adpcm) => {
                 for _ in 0..n {
-                    let block = adpcm_block();
-                    w.adpcm(&block, ms).unwrap();
+                    let block = adpcm_block(adpcm_rate);
+                    w.adpcm(&block, adpcm_rate, ms).unwrap();
                     let pcm = AudioDecoder::new(AudioCodec::Adpcm)
                         .unwrap()
                         .decode(&block)
@@ -145,6 +148,10 @@ fn write(codec: Codec, audio: Option<AudioCodec>) {
             AudioCodec::Adpcm => ff::codec::Id::PCM_S16LE,
         };
         assert_eq!(a.parameters().id(), want);
+        if codec == AudioCodec::Adpcm {
+            let rate = unsafe { (*a.parameters().as_ptr()).sample_rate };
+            assert_eq!(rate as u32, adpcm_rate, "the track keeps the camera's rate");
+        }
         let asecs = a.duration() as f64 * f64::from(a.time_base());
         assert!((2.5..=3.5).contains(&asecs), "audio lasts {asecs} s");
     }
@@ -191,20 +198,26 @@ fn write(codec: Codec, audio: Option<AudioCodec>) {
 
 #[test]
 fn h264_with_audio() {
-    write(Codec::H264, Some(AudioCodec::Aac));
+    write(Codec::H264, Some(AudioCodec::Aac), 0);
 }
 
 #[test]
 fn h264_without_audio() {
-    write(Codec::H264, None);
+    write(Codec::H264, None, 0);
 }
 
 #[test]
 fn hevc_with_audio() {
-    write(Codec::Hevc, Some(AudioCodec::Aac));
+    write(Codec::Hevc, Some(AudioCodec::Aac), 0);
 }
 
 #[test]
 fn h264_with_adpcm_audio_as_pcm() {
-    write(Codec::H264, Some(AudioCodec::Adpcm));
+    write(Codec::H264, Some(AudioCodec::Adpcm), 8_000);
+}
+
+#[test]
+fn h264_with_16khz_adpcm_audio_lasts_as_long_as_the_video() {
+    // Twice the samples per block at 16 kHz: written as 8 kHz it would last twice as long.
+    write(Codec::H264, Some(AudioCodec::Adpcm), 16_000);
 }

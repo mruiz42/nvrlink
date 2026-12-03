@@ -326,12 +326,15 @@ impl Mp4Writer {
     }
 
     /// Add one camera ADPCM block (DVI-4 / IMA: predictor state, then 4-bit samples),
-    /// written as 16-bit PCM. `near_ms` as for [`Mp4Writer::audio`].
-    pub fn adpcm(&mut self, block: &[u8], near_ms: i64) -> Result<(), Error> {
-        if !self.with_audio {
+    /// written as 16-bit PCM at `rate` Hz. The block itself doesn't say its rate (cameras
+    /// send 8 or 16 kHz), so the caller passes it; the first block's rate sets the track.
+    /// `near_ms` as for [`Mp4Writer::audio`].
+    pub fn adpcm(&mut self, block: &[u8], rate: u32, near_ms: i64) -> Result<(), Error> {
+        if !self.with_audio || rate == 0 {
             return Ok(());
         }
-        let pcm = AudioDecoder::new(AudioCodec::Adpcm)?.decode(block)?;
+        let mut pcm = AudioDecoder::new(AudioCodec::Adpcm)?.decode(block)?;
+        pcm.rate = rate;
         if pcm.samples.is_empty() {
             return Ok(());
         }
