@@ -324,6 +324,9 @@ pub struct App {
     ptz_speed: f32,
     /// Hold to talk on the live camera shown alone (if it has a speaker).
     talk: Option<crate::talk::Talk>,
+    /// `NVRLINK_FAKE_TALK` with test clips only: a talk control with nothing behind it
+    /// (Some(held)), for offline screenshots.
+    fake_talk: Option<bool>,
     /// The name typed for a new preset.
     preset_name: String,
     /// Channel ids whose GPU texture holds a frame.
@@ -509,6 +512,7 @@ impl App {
             ptz: None,
             ptz_speed: crate::ptz::DEFAULT_SPEED,
             talk: None,
+            fake_talk: None,
             preset_name: String::new(),
             has_video: HashSet::new(),
             arrangement: init.arrangement,
@@ -566,6 +570,20 @@ impl App {
         }
         // Offline screenshots of the found-devices list (fake entries, no network). The
         // remembered devices are left out of the window so no real address shows.
+        // Offline screenshots of the talk control: only when every camera is a test clip,
+        // so nothing real can get a fake control. The first clip opens alone, where the
+        // control is drawn.
+        if let Some(held) = crate::talk::fake_mode()
+            && !app.channels.is_empty()
+            && app
+                .channels
+                .iter()
+                .all(|c| matches!(c.source, Source::File { .. }))
+        {
+            app.fake_talk = Some(held);
+            let first = app.channels[0].key.clone();
+            app.arrangement.focus_on(&first);
+        }
         if crate::discover::fake_enabled() && app.login.is_none() {
             app.open_add_device(None, None);
             app.login_offered.clear();
@@ -1842,6 +1860,19 @@ impl App {
 
     /// Talk follows the live camera shown alone, like PTZ; leaving it stops any talk.
     fn sync_talk(&mut self) {
+        if let Some(held) = self.fake_talk {
+            let alone = (self.arrangement.is_focused() && !self.playback_on)
+                .then(|| self.arrangement.focus.clone())
+                .flatten();
+            match (alone, &self.talk) {
+                (Some(k), Some(t)) if t.key == k => {}
+                (Some(k), _) => {
+                    self.talk = Some(crate::talk::Talk::fake(self.repaint.clone(), k, held))
+                }
+                (None, _) => self.talk = None,
+            }
+            return;
+        }
         match (self.live_alone(), &self.talk) {
             (Some((k, _)), Some(t)) if t.key == k => {}
             (Some((k, o)), _) => {

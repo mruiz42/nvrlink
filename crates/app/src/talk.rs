@@ -14,6 +14,10 @@
 //! On release, what was already queued (at most about 2 s) may finish playing, but only
 //! if the camera had accepted the talk before the release; let go earlier, nothing is
 //! sent at all. The connection gets [`CONNECT_TIMEOUT`].
+//!
+//! `NVRLINK_FAKE_TALK=1` (with `--file` only) shows the mic button on the first test clip,
+//! opened alone, with no microphone or network behind it; `NVRLINK_FAKE_TALK=on-air`
+//! shows it held. For offline screenshots.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
@@ -98,18 +102,44 @@ impl Drop for Session {
 /// Talk to one camera.
 pub struct Talk {
     pub key: ChannelKey,
-    rt: tokio::runtime::Handle,
     repaint: Repaint,
-    opts: LiveOpts,
     shared: Arc<Mutex<Shared>>,
     hold: Hold,
     session: Option<Session>,
     sessions: u64,
-    /// One talk at a time on this camera: a new one waits for the last one's playout
-    /// and stop, so it doesn't cut it off with its own reset.
-    turn: Arc<tokio::sync::Mutex<()>>,
-    /// The talk ability query (retried until it answers); stopped with the view.
-    asking: tokio::task::AbortHandle,
+    link: Link,
+}
+
+/// Where the sound goes.
+enum Link {
+    Camera {
+        rt: tokio::runtime::Handle,
+        opts: LiveOpts,
+        /// One talk at a time on this camera: a new one waits for the last one's
+        /// playout and stop, so it doesn't cut it off with its own reset.
+        turn: Arc<tokio::sync::Mutex<()>>,
+        /// The talk ability query (retried until it answers); stopped with the view.
+        asking: tokio::task::AbortHandle,
+    },
+    /// `NVRLINK_FAKE_TALK` on a test clip: the control and the on-air state only, with
+    /// no microphone and no network. `held`: on air as if held (for screenshots).
+    Fake { held: bool },
+}
+
+/// The env switch for offline screenshots of the talk control (with `--file` only):
+/// `1` shows the mic button on the clip shown alone, `on-air` also shows it held.
+pub const FAKE_ENV: &str = "NVRLINK_FAKE_TALK";
+
+/// [`FAKE_ENV`]: None when off, else whether the control shows as held.
+pub fn fake_mode() -> Option<bool> {
+    match std::env::var(FAKE_ENV).ok()?.as_str() {
+        "1" => Some(false),
+        "on-air" => Some(true),
+        other => {
+            log::warn!("{FAKE_ENV}={other} isn't 1 or on-air; ignored");
+            None
+        }
+    }
 }
 
 impl Talk {
@@ -144,15 +174,35 @@ impl Talk {
         });
         Self {
             key,
-            rt: rt.clone(),
             repaint,
-            opts,
             shared,
             hold: Hold::default(),
             session: None,
             sessions: 0,
-            turn: Arc::default(),
-            asking: asking.abort_handle(),
+            link: Link::Camera {
+                rt: rt.clone(),
+                opts,
+                turn: Arc::default(),
+                asking: asking.abort_handle(),
+            },
+        }
+    }
+
+    /// [`FAKE_ENV`]: a talk control for a test clip that sends nothing anywhere. `held`:
+    /// shown on air from the start.
+    pub fn fake(repaint: Repaint, key: ChannelKey, held: bool) -> Self {
+        let shared = Shared {
+            available: Some(true),
+            ..Default::default()
+        };
+        Self {
+            key,
+            repaint,
+            shared: Arc::new(Mutex::new(shared)),
+            hold: Hold::default(),
+            session: None,
+            sessions: 0,
+            link: Link::Fake { held },
         }
     }
 
@@ -168,6 +218,7 @@ impl Talk {
 
     /// Call every frame the control is drawn, with whether it is held now.
     pub fn hold(&mut self, held: bool) {
+        let held = held || matches!(self.link, Link::Fake { held: true });
         let failed = self.shared.lock().unwrap().failed.take();
         if let Some(id) = failed
             && self.session.as_ref().is_some_and(|s| s.id == id)
@@ -209,6 +260,10 @@ impl Talk {
     /// Start a talk: the microphone thread, then the stream to the camera once the
     /// microphone runs.
     fn begin(&mut self) {
+        let Link::Camera { rt, opts, turn, .. } = &self.link else {
+            // Fake: on air with nothing behind it.
+            return;
+        };
         self.sessions += 1;
         let id = self.sessions;
         let config = {
@@ -247,13 +302,13 @@ impl Talk {
             return;
         }
         let (opts, shared, repaint, turn, released) = (
-            self.opts.clone(),
+            opts.clone(),
             self.shared.clone(),
             self.repaint.clone(),
-            self.turn.clone(),
+            turn.clone(),
             stop.clone(),
         );
-        self.rt.spawn(async move {
+        rt.spawn(async move {
             let _turn = turn.lock_owned().await;
             let r = match ready_rx.await {
                 Ok(Ok(())) => stream(&opts, block_rx, config, released).await,
@@ -274,7 +329,9 @@ impl Drop for Talk {
     fn drop(&mut self) {
         // Leaving the view: never leave the microphone on.
         self.session = None;
-        self.asking.abort();
+        if let Link::Camera { asking, .. } = &self.link {
+            asking.abort();
+        }
     }
 }
 
@@ -829,6 +886,23 @@ mod tests {
         assert_eq!((s.error.as_deref(), s.failed), (None, None));
         s.fail(2, "now".into());
         assert_eq!((s.error.as_deref(), s.failed), (Some("now"), Some(2)));
+    }
+
+    #[test]
+    fn a_fake_talk_goes_on_air_with_nothing_behind_it() {
+        let repaint: Repaint = Arc::new(|| {});
+        let mut t = Talk::fake(repaint.clone(), "file:a".into(), false);
+        assert!(t.available());
+        assert!(!t.on_air());
+        t.hold(true);
+        assert!(t.on_air());
+        assert!(t.session.is_none(), "no microphone, no network");
+        t.hold(false);
+        assert!(!t.on_air());
+        // `on-air`: shown held without anything held.
+        let mut t = Talk::fake(repaint, "file:a".into(), true);
+        t.hold(false);
+        assert!(t.on_air());
     }
 
     #[test]
