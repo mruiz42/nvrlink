@@ -728,6 +728,17 @@ impl App {
             self.known.push(d.info.clone());
         }
         self.settings.alerts.set_camera(&fake::muted_key(), false);
+        // A sign-in form built before this (from the real last connection) would show a
+        // real address and connect for real: replace it with an offline one over the fake
+        // devices.
+        if self.login.is_some() {
+            self.login_offered = self.known.clone();
+            self.login = Some(
+                LoginForm::new(Remembered::default(), self.connect_opts)
+                    .with_devices(self.known.clone())
+                    .offline(),
+            );
+        }
         if mode == fake::Mode::Offer
             && let Some(d) = devices.iter().find(|d| d.state == fake::State::WontEncrypt)
         {
@@ -1057,11 +1068,12 @@ impl App {
                     if e.rejected() {
                         // The saved password no longer works: delete it (and never try it
                         // again: devices lock the account after a few wrong passwords).
+                        let mut forget = self.keychain_forget();
                         login::forget_saved_password(
                             &mut self.known,
                             &mut self.remembered,
                             |r| r.same_device(&c.info),
-                            &mut login::keychain_forget,
+                            &mut forget,
                         );
                     }
                     if e.kind == login::ErrorKind::Unencrypted {
@@ -3243,7 +3255,6 @@ fn bell_rect(row: Rect) -> Rect {
     )
 }
 
-/// The bell's tooltip. `enabled`: alerts are on at all (Settings → Alerts).
 /// The one sidebar camera row shown selected: a camera picked in the sidebar that has no
 /// tile (`pick_unplaced`) wins over the grid's selection, so two rows never light up.
 fn marked_row<'a>(
@@ -3254,6 +3265,7 @@ fn marked_row<'a>(
     pick.filter(|_| pick_unplaced).or(selected)
 }
 
+/// The bell's tooltip. `enabled`: alerts are on at all (Settings → Alerts).
 fn bell_tip(muted: bool, enabled: bool) -> String {
     let tip = if muted {
         "Alerts muted for this camera. Click to turn them on"
@@ -3567,6 +3579,15 @@ impl App {
             // Only ever for this device (its address and port), see
             // `login::allows_unencrypted`.
             login::remember_unencrypted(&mut self.known, &host, port);
+            // `add_device` took the flag from the list before it was set: the running
+            // device's copy must agree with the list.
+            for d in self
+                .devices
+                .iter_mut()
+                .filter(|d| d.info.host == host && d.info.port == port)
+            {
+                d.info.allow_unencrypted = true;
+            }
             if let Some(r) = self
                 .remembered
                 .as_mut()
