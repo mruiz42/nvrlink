@@ -6,10 +6,12 @@
 
 mod clips;
 mod conns;
+mod discover;
 mod dissect;
 mod ptz;
 mod replay;
 mod shared;
+mod talk;
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -36,6 +38,11 @@ USAGE:
                                                         download, two previews of one channel
     nvrlink-probe ptz --host <IP> [--seconds 10]        list presets, nudge a pan/tilt camera
                                                         each way and back (tenths of a second)
+    nvrlink-probe talk --host <IP> [--channels N] [--seconds 3] [--nibbles both|low|high]
+                       [--via stream|buffer]            talk ability, then a tone through the
+                                                        camera's speaker (one channel)
+    nvrlink-probe discover [--seconds 5] [--show-ip]    which devices answer a LAN search
+                                                        (no sign-in; addresses masked)
 
 OPTIONS:
     --host <IP>            Camera or NVR IP address (required)
@@ -47,6 +54,9 @@ OPTIONS:
     --out <DIR>            Output directory [default: ./probe-out]
     --no-snapshot          Skip the snapshot test
     --count <N>            connections: most connections to open at once [default: 32]
+    --nibbles <ORDER>      talk: ADPCM nibble order to try: both, low or high [default: both]
+    --via <WAY>            talk: stream (one block per message, waits for replies) or
+                           buffer (four blocks per message) [default: stream]
     -h, --help             Show this help
 
 The password is read from NVRLINK_PASSWORD if set, otherwise prompted for (not echoed).
@@ -63,6 +73,8 @@ struct Args {
     out: PathBuf,
     snapshot: bool,
     count: usize,
+    nibbles: String,
+    via: String,
 }
 
 fn parse_args() -> Result<Args> {
@@ -77,11 +89,13 @@ fn parse_args() -> Result<Args> {
         out: PathBuf::from("probe-out"),
         snapshot: true,
         count: 32,
+        nibbles: "both".into(),
+        via: "stream".into(),
     };
     let mut it = std::env::args().skip(1).filter(|a| {
         !matches!(
             a.as_str(),
-            "replay" | "connections" | "shared" | "clips" | "ptz"
+            "replay" | "connections" | "shared" | "clips" | "ptz" | "talk"
         )
     });
     while let Some(arg) = it.next() {
@@ -102,6 +116,18 @@ fn parse_args() -> Result<Args> {
             "--out" => a.out = PathBuf::from(val()?),
             "--no-snapshot" => a.snapshot = false,
             "--count" => a.count = val()?.parse().context("--count must be a number")?,
+            "--nibbles" => {
+                a.nibbles = val()?;
+                if !matches!(a.nibbles.as_str(), "both" | "low" | "high") {
+                    bail!("--nibbles must be both, low or high");
+                }
+            }
+            "--via" => {
+                a.via = val()?;
+                if !matches!(a.via.as_str(), "stream" | "buffer") {
+                    bail!("--via must be stream or buffer");
+                }
+            }
             "-h" | "--help" => {
                 print!("{HELP}");
                 std::process::exit(0);
@@ -321,6 +347,9 @@ async fn main() -> Result<()> {
     let mode = std::env::args().nth(1);
     let replay_mode = mode.as_deref() == Some("replay");
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    if mode.as_deref() == Some("discover") {
+        return discover::run(&discover::parse(std::env::args().skip(2))?);
+    }
     let a = parse_args()?;
     if replay_mode {
         std::fs::create_dir_all(&a.out)?;
@@ -331,6 +360,9 @@ async fn main() -> Result<()> {
     }
     if mode.as_deref() == Some("ptz") {
         return ptz::run(&a, &password()?).await;
+    }
+    if mode.as_deref() == Some("talk") {
+        return talk::run(&a, &password()?).await;
     }
     if mode.as_deref() == Some("clips") {
         std::fs::create_dir_all(&a.out)?;
