@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText, vec2};
 
+use crate::app::ERROR_TEXT;
 use crate::layout::Pin;
 use crate::playback::Kind;
 use crate::settings::{Resolution, Settings};
@@ -68,7 +69,18 @@ pub struct DeviceRow {
     pub prefix: String,
     pub title: String,
     pub user: String,
-    pub signed_in: bool,
+    pub state: RowState,
+}
+
+/// Where a device's sign-in stands, for its row (and which button it gets).
+pub enum RowState {
+    Connected,
+    /// Signing in now: no button (a second sign-in would only race the first).
+    SigningIn,
+    /// Couldn't sign in, and why: Reconnect.
+    Offline(String),
+    /// Remembered, not signed in: Sign in.
+    SignedOut,
 }
 
 /// One camera in the per-camera lists.
@@ -200,11 +212,12 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
         for d in cx.devices {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&d.title).size(14.0));
-                if d.signed_in {
-                    ui.weak(format!("as {}", d.user));
-                } else {
-                    ui.weak("signed out");
-                }
+                match &d.state {
+                    RowState::Connected => ui.weak(format!("as {}", d.user)),
+                    RowState::SigningIn => ui.weak("signing in…"),
+                    RowState::Offline(why) => ui.colored_label(ERROR_TEXT, why),
+                    RowState::SignedOut => ui.weak("signed out"),
+                };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button("Remove")
@@ -213,16 +226,25 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
                     {
                         *action = Some(Action::Remove(d.prefix.clone()));
                     }
-                    if d.signed_in {
-                        if ui
+                    let clicked = match d.state {
+                        RowState::Connected => ui
                             .button("Sign out")
                             .on_hover_text("Disconnect this device and forget its saved password")
                             .clicked()
-                        {
-                            *action = Some(Action::SignOut(d.prefix.clone()));
-                        }
-                    } else if ui.button("Sign in").clicked() {
-                        *action = Some(Action::SignIn(d.prefix.clone()));
+                            .then(|| Action::SignOut(d.prefix.clone())),
+                        RowState::SigningIn => None,
+                        RowState::Offline(_) => ui
+                            .button("Reconnect")
+                            .on_hover_text("Try signing in again")
+                            .clicked()
+                            .then(|| Action::SignIn(d.prefix.clone())),
+                        RowState::SignedOut => ui
+                            .button("Sign in")
+                            .clicked()
+                            .then(|| Action::SignIn(d.prefix.clone())),
+                    };
+                    if clicked.is_some() {
+                        *action = clicked;
                     }
                 });
             });

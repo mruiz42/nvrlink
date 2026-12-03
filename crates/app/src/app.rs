@@ -1003,7 +1003,12 @@ impl App {
                 prefix: d.prefix.clone(),
                 title: d.info.title(),
                 user: d.info.user.clone(),
-                signed_in: matches!(d.state, DeviceState::Connected),
+                state: match &d.state {
+                    DeviceState::Connected => settings_ui::RowState::Connected,
+                    DeviceState::Connecting => settings_ui::RowState::SigningIn,
+                    DeviceState::Offline(why) => settings_ui::RowState::Offline(why.clone()),
+                    DeviceState::SignedOut => settings_ui::RowState::SignedOut,
+                },
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
@@ -2175,7 +2180,8 @@ impl App {
         ui.add_space(4.0);
         ui.weak(
             "Click a camera to select it, double-click to watch it alone, or drag it onto \
-             a tile.\nDrop a tile here to remove it.\nRight-click a device for more.",
+             a tile.\nDrop a tile here to remove it.\nSign out or remove devices in \
+             Settings → Devices.",
         );
         for a in side {
             self.side_action(a);
@@ -2247,7 +2253,6 @@ impl App {
                 if resp.double_clicked() && signed_out(dev) {
                     side.push(SideAction::SignIn(dev.info.clone()));
                 }
-                resp.context_menu(|ui| device_menu(ui, dev, side));
             }
             groups::Header::Devices => {
                 resp.on_hover_text("Single cameras (not on a recorder)");
@@ -2327,24 +2332,17 @@ impl App {
                 egui::Shape::rect_filled(rect.expand2(vec2(2.0, 1.0)), 3.0, fill),
             );
         }
-        let row = row.on_hover_text({
+        row.on_hover_text({
             let state = st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
             let t = match &ch.model {
                 Some(m) => format!("{m}\n{state}"),
                 None => state,
             };
             match device {
-                Some(d) => format!(
-                    "{}\nSigned in as {}\n{t}\nRight-click for more",
-                    d.info.title(),
-                    d.info.user
-                ),
+                Some(d) => format!("{}\nSigned in as {}\n{t}", d.info.title(), d.info.user),
                 None => t,
             }
         });
-        if let Some(d) = device {
-            row.context_menu(|ui| device_menu(ui, d, side));
-        }
         Some(rect)
     }
 
@@ -2369,7 +2367,6 @@ impl App {
         if resp.double_clicked() && signed_out(d) {
             side.push(SideAction::SignIn(d.info.clone()));
         }
-        resp.context_menu(|ui| device_menu(ui, d, side));
         None
     }
 
@@ -2867,56 +2864,16 @@ fn device_details(ui: &mut egui::Ui, d: &SidebarDevice, side: &mut Vec<SideActio
 
 fn device_hover(resp: egui::Response, d: &SidebarDevice) {
     resp.on_hover_text(match &d.state {
-        DeviceState::Connected => format!("Signed in as {}. Right-click for more", d.info.user),
+        DeviceState::Connected => format!("Signed in as {}", d.info.user),
         DeviceState::Connecting => "Signing in…".to_owned(),
-        DeviceState::Offline(_) => "Right-click for more".to_owned(),
-        DeviceState::SignedOut => "Double-click or right-click to sign in".to_owned(),
+        DeviceState::Offline(_) => "Double-click to sign in again".to_owned(),
+        DeviceState::SignedOut => "Double-click to sign in".to_owned(),
     });
 }
 
 /// Not signed in and not trying to: Sign in applies.
 fn signed_out(d: &SidebarDevice) -> bool {
     matches!(d.state, DeviceState::SignedOut | DeviceState::Offline(_))
-}
-
-/// A device's right-click menu.
-fn device_menu(ui: &mut egui::Ui, d: &SidebarDevice, side: &mut Vec<SideAction>) {
-    if signed_out(d) {
-        let label = if matches!(d.state, DeviceState::Offline(_)) {
-            "Reconnect"
-        } else {
-            "Sign in"
-        };
-        if ui
-            .button(label)
-            .on_hover_text(if d.info.saved_password {
-                "With the saved password"
-            } else {
-                "Enter the password"
-            })
-            .clicked()
-        {
-            side.push(SideAction::SignIn(d.info.clone()));
-            ui.close();
-        }
-    }
-    if matches!(d.state, DeviceState::Connected)
-        && ui
-            .button("Sign out")
-            .on_hover_text("Disconnect and forget its saved password")
-            .clicked()
-    {
-        side.push(SideAction::SignOut(d.prefix.clone()));
-        ui.close();
-    }
-    if ui
-        .button("Remove device")
-        .on_hover_text("Sign out, and drop it and its cameras from nvrlink")
-        .clicked()
-    {
-        side.push(SideAction::Remove(d.prefix.clone()));
-        ui.close();
-    }
 }
 
 fn status_color(st: Option<&TileStatus>) -> Color32 {
