@@ -364,10 +364,7 @@ pub struct Unencrypted;
 
 impl std::fmt::Display for Unencrypted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(
-            "the device did not agree to an encrypted connection \
-             (use --allow-unencrypted for old cameras on a trusted network)",
-        )
+        f.write_str("the device did not agree to an encrypted connection")
     }
 }
 

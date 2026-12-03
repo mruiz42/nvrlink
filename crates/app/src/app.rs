@@ -99,6 +99,30 @@ enum DeviceState {
     SignedOut,
 }
 
+/// Why a saved device couldn't sign in.
+struct Offline {
+    why: String,
+    /// It refused encryption: signing in again needs the user's choice (the offer), as
+    /// retrying would fail the same way.
+    unencrypted: bool,
+}
+
+impl Offline {
+    fn because(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            unencrypted: false,
+        }
+    }
+
+    fn wont_encrypt() -> Self {
+        Self {
+            why: login::WONT_ENCRYPT.to_owned(),
+            unencrypted: true,
+        }
+    }
+}
+
 /// A device as listed in the sidebar.
 struct SidebarDevice {
     info: Remembered,
@@ -395,7 +419,7 @@ pub struct App {
     /// Saved devices signing in in the background.
     connecting: Vec<Connecting>,
     /// Devices that couldn't sign in (prefix → why), shown in the sidebar.
-    offline: HashMap<String, String>,
+    offline: HashMap<String, Offline>,
     /// Every device signed in to before, most recent first (saved; no passwords).
     known: Vec<Remembered>,
     /// The sign-in form is a window over the app (adding a device).
@@ -666,8 +690,8 @@ impl App {
                 app.arrangement.focus_on(&first);
             }
         }
-        if app.fake.is_some() {
-            app.install_fake_devices();
+        if let Some(mode) = app.fake {
+            app.install_fake_devices(mode);
         }
         if crate::discover::fake_enabled() && app.login.is_none() {
             app.open_add_device(None, None);
@@ -679,7 +703,7 @@ impl App {
 
     /// `NVRLINK_FAKE_DEVICES`: list the fake devices instead of the saved ones (which are
     /// never shown, so no real address appears), with no connection behind any of them.
-    fn install_fake_devices(&mut self) {
+    fn install_fake_devices(&mut self, mode: fake::Mode) {
         let devices = fake::devices(self.channels.len());
         self.known.clear();
         for d in &devices {
@@ -696,14 +720,19 @@ impl App {
                         names: None,
                     });
                 }
-                fake::State::Offline(why) => {
-                    self.offline.insert(prefix, (*why).to_owned());
+                fake::State::WontEncrypt => {
+                    self.offline.insert(prefix, Offline::wont_encrypt());
                 }
                 fake::State::SignedOut => {}
             }
             self.known.push(d.info.clone());
         }
         self.settings.alerts.set_camera(&fake::muted_key(), false);
+        if mode == fake::Mode::Offer
+            && let Some(d) = devices.iter().find(|d| d.state == fake::State::WontEncrypt)
+        {
+            self.open_unencrypted_offer(d.info.clone());
+        }
     }
 
     /// A device signed in: add its cameras (replacing it if it was there already).
@@ -841,7 +870,7 @@ impl App {
         }
         let why = self.known.iter().find_map(|k| {
             let e = self.offline.get(&device_prefix(&k.host, k.port))?;
-            Some(format!("{}: {e}", k.title()))
+            Some(format!("{}: {}", k.title(), e.why))
         });
         let r = self
             .remembered
@@ -872,8 +901,11 @@ impl App {
             .cloned()
             .collect();
         let mut r = prefill.unwrap_or_default();
-        // The window never signs in by itself.
-        r.saved_password = false;
+        // The window never signs in by itself. With an error shown it doesn't anyway
+        // (`with_error`), and the saved password stays usable for the retry.
+        if error.is_none() {
+            r.saved_password = false;
+        }
         let mut form = LoginForm::new(r, self.connect_opts)
             .compact()
             .with_devices(offered.clone())
@@ -882,13 +914,54 @@ impl App {
         if let Some(e) = error {
             form = form.with_error(e);
         }
+        if self.fake.is_some() {
+            form = form.offline();
+        }
         self.login_offered = offered;
         self.login = Some(form);
         self.login_window = true;
     }
 
+    /// The Add device window for a saved device that refused encryption, offering to
+    /// connect it without.
+    fn open_unencrypted_offer(&mut self, info: Remembered) {
+        let msg = format!("{}: {}.", info.title(), login::WONT_ENCRYPT);
+        self.open_add_device(Some(info), Some(msg));
+        self.login = self.login.take().map(LoginForm::with_unencrypted_offer);
+    }
+
+    /// Remove exception (Settings → Devices): the device must encrypt again. A session
+    /// running without encryption ends now, keeping its saved password, so its next
+    /// sign-in asks again; one that is encrypted after all carries on (user's call, Q2).
+    fn forget_unencrypted(&mut self, prefix: &str) {
+        login::forget_unencrypted(&mut self.known, &mut self.remembered, |r| {
+            device_prefix(&r.host, r.port) == prefix
+        });
+        let unencrypted = self
+            .devices
+            .iter()
+            .any(|d| d.prefix == prefix && !d.guard.encryption().is_some_and(|e| e.is_strong()));
+        if unencrypted {
+            self.remove_device(prefix, false, false);
+        }
+    }
+
     /// Sign in to a saved device again (its saved password), or open the form for it.
     fn reconnect(&mut self, info: Remembered) {
+        let prefix = device_prefix(&info.host, info.port);
+        // It refused encryption last time: retrying would fail the same way, so ask (unless
+        // it has been allowed since).
+        if self.offline.get(&prefix).is_some_and(|o| o.unencrypted)
+            && !login::allows_unencrypted(
+                self.connect_opts.allow_weak,
+                &self.known,
+                &info.host,
+                info.port,
+            )
+        {
+            self.open_unencrypted_offer(info);
+            return;
+        }
         if self.fake.is_some() {
             log::info!("fake devices: not signing in to {}", info.title());
             return;
@@ -938,11 +1011,18 @@ impl App {
                             &mut login::keychain_forget,
                         );
                     }
-                    self.offline.insert(prefix, e.msg);
+                    if e.kind == login::ErrorKind::Unencrypted {
+                        self.offline.insert(prefix, Offline::wont_encrypt());
+                        if self.login.is_none() {
+                            self.open_unencrypted_offer(c.info);
+                        }
+                    } else {
+                        self.offline.insert(prefix, Offline::because(e.msg));
+                    }
                 }
                 None => {
                     self.offline
-                        .insert(prefix, "Signing in was interrupted".to_owned());
+                        .insert(prefix, Offline::because("Signing in was interrupted"));
                 }
             }
         }
@@ -958,7 +1038,7 @@ impl App {
             let prefix = device_prefix(&info.host, info.port);
             self.remove_device(&prefix, true, false);
             let msg = "The device rejected the password (was it changed?). Please sign in again.";
-            self.offline.insert(prefix, msg.to_owned());
+            self.offline.insert(prefix, Offline::because(msg));
             if self.login.is_none() {
                 self.open_add_device(Some(info), Some(msg.to_owned()));
             }
@@ -1036,6 +1116,10 @@ impl App {
                     .iter()
                     .find(|x| x.prefix == d.prefix)
                     .and_then(|x| x.guard.encryption()),
+                unencrypted_allowed: self
+                    .known
+                    .iter()
+                    .any(|k| k.allow_unencrypted && device_prefix(&k.host, k.port) == d.prefix),
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
@@ -1111,6 +1195,9 @@ impl App {
                         self.settings_open = false;
                     }
                 }
+            }
+            Some(settings_ui::Action::ForgetUnencrypted(prefix)) => {
+                self.forget_unencrypted(&prefix);
             }
             Some(settings_ui::Action::AddDevice) => {
                 self.settings_open = false;
@@ -2125,7 +2212,7 @@ impl App {
         }
         for k in &self.known {
             let state = match self.offline.get(&device_prefix(&k.host, k.port)) {
-                Some(why) => DeviceState::Offline(why.clone()),
+                Some(o) => DeviceState::Offline(o.why.clone()),
                 None => DeviceState::SignedOut,
             };
             add(k.clone(), state);
@@ -3364,7 +3451,10 @@ impl App {
             session,
             mut remembered,
             remember,
+            remember_unencrypted,
         } = ev;
+        // Only ever for this device (its address and port), see `login::allows_unencrypted`.
+        remembered.allow_unencrypted = remember_unencrypted;
         if remember {
             match creds::save(
                 &remembered.user,

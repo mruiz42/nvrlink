@@ -72,6 +72,8 @@ pub struct DeviceRow {
     pub state: RowState,
     /// What it agreed to at sign-in (connected devices only).
     pub encryption: Option<bc::bc_protocol::Encryption>,
+    /// The user allowed it to connect without encryption (remembered exception).
+    pub unencrypted_allowed: bool,
 }
 
 /// How a device's encryption is listed, with the tooltip that explains it; `None` when not
@@ -129,6 +131,8 @@ pub enum Action {
     Remove(String),
     /// Open the Add device window.
     AddDevice,
+    /// Drop the device's encryption exception (key prefix).
+    ForgetUnencrypted(String),
     /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
     ClearPins,
     /// Pin a camera to HD or SD, or (`None`) let it follow the Stream quality setting.
@@ -287,6 +291,29 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
                     }
                 });
             });
+            if d.unencrypted_allowed {
+                ui.indent(("exception", &d.prefix), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(WARNING_TEXT, "Unencrypted allowed")
+                            .on_hover_text(
+                                "You chose to connect this device (this address and port) without \
+                             encryption when it refused it. Other devices still have to \
+                             encrypt.",
+                            );
+                        if ui
+                            .small_button("Remove exception")
+                            .on_hover_text(
+                                "Require encryption again. If it is connected without \
+                                 encryption now, it is signed out (its saved password is \
+                                 kept) and the next sign-in asks again.",
+                            )
+                            .clicked()
+                        {
+                            *action = Some(Action::ForgetUnencrypted(d.prefix.clone()));
+                        }
+                    });
+                });
+            }
         }
         ui.add_space(8.0);
         if ui

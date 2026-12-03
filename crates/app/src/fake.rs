@@ -78,8 +78,8 @@ pub fn muted_key() -> String {
 pub enum State {
     /// Signed in, with this encryption.
     Connected(Encryption),
-    /// Couldn't sign in, for this reason.
-    Offline(&'static str),
+    /// Offline: refused encryption.
+    WontEncrypt,
     SignedOut,
 }
 
@@ -105,13 +105,16 @@ pub fn devices(clips: usize) -> Vec<Device> {
     }];
     if camera_clips == 1 {
         out.push(Device {
-            info: info(CAMERA, "Porch", 1),
+            info: Remembered {
+                allow_unencrypted: true,
+                ..info(CAMERA, "Porch", 1)
+            },
             state: State::Connected(Encryption::None),
         });
     }
     out.push(Device {
         info: info(OFFLINE, "Garage", 1),
-        state: State::Offline("The device won't encrypt the connection"),
+        state: State::WontEncrypt,
     });
     out.push(Device {
         info: info(SIGNED_OUT, "Shed", 1),
