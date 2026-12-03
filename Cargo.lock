@@ -1255,6 +1255,7 @@ dependencies = [
 name = "detect"
 version = "0.5.1"
 dependencies = [
+ "png",
  "sha2",
  "tract-onnx",
 ]
