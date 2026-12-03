@@ -65,6 +65,7 @@ Darwin)
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSLocalNetworkUsageDescription</key><string>nvrlink looks for cameras and recorders on your local network when you add a device.</string>
     <key>NSMicrophoneUsageDescription</key><string>nvrlink uses the microphone only while you hold Talk, to speak through the camera's speaker.</string>
 </dict>
 </plist>

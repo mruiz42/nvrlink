@@ -386,7 +386,14 @@ mod tests {
             0xff, 0xf1, 0x60, 0x40, 0x01, 0x7f, 0xfc, 0x01, 0x18, 0x20, 0x07,
         ];
         let Ok(mut d) = AudioDecoder::new(AudioCodec::Aac) else {
-            return; // FFmpeg built without AAC: nothing to test here
+            // FFmpeg built without AAC. Never silently: CI (NVRLINK_REQUIRE_FFMPEG=1) fails.
+            let why = "FFmpeg has no AAC decoder";
+            if std::env::var_os("NVRLINK_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+                panic!("{why} (NVRLINK_REQUIRE_FFMPEG=1)");
+            }
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "SKIPPED decodes_aac_silence: {why}");
+            return;
         };
         let pcm = d.decode(&CLIP).expect("decode");
         assert_eq!((pcm.rate, pcm.channels), (16_000, 1));
