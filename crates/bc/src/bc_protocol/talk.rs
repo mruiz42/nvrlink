@@ -1,9 +1,7 @@
-use super::{BcCamera, Error, Result};
+use super::{connection::BcSubscription, BcCamera, Error, Result};
 use crate::{bc::model::*, bc::xml::*, bcmedia::model::*};
 use crossbeam_channel::Receiver;
-use std::io::{BufRead, Error as IoError, ErrorKind, Read};
-
-type IoResult<T> = std::result::Result<T, IoError>;
+use std::time::{Duration, Instant};
 
 impl BcCamera {
 	///
@@ -119,6 +117,11 @@ impl BcCamera {
 	///
 	/// It also checks that it is ADPCM as the code is written to accept only that
 	///
+	/// Four blocks go out per message, paced to real time with a short lead
+	/// ([`TALK_LEAD`]) so the speaker's buffer doesn't run dry. The device's
+	/// replies are read (and dropped) while waiting, so they never pile up in
+	/// the connection.
+	///
 	/// # Parameters
 	///
 	/// * `adpcm` - Data must be adpcm in DVI-4 format
@@ -128,121 +131,32 @@ impl BcCamera {
 	///
 	pub async fn talk(&self, adpcm: &[u8], talk_config: TalkConfig) -> Result<()> {
 		self.has_ability_rw("two_way_audio").await?;
+		let (full_block_size, sample_rate) = talk_format(&talk_config)?;
+		self.start_talk(talk_config).await?;
+
 		let connection = self.get_connection();
-
 		let msg_num = self.new_message_num();
-		let mut sub = connection.subscribe(MSG_ID_TALKCONFIG, msg_num).await?;
-
-		if &talk_config.audio_config.audio_type != "adpcm" {
-			return Err(Error::UnknownTalkEncoding);
-		}
-
-		let block_size = talk_config.audio_config.length_per_encoder / 2;
-		let sample_rate = talk_config.audio_config.sample_rate;
-
-		let build_talk_config_msg = |talk_config: TalkConfig| Bc {
-			meta: BcMeta {
-				msg_id: MSG_ID_TALKCONFIG,
-				channel_id: self.channel_id,
-				msg_num,
-				stream_type: 0,
-				response_code: 0,
-				class: 0x6414,
-			},
-			body: BcBody::ModernMsg(ModernMsg {
-				extension: Some(Extension {
-					channel_id: Some(self.channel_id),
-					..Default::default()
-				}),
-				payload: Some(BcPayloads::BcXml(BcXml {
-					talk_config: Some(talk_config),
-					..Default::default()
-				})),
-			}),
-		};
-
-		sub.send(build_talk_config_msg(talk_config.clone())).await?;
-		let mut msg = sub.recv().await?;
-
-		// If another client is already talking OR if we crashed before sending
-		// msgid 11 the camera will reply 422. The official client retries
-		// the original TalkConfig request — re-send the request, NOT the
-		// 422 reply.
-		if let BcMeta {
-			response_code: 422, ..
-		} = msg.meta
-		{
-			self.talk_stop().await?;
-			sub.send(build_talk_config_msg(talk_config)).await?;
-			msg = sub.recv().await?;
-		}
-
-		if let BcMeta {
-			response_code: 200, ..
-		} = msg.meta
-		{
-		} else {
-			return Err(Error::UnintelligibleReply {
-				reply: std::sync::Arc::new(msg),
-				why:
-					"The camera did not accept the TalkConfig xml. Audio format is likely incorrect",
-			});
-		}
-
-		let full_block_size = block_size + 4; // Block size + predictor state
-		let msg_num = self.new_message_num();
-		let sub = connection.subscribe(MSG_ID_TALK, msg_num).await?;
+		let mut sub = connection.subscribe(MSG_ID_TALK, msg_num).await?;
 
 		const BLOCK_PER_PAYLOAD: usize = 4;
-		const BLOCK_HEADER_SIZE: usize = 4;
-		const SAMPLES_PER_BYTE: usize = 2;
 
-		for payload_bytes in adpcm.chunks(full_block_size as usize * BLOCK_PER_PAYLOAD) {
-			let mut payload = vec![];
-			for bytes in payload_bytes.chunks(full_block_size as usize) {
-				let bcmedia_adpcm = BcMedia::Adpcm(BcMediaAdpcm {
-					data: bytes.to_vec(),
-				});
-				payload = bcmedia_adpcm.serialize(payload)?;
+		let start = Instant::now();
+		let mut queued = Duration::ZERO;
+		for payload_bytes in adpcm.chunks(full_block_size * BLOCK_PER_PAYLOAD) {
+			let blocks: Vec<&[u8]> = payload_bytes
+				.chunks(full_block_size)
+				.filter(|b| b.len() > BLOCK_HEADER_SIZE)
+				.collect();
+			if blocks.is_empty() {
+				continue;
 			}
-
-			let msg = Bc {
-				meta: BcMeta {
-					msg_id: MSG_ID_TALK,
-					channel_id: self.channel_id,
-					msg_num,
-					stream_type: 0,
-					response_code: 0,
-					class: 0x6414,
-				},
-				body: BcBody::ModernMsg(ModernMsg {
-					extension: Some(Extension {
-						channel_id: Some(self.channel_id),
-						binary_data: Some(1),
-						..Default::default()
-					}),
-					payload: Some(BcPayloads::Binary(payload)),
-				}),
-			};
-
-			sub.send(msg).await?;
-
-			let adpcm_len = payload_bytes.len();
-			// There are two samples per byte
-			//
-			// To calculate the bytes we subtract the block headers from the len
-			//
-			// There is 1 initial sample stored in the block header so we add that in the end
-			//
-			let samples_sent = (adpcm_len - BLOCK_HEADER_SIZE * BLOCK_PER_PAYLOAD)
-				* SAMPLES_PER_BYTE
-				+ BLOCK_PER_PAYLOAD;
-
-			// Time to play the sample in seconds
-			let play_length = samples_sent as f32 / sample_rate as f32;
-			tokio::time::sleep(std::time::Duration::from_secs_f32(play_length)).await;
+			sub.send(self.talk_msg(msg_num, &blocks)?).await?;
+			queued += play_time(blocks.iter().map(|b| b.len()), sample_rate);
+			drain_until(&mut sub, start + queued.saturating_sub(TALK_LEAD)).await;
 		}
 
+		// Talk reset drops whatever the speaker still holds: let it play out first.
+		drain_until(&mut sub, start + queued + PLAYOUT_MARGIN).await;
 		self.talk_stop().await?;
 
 		Ok(())
@@ -259,6 +173,9 @@ impl BcCamera {
 	///
 	/// It also checks that it is ADPCM as the code is written to accept only that
 	///
+	/// The channel is read on a thread of its own, so waiting for input never
+	/// parks a tokio worker. See [`BcCamera::talk_stream_async`] for the rest.
+	///
 	/// # Parameters
 	///
 	/// * `adpcm` - Data must be adpcm in DVI-4 format
@@ -267,18 +184,110 @@ impl BcCamera {
 	///
 	///
 	pub async fn talk_stream(&self, rx: Receiver<Vec<u8>>, talk_config: TalkConfig) -> Result<()> {
-		self.has_ability_rw("two_way_audio").await?;
-		let connection = self.get_connection();
+		let (tx, async_rx) = tokio::sync::mpsc::channel(8);
+		// Ends when the input closes, or when the talk is over (the send fails).
+		std::thread::Builder::new()
+			.name("talk-input".into())
+			.spawn(move || {
+				while let Ok(data) = rx.recv() {
+					if tx.blocking_send(data).is_err() {
+						break;
+					}
+				}
+			})
+			.map_err(|_| Error::Other("could not start the talk input thread"))?;
+		self.talk_stream_async(async_rx, talk_config).await
+	}
 
+	///
+	/// Send sound to the camera as it arrives on an async channel
+	///
+	/// Bytes are cut into blocks of `lengthPerEncoder / 2 + 4` bytes (the
+	/// ADPCM header and its samples), one block per message, however the
+	/// input is chunked. Each block waits for the device's reply (at most
+	/// [`TALK_ACK_TIMEOUT`]). When the channel closes, a last short block is
+	/// sent if it holds any samples, then the talk is stopped once the
+	/// speaker has played what it was sent.
+	///
+	/// On an error after the talk has started, a talk stop is still tried, so
+	/// the speaker isn't left reserved.
+	///
+	/// # Parameters
+	///
+	/// * `rx` - ADPCM blocks in DVI-4 format, in the format of `talk_config`
+	///
+	/// * `talk_config` - The talk config that describes the adpcm data
+	///
+	pub async fn talk_stream_async(
+		&self,
+		rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+		talk_config: TalkConfig,
+	) -> Result<()> {
+		self.has_ability_rw("two_way_audio").await?;
+		let (full_block_size, sample_rate) = talk_format(&talk_config)?;
+		self.start_talk(talk_config).await?;
+
+		let playing_until = match self.stream_blocks(rx, full_block_size, sample_rate).await {
+			Ok(until) => until,
+			Err(e) => {
+				let _ = self.talk_stop().await;
+				return Err(e);
+			}
+		};
+		// Talk reset drops whatever the speaker still holds: let it play out first.
+		tokio::time::sleep_until((playing_until + PLAYOUT_MARGIN).into()).await;
+		self.talk_stop().await?;
+
+		Ok(())
+	}
+
+	/// Send the blocks from `rx`, one per message, each acknowledged. Returns
+	/// when the speaker is expected to have played everything.
+	async fn stream_blocks(
+		&self,
+		mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+		full_block_size: usize,
+		sample_rate: u16,
+	) -> Result<Instant> {
+		let connection = self.get_connection();
+		let msg_num = self.new_message_num();
+		let mut sub = connection.subscribe(MSG_ID_TALK, msg_num).await?;
+
+		let mut pending: Vec<u8> = Vec::new();
+		let mut open = true;
+		let mut playing_until = Instant::now();
+		loop {
+			while open && pending.len() < full_block_size {
+				match rx.recv().await {
+					Some(data) => pending.extend(data),
+					None => open = false,
+				}
+			}
+			let take = pending.len().min(full_block_size);
+			if take <= BLOCK_HEADER_SIZE {
+				// The input closed; a header alone has nothing to play.
+				break;
+			}
+			let block: Vec<u8> = pending.drain(..take).collect();
+			sub.send(self.talk_msg(msg_num, &[&block])?).await?;
+			// The speaker plays blocks back to back from when the first arrived (or
+			// from now, if it ran dry meanwhile).
+			playing_until =
+				playing_until.max(Instant::now()) + play_time([block.len()], sample_rate);
+			tokio::time::timeout(TALK_ACK_TIMEOUT, sub.recv()).await??;
+		}
+		Ok(playing_until)
+	}
+
+	/// Send TalkConfig (msg 201) and wait for the camera to accept it.
+	///
+	/// If another client is already talking OR if we crashed before sending
+	/// msgid 11 the camera will reply 422: the speaker is taken over with a
+	/// talk stop and the original request is sent again.
+	async fn start_talk(&self, talk_config: TalkConfig) -> Result<()> {
+		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub = connection.subscribe(MSG_ID_TALKCONFIG, msg_num).await?;
-
-		if &talk_config.audio_config.audio_type != "adpcm" {
-			return Err(Error::UnknownTalkEncoding);
-		}
-
-		let block_size = talk_config.audio_config.length_per_encoder / 2;
-		let sample_rate = talk_config.audio_config.sample_rate;
 
 		let build_talk_config_msg = |talk_config: TalkConfig| Bc {
 			meta: BcMeta {
@@ -304,10 +313,8 @@ impl BcCamera {
 		sub.send(build_talk_config_msg(talk_config.clone())).await?;
 		let mut msg = sub.recv().await?;
 
-		// If another client is already talking OR if we crashed before sending
-		// msgid 11 the camera will reply 422. The official client retries
-		// the original TalkConfig request — re-send the request, NOT the
-		// 422 reply.
+		// The official client retries the original TalkConfig request —
+		// re-send the request, NOT the 422 reply.
 		if let BcMeta {
 			response_code: 422, ..
 		} = msg.meta
@@ -321,174 +328,106 @@ impl BcCamera {
 			response_code: 200, ..
 		} = msg.meta
 		{
+			Ok(())
 		} else {
-			return Err(Error::UnintelligibleReply {
+			Err(Error::UnintelligibleReply {
 				reply: std::sync::Arc::new(msg),
 				why:
 					"The camera did not accept the TalkConfig xml. Audio format is likely incorrect",
+			})
+		}
+	}
+
+	/// One talk message (msg 202) carrying `blocks`, each in its own `01wb` frame.
+	fn talk_msg(&self, msg_num: u16, blocks: &[&[u8]]) -> Result<Bc> {
+		let mut payload = vec![];
+		for block in blocks {
+			let bcmedia_adpcm = BcMedia::Adpcm(BcMediaAdpcm {
+				data: block.to_vec(),
 			});
+			payload = bcmedia_adpcm.serialize(payload)?;
 		}
-
-		let full_block_size = block_size + 4; // Block size + predictor state
-		let msg_num = self.new_message_num();
-		let mut sub = connection.subscribe(MSG_ID_TALK, msg_num).await?;
-
-		const BLOCK_PER_PAYLOAD: usize = 1;
-		const BLOCK_HEADER_SIZE: usize = 4;
-		const SAMPLES_PER_BYTE: usize = 2;
-
-		let mut buffered_recv = BufferedStream::from_rx(rx);
-
-		let target_chunks = full_block_size as usize * BLOCK_PER_PAYLOAD;
-
-		let mut end_of_stream = false;
-		let mut expected_stream_end = std::time::Instant::now();
-		while !end_of_stream {
-			let mut payload_bytes = vec![];
-			while payload_bytes.len() < target_chunks {
-				let mut buffer = vec![255; target_chunks - payload_bytes.len()];
-				if let Ok(read) = buffered_recv.read(&mut buffer) {
-					payload_bytes.extend(&buffer[..read]);
-				} else {
-					// Error should occur if the channel is dropped
-					// and all bytes are consumed
-					end_of_stream = true;
-				}
-				if end_of_stream {
-					break;
-				}
-			}
-
-			let mut payload = vec![];
-			for block_bytes in payload_bytes.chunks(full_block_size as usize) {
-				let bytes: Vec<u8> = block_bytes.to_vec();
-				let bcmedia_adpcm = BcMedia::Adpcm(BcMediaAdpcm { data: bytes });
-				payload = bcmedia_adpcm.serialize(payload)?;
-			}
-
-			let adpcm_len = payload_bytes.len();
-
-			// There are two samples per byte
-			//
-			// To calculate the bytes we subtract the block headers from the len
-			//
-			// There is 1 initial sample stored in the block header so we add that in the end
-			//
-			let samples_sent = if adpcm_len >= BLOCK_HEADER_SIZE * BLOCK_PER_PAYLOAD {
-				(adpcm_len - BLOCK_HEADER_SIZE * BLOCK_PER_PAYLOAD) * SAMPLES_PER_BYTE
-					+ BLOCK_PER_PAYLOAD
-			} else {
-				// Zero samples in this block
-				break;
-			};
-
-			// Time to play the sample in seconds
-			let play_length = samples_sent as f32 / sample_rate as f32;
-
-			let msg = Bc {
-				meta: BcMeta {
-					msg_id: MSG_ID_TALK,
-					channel_id: self.channel_id,
-					msg_num,
-					stream_type: 0,
-					response_code: 0,
-					class: 0x6414,
-				},
-				body: BcBody::ModernMsg(ModernMsg {
-					extension: Some(Extension {
-						channel_id: Some(self.channel_id),
-						binary_data: Some(1),
-						..Default::default()
-					}),
-					payload: Some(BcPayloads::Binary(payload)),
+		Ok(Bc {
+			meta: BcMeta {
+				msg_id: MSG_ID_TALK,
+				channel_id: self.channel_id,
+				msg_num,
+				stream_type: 0,
+				response_code: 0,
+				class: 0x6414,
+			},
+			body: BcBody::ModernMsg(ModernMsg {
+				extension: Some(Extension {
+					channel_id: Some(self.channel_id),
+					binary_data: Some(1),
+					..Default::default()
 				}),
-			};
+				payload: Some(BcPayloads::Binary(payload)),
+			}),
+		})
+	}
+}
 
-			let time_sent = std::time::Instant::now();
-			sub.send(msg).await?;
-			let play_length = std::time::Duration::from_secs_f32(play_length);
-			if time_sent > expected_stream_end {
-				expected_stream_end = time_sent + play_length;
-			} else {
-				expected_stream_end += play_length;
+/// Bytes of the ADPCM block header (predictor i16, step index, a reserved byte).
+const BLOCK_HEADER_SIZE: usize = 4;
+
+/// How far ahead of real time [`BcCamera::talk`] keeps the speaker's buffer.
+pub const TALK_LEAD: Duration = Duration::from_millis(250);
+
+/// Extra wait after the expected end of playback, before the talk stop.
+const PLAYOUT_MARGIN: Duration = Duration::from_millis(100);
+
+/// How long [`BcCamera::talk_stream_async`] waits for the device to
+/// acknowledge a block before giving up.
+pub const TALK_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The block size (header included) and sample rate `talk_config` asks for.
+/// Errors before any traffic when it isn't ADPCM, or is unusable.
+fn talk_format(talk_config: &TalkConfig) -> Result<(usize, u16)> {
+	let audio = &talk_config.audio_config;
+	if audio.audio_type != "adpcm" {
+		return Err(Error::UnknownTalkEncoding);
+	}
+	let block_size = usize::from(audio.length_per_encoder / 2);
+	if block_size == 0 || audio.sample_rate == 0 {
+		return Err(Error::Other(
+			"the talk config has no block size or sample rate",
+		));
+	}
+	Ok((block_size + BLOCK_HEADER_SIZE, audio.sample_rate))
+}
+
+/// How long the speaker takes to play blocks of these lengths (header
+/// included). Each block holds two samples per byte after its header; the
+/// header is the predictor, not a played sample (RFC 3551 DVI4). A block too
+/// short for its header plays nothing.
+fn play_time(block_lens: impl IntoIterator<Item = usize>, sample_rate: u16) -> Duration {
+	const SAMPLES_PER_BYTE: usize = 2;
+	if sample_rate == 0 {
+		return Duration::ZERO;
+	}
+	let samples: usize = block_lens
+		.into_iter()
+		.map(|len| len.saturating_sub(BLOCK_HEADER_SIZE) * SAMPLES_PER_BYTE)
+		.sum();
+	Duration::from_secs_f64(samples as f64 / f64::from(sample_rate))
+}
+
+/// Wait until `until`, reading (and dropping) the device's replies meanwhile:
+/// unread, they would fill the subscription and stall the connection.
+async fn drain_until(sub: &mut BcSubscription<'_>, until: Instant) {
+	let until = tokio::time::Instant::from(until);
+	loop {
+		tokio::select! {
+			_ = tokio::time::sleep_until(until) => return,
+			reply = sub.recv() => {
+				if reply.is_err() {
+					// The subscription is gone: nothing left to drain.
+					tokio::time::sleep_until(until).await;
+					return;
+				}
 			}
-			let _ = sub.recv().await?;
 		}
-
-		// Chunks are still being played, while talk_stop will interrupt them. Wait until we expect
-		// the stream to end (+ and extra 100ms) before issuing talk_stop.
-		// `saturating_duration_since`: if scheduling drift pushed `now()`
-		// past `expected_stream_end`, the difference is zero, not a panic.
-		let remaining_stream_duration =
-			expected_stream_end.saturating_duration_since(std::time::Instant::now());
-		tokio::time::sleep(remaining_stream_duration + std::time::Duration::from_secs_f32(0.1))
-			.await;
-
-		self.talk_stop().await?;
-
-		Ok(())
-	}
-}
-
-struct BufferedStream {
-	rx: Receiver<Vec<u8>>,
-	buffer: Vec<u8>,
-	consumed: usize,
-}
-
-impl BufferedStream {
-	pub fn from_rx(rx: Receiver<Vec<u8>>) -> BufferedStream {
-		BufferedStream {
-			rx,
-			buffer: vec![],
-			consumed: 0,
-		}
-	}
-}
-
-impl Read for BufferedStream {
-	fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
-		let buffer = self.fill_buf()?;
-		let amt = std::cmp::min(buf.len(), buffer.len());
-
-		// First check if the amount of bytes we want to read is small:
-		// `copy_from_slice` will generally expand to a call to `memcpy`, and
-		// for a single byte the overhead is significant.
-		if amt == 1 {
-			buf[0] = buffer[0];
-		} else {
-			buf[..amt].copy_from_slice(&buffer[..amt]);
-		}
-
-		self.consume(amt);
-
-		Ok(amt)
-	}
-}
-
-impl BufRead for BufferedStream {
-	fn fill_buf(&mut self) -> IoResult<&[u8]> {
-		const CLEAR_CONSUMED_AT: usize = 1024;
-		// This is a trade off between caching too much dead memory
-		// and calling the drain method too often
-		if self.consumed > CLEAR_CONSUMED_AT {
-			let _ = self.buffer.drain(0..self.consumed).collect::<Vec<u8>>();
-			self.consumed = 0;
-		}
-		while self.buffer.len() <= self.consumed {
-			let data = self
-				.rx
-				.recv()
-				.map_err(|err| IoError::new(ErrorKind::ConnectionReset, err))?;
-			self.buffer.extend(data);
-		}
-
-		Ok(&self.buffer.as_slice()[self.consumed..])
-	}
-
-	fn consume(&mut self, amt: usize) {
-		assert!(self.consumed + amt <= self.buffer.len());
-		self.consumed += amt;
 	}
 }
 
@@ -496,8 +435,6 @@ impl BufRead for BufferedStream {
 mod tests {
 	use super::*;
 	use crate::bc_protocol::connection::mock::{reply_200_empty, reply_err_code, MockConnection};
-	use std::io::Read;
-	use std::time::Duration;
 
 	fn ok_talk_config() -> TalkConfig {
 		TalkConfig {
@@ -801,70 +738,192 @@ mod tests {
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
 
-	// ── BufferedStream (Read / BufRead) ───────────────────────────────
+	// ── pacing ────────────────────────────────────────────────────────
 
 	#[test]
-	fn buffered_stream_reads_contiguous_chunks_across_multiple_recvs() {
-		let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-		tx.send(b"hello ".to_vec()).unwrap();
-		tx.send(b"world".to_vec()).unwrap();
-		drop(tx); // close channel so second fill_buf surfaces a ConnectionReset
-
-		let mut stream = BufferedStream::from_rx(rx);
-		let mut out = vec![0u8; 11];
-		stream.read_exact(&mut out).unwrap();
-		assert_eq!(&out, b"hello world");
-
-		// Next read hits the empty-channel ConnectionReset path.
-		let mut tail = [0u8; 1];
-		let err = stream.read(&mut tail).unwrap_err();
-		assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+	fn play_time_counts_the_samples_of_each_block_sent() {
+		// 516-byte blocks: 512 bytes of samples = 1024 samples = 64 ms at 16 kHz.
+		assert_eq!(play_time([516], 16000), Duration::from_millis(64));
+		assert_eq!(play_time([516; 4], 16000), Duration::from_millis(256));
+		// A short final chunk: 1 full block and one of 2 sample bytes (4 samples).
+		assert_eq!(
+			play_time([516, 6], 16000),
+			Duration::from_secs_f64(1028.0 / 16000.0)
+		);
+		// Blocks too short for their header play nothing, and never underflow.
+		assert_eq!(play_time([4, 3, 0], 16000), Duration::ZERO);
+		assert_eq!(play_time([], 16000), Duration::ZERO);
+		assert_eq!(play_time([516], 0), Duration::ZERO);
 	}
 
 	#[test]
-	fn buffered_stream_single_byte_read_uses_scalar_copy_path() {
-		let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-		tx.send(vec![0xAB, 0xCD]).unwrap();
-		let mut stream = BufferedStream::from_rx(rx);
-		let mut one = [0u8; 1];
-		stream.read_exact(&mut one).unwrap();
-		assert_eq!(one[0], 0xAB);
+	fn talk_format_rejects_unusable_configs() {
+		assert_eq!(talk_format(&ok_talk_config()).unwrap(), (516, 16000));
+		assert!(matches!(
+			talk_format(&bad_talk_config()),
+			Err(Error::UnknownTalkEncoding)
+		));
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.sample_rate = 0;
+		assert!(talk_format(&cfg).is_err());
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 1;
+		assert!(talk_format(&cfg).is_err());
 	}
 
-	#[test]
-	fn buffered_stream_drains_consumed_prefix_past_threshold() {
-		// Feed > CLEAR_CONSUMED_AT (1024) bytes, read them all, then
-		// feed more to trigger the drain branch inside fill_buf.
-		let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-		let big = vec![0xEEu8; 2048];
-		tx.send(big.clone()).unwrap();
-		tx.send(vec![0xFFu8; 32]).unwrap();
+	#[tokio::test]
+	async fn talk_with_a_short_final_chunk_does_not_underflow() {
+		// 10 bytes with 8-byte blocks: one full block, then 2 stray bytes (shorter
+		// than a header) that are dropped. The old pacing subtracted 16 from 10.
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 8;
+
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_TALK)
+			.reply_none()
+			.expect_msg(MSG_ID_TALKRESET)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("two_way_audio", true).await;
+		tokio::time::timeout(Duration::from_secs(2), cam.talk(&[0u8; 10], cfg))
+			.await
+			.expect("no hang")
+			.expect("talk ok");
+	}
+
+	#[tokio::test]
+	async fn talk_with_only_a_partial_header_sends_no_audio() {
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 8;
+
+		// No TALK expected: a second message would be checked against TALKRESET.
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_TALKRESET)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("two_way_audio", true).await;
+		tokio::time::timeout(Duration::from_secs(2), cam.talk(&[0u8; 3], cfg))
+			.await
+			.expect("no hang")
+			.expect("talk ok");
+	}
+
+	/// A TALK reply that also records the ADPCM block data the message carried.
+	fn record_blocks(
+		seen: &std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+	) -> impl FnOnce(&Bc) -> Bc + Send + Sync + 'static {
+		let seen = seen.clone();
+		move |req| {
+			if let BcBody::ModernMsg(ModernMsg {
+				payload: Some(BcPayloads::Binary(data)),
+				..
+			}) = &req.body
+			{
+				let mut buf = bytes::BytesMut::from(data.as_slice());
+				while !buf.is_empty() {
+					match BcMedia::deserialize(&mut buf).expect("our own framing") {
+						BcMedia::Adpcm(a) => seen.lock().unwrap().push(a.data),
+						other => panic!("expected Adpcm, got {other:?}"),
+					}
+				}
+			}
+			reply_200_empty(req)
+		}
+	}
+
+	#[tokio::test]
+	async fn talk_stream_async_cuts_input_into_blocks_and_sends_the_tail() {
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 8; // 8-byte blocks
+
+		let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_TALK)
+			.reply_with(record_blocks(&seen))
+			.expect_msg(MSG_ID_TALK)
+			.reply_with(record_blocks(&seen))
+			.expect_msg(MSG_ID_TALKRESET)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("two_way_audio", true).await;
+
+		// 13 bytes in odd pieces: one 8-byte block, then a 5-byte tail (a header and
+		// one byte of samples).
+		let (tx, rx) = tokio::sync::mpsc::channel(8);
+		for piece in [vec![1u8, 2, 3], vec![4, 5, 6], vec![7, 8, 9, 10], vec![11, 12, 13]] {
+			tx.send(piece).await.unwrap();
+		}
 		drop(tx);
 
-		let mut stream = BufferedStream::from_rx(rx);
-		let mut sink = vec![0u8; 2048];
-		stream.read_exact(&mut sink).unwrap();
-		assert!(sink.iter().all(|&b| b == 0xEE));
-
-		// Triggering fill_buf after consuming >1024 bytes forces the
-		// drain branch that clears `consumed`.
-		let mut tail = vec![0u8; 32];
-		stream.read_exact(&mut tail).unwrap();
-		assert!(tail.iter().all(|&b| b == 0xFF));
+		tokio::time::timeout(Duration::from_secs(2), cam.talk_stream_async(rx, cfg))
+			.await
+			.expect("no hang")
+			.expect("talk ok");
+		assert_eq!(
+			*seen.lock().unwrap(),
+			vec![vec![1u8, 2, 3, 4, 5, 6, 7, 8], vec![9, 10, 11, 12, 13]]
+		);
 	}
 
-	#[test]
-	fn buffered_stream_consume_panics_past_buffer_len() {
-		let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-		tx.send(vec![1u8, 2, 3]).unwrap();
-		let mut stream = BufferedStream::from_rx(rx);
-		// Prime the buffer via fill_buf.
-		let _ = stream.fill_buf().unwrap();
+	#[tokio::test]
+	async fn talk_stream_async_drops_a_header_only_tail() {
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 8;
 
-		let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-			<BufferedStream as BufRead>::consume(&mut stream, 999);
-		}));
-		assert!(panicked.is_err(), "consume past buffer len must panic");
+		let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_TALK)
+			.reply_with(record_blocks(&seen))
+			.expect_msg(MSG_ID_TALKRESET)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("two_way_audio", true).await;
+
+		let (tx, rx) = tokio::sync::mpsc::channel(8);
+		tx.send(vec![0u8; 12]).await.unwrap(); // a block, then 4 bytes: a header alone
+		drop(tx);
+
+		tokio::time::timeout(Duration::from_secs(2), cam.talk_stream_async(rx, cfg))
+			.await
+			.expect("no hang")
+			.expect("talk ok");
+		assert_eq!(seen.lock().unwrap().len(), 1);
+	}
+
+	#[tokio::test]
+	async fn talk_stream_waits_for_input_without_blocking_the_runtime() {
+		// A current-thread runtime: if waiting for input blocked the thread, the
+		// timer below could never fire and this test would hang.
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 8;
+
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("two_way_audio", true).await;
+
+		let (_tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+		let r = tokio::time::timeout(Duration::from_millis(200), cam.talk_stream(rx, cfg)).await;
+		assert!(r.is_err(), "still waiting for input, as it should");
 	}
 
 	/// Each public talk method gates on the `two_way_audio` ability;
