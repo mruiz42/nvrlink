@@ -124,9 +124,12 @@ start.
 - Double-click a tile to watch that camera alone. There, scroll (or pinch) to zoom, drag
   to move around, and **Snapshot** saves the picture to `Pictures/nvrlink`. Double-click
   again or press Esc to go back.
-- **Pan and tilt:** in the single-camera view of a camera that can move, hold an arrow on
-  the picture (or an arrow key) to turn it, and let go to stop. The toolbar has the speed
-  and a **Presets** menu to go to a saved position or save the current one.
+- **Pan and tilt:** select a camera that can move (click it, or watch it alone) and hold
+  an arrow on its picture to turn it; let go to stop. In the single-camera view the arrow
+  keys work too. The toolbar has the speed and a **Presets** menu to go to a saved
+  position or save the current one.
+- **Talk:** select a camera with a speaker and hold the 🎙 button on its picture (or hold
+  **T**) to speak through it; let go to stop.
 - **Save clip ▾** in the toolbar saves the last 30 s, 2 min or 5 min of the selected
   camera.
 

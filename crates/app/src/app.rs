@@ -571,8 +571,9 @@ impl App {
         // Offline screenshots of the found-devices list (fake entries, no network). The
         // remembered devices are left out of the window so no real address shows.
         // Offline screenshots of the talk control: only when every camera is a test clip,
-        // so nothing real can get a fake control. The first clip opens alone, where the
-        // control is drawn.
+        // so nothing real can get a fake control. The first clip is selected (its tile gets
+        // the control); with `NVRLINK_FAKE_TALK_GRID=1` it stays in the grid, else it opens
+        // alone.
         if let Some(held) = crate::talk::fake_mode()
             && !app.channels.is_empty()
             && app
@@ -582,7 +583,11 @@ impl App {
         {
             app.fake_talk = Some(held);
             let first = app.channels[0].key.clone();
-            app.arrangement.focus_on(&first);
+            if std::env::var("NVRLINK_FAKE_TALK_GRID").is_ok_and(|v| v == "1") {
+                app.arrangement.select(&first);
+            } else {
+                app.arrangement.focus_on(&first);
+            }
         }
         if crate::discover::fake_enabled() && app.login.is_none() {
             app.open_add_device(None, None);
@@ -1829,10 +1834,10 @@ impl App {
         });
     }
 
-    /// PTZ follows the live camera shown alone: started when one is shown, stopped (and
-    /// any move stopped) otherwise.
+    /// PTZ follows the selected live camera (blue outline, or shown alone): started when
+    /// one is selected, stopped (and any move stopped) otherwise.
     fn sync_ptz(&mut self) {
-        let want = self.live_alone();
+        let want = self.control_target();
         match (want, &self.ptz) {
             (Some((k, _)), Some(p)) if p.key == k => {}
             (Some((k, o)), _) => {
@@ -1847,24 +1852,26 @@ impl App {
         }
     }
 
-    /// The live camera shown alone, if any.
-    fn live_alone(&self) -> Option<(ChannelKey, LiveOpts)> {
-        (self.arrangement.is_focused() && !self.playback_on)
-            .then(|| self.arrangement.focus.clone())
-            .flatten()
-            .and_then(|k| match &self.channel(&k)?.source {
-                Source::Live(o) => Some((k.clone(), o.clone())),
-                _ => None,
-            })
+    /// The camera PTZ and talk act on: the selected one (clicked last, or shown alone),
+    /// while it's live (not in playback).
+    fn control_target(&self) -> Option<(ChannelKey, LiveOpts)> {
+        if self.playback_on {
+            return None;
+        }
+        let k = self.arrangement.selected()?.to_owned();
+        match &self.channel(&k)?.source {
+            Source::Live(o) => Some((k, o.clone())),
+            _ => None,
+        }
     }
 
-    /// Talk follows the live camera shown alone, like PTZ; leaving it stops any talk.
+    /// Talk follows the selected live camera, like PTZ; selecting another stops any talk.
     fn sync_talk(&mut self) {
         if let Some(held) = self.fake_talk {
-            let alone = (self.arrangement.is_focused() && !self.playback_on)
-                .then(|| self.arrangement.focus.clone())
+            let target = (!self.playback_on)
+                .then(|| self.arrangement.selected().map(str::to_owned))
                 .flatten();
-            match (alone, &self.talk) {
+            match (target, &self.talk) {
                 (Some(k), Some(t)) if t.key == k => {}
                 (Some(k), _) => {
                     self.talk = Some(crate::talk::Talk::fake(self.repaint.clone(), k, held))
@@ -1873,7 +1880,7 @@ impl App {
             }
             return;
         }
-        match (self.live_alone(), &self.talk) {
+        match (self.control_target(), &self.talk) {
             (Some((k, _)), Some(t)) if t.key == k => {}
             (Some((k, o)), _) => {
                 self.talk = Some(crate::talk::Talk::start(
@@ -2392,9 +2399,15 @@ impl App {
                 let res = self.status_of(c).and_then(|s| s.res);
                 let aspect = res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32);
                 self.zoom_input(ui, &resp, fit(rect, aspect));
+            }
+            // PTZ and talk act on the selected camera, in the grid as well as alone. Their
+            // controls sit on its tile when it's big enough; the keys work either way.
+            if key.is_some() && key.as_deref() == self.arrangement.selected() {
+                let room = rect.width() >= CONTROLS_MIN.x && rect.height() >= CONTROLS_MIN.y;
                 if self.ptz_ready() {
-                    // Hold an arrow on the pad, or an arrow key, to move; let go to stop.
-                    let pad = ptz_pad(ui, rect);
+                    // Hold an arrow on the pad, or (shown alone, where ←/→ don't turn the
+                    // page) an arrow key, to move; let go to stop.
+                    let pad = if room { ptz_pad(ui, rect) } else { None };
                     let keys = ui.input(|i| {
                         if !i.focused {
                             return None;
@@ -2409,7 +2422,7 @@ impl App {
                         .find(|(k, _)| i.key_down(*k))
                         .map(|(_, d)| d)
                     });
-                    let dir = pad.or(if self.keys_for_camera(ui.ctx()) {
+                    let dir = pad.or(if focused && self.keys_for_camera(ui.ctx()) {
                         keys
                     } else {
                         None
@@ -2429,7 +2442,7 @@ impl App {
                 {
                     // Hold the mic button, or T, to talk. Nothing goes out while the
                     // window isn't focused or a text field has the keys.
-                    let button = crate::talk::mic_button(ui, rect, t.on_air());
+                    let button = room && crate::talk::mic_button(ui, rect, t.on_air());
                     let (focused, key) = ui.input(|i| (i.focused, i.key_down(egui::Key::T)));
                     t.hold(focused && (button || (key && keys_ok)));
                     if t.on_air() {
@@ -2927,6 +2940,10 @@ fn speaker(painter: &egui::Painter, c: egui::Pos2, scale: f32, on: bool, stroke:
 
 /// Largest rect with the given aspect ratio centred inside `outer`.
 /// The pan/tilt pad in the lower right of the camera shown alone: the arrow held down.
+/// Smallest tile that gets the PTZ pad and the mic button drawn on it (the pad is 90 px
+/// square, 40 px above the bottom edge; the mic sits at the lower left).
+const CONTROLS_MIN: egui::Vec2 = vec2(220.0, 160.0);
+
 fn ptz_pad(ui: &mut egui::Ui, tile: Rect) -> Option<Direction> {
     let cell = 30.0;
     let size = cell * 3.0;
