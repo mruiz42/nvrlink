@@ -134,6 +134,23 @@ impl BcCamera {
 		let (full_block_size, sample_rate) = talk_format(&talk_config)?;
 		self.start_talk(talk_config).await?;
 
+		if let Err(e) = self.send_buffered(adpcm, full_block_size, sample_rate).await {
+			// As in the streaming path: don't leave the speaker reserved.
+			let _ = self.talk_stop().await;
+			return Err(e);
+		}
+		self.talk_stop().await?;
+
+		Ok(())
+	}
+
+	/// Send `adpcm` for [`BcCamera::talk`], paced, and wait for it to play out.
+	async fn send_buffered(
+		&self,
+		adpcm: &[u8],
+		full_block_size: usize,
+		sample_rate: u16,
+	) -> Result<()> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub = connection.subscribe(MSG_ID_TALK, msg_num).await?;
@@ -157,8 +174,6 @@ impl BcCamera {
 
 		// Talk reset drops whatever the speaker still holds: let it play out first.
 		drain_until(&mut sub, start + queued + PLAYOUT_MARGIN).await;
-		self.talk_stop().await?;
-
 		Ok(())
 	}
 
