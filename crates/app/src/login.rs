@@ -358,6 +358,9 @@ pub struct LoginForm {
     finder: Option<Finder>,
     /// Address and port of each device already added, marked in the found list.
     added: Vec<(String, u16)>,
+    /// Another network to scan (empty: this computer's own), and why it was refused.
+    scan_range: String,
+    range_error: Option<String>,
 }
 
 pub enum LoginEvent {
@@ -399,6 +402,8 @@ impl LoginForm {
             compact: false,
             finder: None,
             added: Vec::new(),
+            scan_range: String::new(),
+            range_error: None,
         }
     }
 
@@ -592,9 +597,48 @@ impl LoginForm {
                 )
                 .clicked()
             {
-                f.scan();
+                f.scan(None);
             }
         });
+        // Devices on another network (a camera VLAN, say): the search's broadcast doesn't
+        // get there, but a scan of the typed range does.
+        let mut range_error = None;
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.scan_range)
+                    .hint_text("Other network, e.g. 192.0.2.0/24")
+                    .desired_width(width - 70.0),
+            );
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let go = ui
+                .add_enabled(
+                    !f.scanning() && !self.scan_range.trim().is_empty(),
+                    egui::Button::new("Scan"),
+                )
+                .on_hover_text(
+                    "Try port 9000 on every address of this network (up to a /22). \
+                     Shows addresses only; nothing signs in.",
+                )
+                .clicked();
+            if (go || enter) && !f.scanning() && !self.scan_range.trim().is_empty() {
+                match discover::parse_range(&self.scan_range) {
+                    Ok(hosts) => {
+                        f.scan(Some(hosts));
+                        range_error = Some(None);
+                    }
+                    Err(e) => range_error = Some(Some(e)),
+                }
+            }
+        });
+        // Some(new error, or None when the scan started); an emptied field clears it too.
+        if let Some(e) = range_error {
+            self.range_error = e;
+        } else if self.scan_range.trim().is_empty() {
+            self.range_error = None;
+        }
+        if let Some(e) = &self.range_error {
+            ui.colored_label(Color32::from_rgb(255, 140, 120), e);
+        }
         if let Some(p) = f.problem() {
             ui.colored_label(Color32::from_rgb(255, 140, 120), p);
         }
