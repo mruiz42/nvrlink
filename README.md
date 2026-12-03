@@ -121,9 +121,9 @@ start.
 - Drop a tile on the sidebar, or right-click it, to remove it from the grid.
 - Right-click a tile to pin it to HD or SD.
 - **←** / **→** change page.
-- Click a tile to select it. **🔈** in the toolbar turns sound on for the selected camera,
+- Click a tile, or a camera in the sidebar, to select it. **🔈** in the toolbar turns sound on for the selected camera,
   with a volume slider next to it.
-- Double-click a tile to watch that camera alone. There, scroll (or pinch) to zoom, drag
+- Double-click a tile (or a camera in the sidebar) to watch that camera alone. There, scroll (or pinch) to zoom, drag
   to move around, and **Snapshot** saves the picture to `Pictures/nvrlink`. Double-click
   again or press Esc to go back.
 - **Pan and tilt:** select a camera that can move (click it, or watch it alone) and hold

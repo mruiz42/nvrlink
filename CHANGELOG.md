@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Sidebar
+- **Click a camera** in the sidebar to select it, as on its tile: the grid turns to its
+  page, and in single-camera playback it switches playback to that camera.
+- **Double-click** watches it alone (putting it back on the grid first if it was taken off).
+- The selected camera is marked in the sidebar too. Dragging onto a tile works as before.
+- Click anywhere on a group's header to fold it.
+
 ## 0.5.1 (2026-12-03)
 
 Talk through a camera, find devices on the network, and quicker stops.
