@@ -10,6 +10,7 @@ mod discover;
 mod fake;
 mod fetch;
 mod groups;
+mod labels;
 mod layout;
 mod logfile;
 mod login;

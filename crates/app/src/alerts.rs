@@ -24,6 +24,20 @@ use crate::pipeline::{self, LiveOpts, Repaint};
 use crate::playback::Kind;
 use crate::settings;
 
+/// Who labelled a detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+// Nvrlink and Both are produced by the label merger, wired in slice 9.
+#[allow(dead_code)]
+pub enum Origin {
+    /// The recorder / camera (pushes and event search).
+    #[default]
+    Camera,
+    /// nvrlink's own detector.
+    Nvrlink,
+    /// The camera's label, confirmed by nvrlink's detector.
+    Both,
+}
+
 /// A kind of detection starting or ending on a channel, at device-local seconds `at`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edge {
@@ -31,6 +45,7 @@ pub struct Edge {
     pub kind: Kind,
     pub active: bool,
     pub at: i64,
+    pub origin: Origin,
 }
 
 /// Whether a channel has the recorder's own people / vehicle / animal detection, from the
@@ -100,6 +115,7 @@ impl Tracker {
                         kind: k,
                         active: is,
                         at,
+                        origin: Origin::Camera,
                     });
                     if is {
                         self.active.insert((u.channel, k));
@@ -133,6 +149,8 @@ pub struct Alert {
     /// `None` while still going on.
     pub end: Option<i64>,
     pub seen: bool,
+    /// Who labelled it (the alert list tags nvrlink's).
+    pub origin: Origin,
 }
 
 const MAX_ALERTS: usize = 500;
@@ -218,6 +236,7 @@ impl Alerts {
             start: e.at,
             end: None,
             seen: false,
+            origin: e.origin,
         };
         self.list.insert(0, alert.clone());
         self.list.truncate(MAX_ALERTS);
@@ -466,6 +485,7 @@ impl Task {
                     kind,
                     active: false,
                     at: now,
+                    origin: Origin::Camera,
                 })
                 .collect();
             if !self.send(ends) {
@@ -554,7 +574,7 @@ impl Task {
                                 if ch != e.channel {
                                     return true;
                                 }
-                                extra.push(Edge { channel: ch, kind, active: false, at: now });
+                                extra.push(Edge { channel: ch, kind, active: false, at: now, origin: Origin::Camera });
                                 false
                             });
                         }
@@ -596,12 +616,12 @@ impl Task {
                             if state.open.contains(&(ch, kind)) {
                                 continue; // already known (from a push or earlier)
                             }
-                            edges.push(Edge { channel: ch, kind, active: true, at: start });
+                            edges.push(Edge { channel: ch, kind, active: true, at: start, origin: Origin::Camera });
                             // With the motion over, nothing would end it later.
                             let end = end.or((!motion_on).then_some(now));
                             match end {
                                 Some(end) => {
-                                    edges.push(Edge { channel: ch, kind, active: false, at: end })
+                                    edges.push(Edge { channel: ch, kind, active: false, at: end, origin: Origin::Camera })
                                 }
                                 None => {
                                     classified.insert((ch, kind));
@@ -686,12 +706,14 @@ impl Task {
                             kind,
                             active: true,
                             at: start,
+                            origin: Origin::Camera,
                         });
                         edges.push(Edge {
                             channel: ch,
                             kind,
                             active: false,
                             at: end,
+                            origin: Origin::Camera,
                         });
                     }
                 }
@@ -802,7 +824,8 @@ mod tests {
                 channel: 0,
                 kind: Kind::Person,
                 active: false,
-                at: 20
+                at: 20,
+                origin: Origin::Camera
             }]
         );
         assert!(t.motion_only(0));
@@ -814,6 +837,7 @@ mod tests {
             kind,
             active,
             at,
+            origin: Origin::Camera,
         }
     }
 
