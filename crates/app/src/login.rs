@@ -172,8 +172,16 @@ fn same_entry(a: &Remembered, b: &Remembered) -> bool {
 /// Put `r` first in the device list, replacing the same device (keeping its name if `r`
 /// has none). Keychain entries nothing points at any more are deleted through `forget`:
 /// the replaced device's when `r` signs in as another user, and those of devices pushed
-/// off the end of the list.
-pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered, forget: &mut Forget) {
+/// off the end of the list. A device still signed in (`in_use`) is never pushed off: the
+/// oldest one that isn't goes instead, and with all of them signed in the list grows past
+/// [`MAX_DEVICES`] until one signs out. (Pushed off while signed in, its saved password
+/// would have nothing left to delete it on sign-out or expiry.)
+pub fn upsert(
+    devices: &mut Vec<Remembered>,
+    mut r: Remembered,
+    in_use: impl Fn(&Remembered) -> bool,
+    forget: &mut Forget,
+) {
     if let Some(i) = devices.iter().position(|d| d.same_device(&r)) {
         let old = devices.remove(i);
         if old.user != r.user {
@@ -187,8 +195,16 @@ pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered, forget: &mut For
         }
     }
     devices.insert(0, r);
-    for dropped in devices.drain(MAX_DEVICES.min(devices.len())..) {
-        forget(&dropped);
+    while devices.len() > MAX_DEVICES {
+        // The oldest device not signed in; never the one just added (index 0).
+        let Some(i) = (1..devices.len()).rev().find(|&i| !in_use(&devices[i])) else {
+            log::info!(
+                "{} devices remembered, all signed in: the list stays over {MAX_DEVICES}",
+                devices.len()
+            );
+            break;
+        };
+        forget(&devices.remove(i));
     }
 }
 
@@ -340,10 +356,14 @@ pub struct LoginForm {
     devices: Vec<Remembered>,
     /// Shown in a window over the app (adding a device), not as the whole screen.
     compact: bool,
-    /// Devices found on the network (the Add device window only; started on first draw).
+    /// Devices found on the network (the Add device window, or the first-run screen;
+    /// started on first draw).
     finder: Option<Finder>,
-    /// Addresses of devices already added, marked in the found list.
-    added: Vec<String>,
+    /// Address and port of each device already added, marked in the found list.
+    added: Vec<(String, u16)>,
+    /// Another network to scan (empty: this computer's own), and why it was refused.
+    scan_range: String,
+    range_error: Option<String>,
 }
 
 pub enum LoginEvent {
@@ -385,6 +405,8 @@ impl LoginForm {
             compact: false,
             finder: None,
             added: Vec::new(),
+            scan_range: String::new(),
+            range_error: None,
         }
     }
 
@@ -402,7 +424,7 @@ impl LoginForm {
 
     /// Devices already added (any of `known`), marked in the "On this network" list.
     pub fn with_added(mut self, known: &[Remembered]) -> Self {
-        self.added = known.iter().map(|k| k.host.clone()).collect();
+        self.added = known.iter().map(|k| (k.host.clone(), k.port)).collect();
         self
     }
 
@@ -538,22 +560,29 @@ impl LoginForm {
             .id_salt("found-devices")
             .max_height(150.0)
             .show(ui, |ui| {
-                for d in f.found() {
-                    let host = d.host.to_string();
-                    let text = if self.added.contains(&host) {
-                        format!("{} · added", d.label())
-                    } else {
-                        d.label()
-                    };
-                    let current = self.host.trim() == host;
-                    if ui
-                        .add_sized([width, 22.0], egui::Button::selectable(current, text))
-                        .on_hover_text("Fill in this address; you still enter the password")
-                        .clicked()
-                    {
-                        clicked = Some(d.clone());
+                // Left-aligned like the heading (the screen's layout centers).
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    for d in f.found() {
+                        let host = d.host.to_string();
+                        let text = if self.added.contains(&(host.clone(), d.port)) {
+                            format!("{} · added", d.label())
+                        } else {
+                            d.label()
+                        };
+                        let current = self.host.trim() == host
+                            && self.port.trim().parse::<u16>().ok() == Some(d.port);
+                        if ui
+                            .add(
+                                egui::Button::selectable(current, text)
+                                    .min_size(egui::vec2(width, 22.0)),
+                            )
+                            .on_hover_text("Fill in this address; you still enter the password")
+                            .clicked()
+                        {
+                            clicked = Some(d.clone());
+                        }
                     }
-                }
+                });
             });
         ui.horizontal(|ui| {
             if ui
@@ -571,9 +600,48 @@ impl LoginForm {
                 )
                 .clicked()
             {
-                f.scan();
+                f.scan(None);
             }
         });
+        // Devices on another network (a camera VLAN, say): the search's broadcast doesn't
+        // get there, but a scan of the typed range does.
+        let mut range_error = None;
+        ui.horizontal(|ui| {
+            let field = ui.add(
+                egui::TextEdit::singleline(&mut self.scan_range)
+                    .hint_text("Other network, e.g. 192.0.2.0/24")
+                    .desired_width(width - 70.0),
+            );
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let go = ui
+                .add_enabled(
+                    !f.scanning() && !self.scan_range.trim().is_empty(),
+                    egui::Button::new("Scan"),
+                )
+                .on_hover_text(
+                    "Try port 9000 on every address of this network (up to a /22). \
+                     Shows addresses only; nothing signs in.",
+                )
+                .clicked();
+            if (go || enter) && !f.scanning() && !self.scan_range.trim().is_empty() {
+                match discover::parse_range(&self.scan_range) {
+                    Ok(hosts) => {
+                        f.scan(Some(hosts));
+                        range_error = Some(None);
+                    }
+                    Err(e) => range_error = Some(Some(e)),
+                }
+            }
+        });
+        // Some(new error, or None when the scan started); an emptied field clears it too.
+        if let Some(e) = range_error {
+            self.range_error = e;
+        } else if self.scan_range.trim().is_empty() {
+            self.range_error = None;
+        }
+        if let Some(e) = &self.range_error {
+            ui.colored_label(Color32::from_rgb(255, 140, 120), e);
+        }
         if let Some(p) = f.problem() {
             ui.colored_label(Color32::from_rgb(255, 140, 120), p);
         }
@@ -587,7 +655,11 @@ impl LoginForm {
         self.notice = None;
         self.host = d.host.to_string();
         self.port = d.port.to_string();
-        if let Some(k) = self.devices.iter().find(|k| k.host == self.host) {
+        if let Some(k) = self
+            .devices
+            .iter()
+            .find(|k| k.host == self.host && k.port == d.port)
+        {
             self.user = k.user.clone();
             self.channels = k.channels.clone();
         }
@@ -604,7 +676,10 @@ impl LoginForm {
         repaint: &pipeline::Repaint,
     ) -> Option<LoginEvent> {
         let mut event = None;
-        if self.compact && self.finder.is_none() {
+        // Search the network in the Add device window, and on the full-screen form at
+        // first run (nothing remembered to pick from instead).
+        let first_run = !self.auto && self.devices.is_empty() && self.saved.host.is_empty();
+        if (self.compact || first_run) && self.finder.is_none() {
             self.finder = Some(Finder::start(rt, repaint.clone()));
         }
         if let Some(f) = &mut self.finder {
@@ -897,6 +972,35 @@ mod tests {
     const DAY: u64 = 24 * 60 * 60;
 
     #[test]
+    fn a_found_device_matches_an_added_one_by_address_and_port() {
+        let opts = ConnectOpts {
+            stream: StreamKind::Sub,
+            allow_weak: false,
+        };
+        let mut other_port = dev("192.0.2.10", "viewer", false, 1);
+        other_port.port = 8000;
+        let mut f = LoginForm::new(Remembered::default(), opts)
+            .with_devices(vec![other_port, dev("192.0.2.11", "admin", false, 1)])
+            .with_added(&[dev("192.0.2.11", "admin", false, 1)]);
+        let found = |last, port| discover::Found {
+            host: std::net::Ipv4Addr::new(192, 0, 2, last),
+            port,
+            name: String::new(),
+            kind: discover::Kind::Unknown,
+            searched: false,
+        };
+        f.fill_found(&found(10, 9000));
+        assert_ne!(
+            f.user, "viewer",
+            "same address, another port: another device"
+        );
+        f.fill_found(&found(11, 9000));
+        assert_eq!(f.user, "admin");
+        assert!(f.added.contains(&("192.0.2.11".to_owned(), 9000)));
+        assert!(!f.added.contains(&("192.0.2.11".to_owned(), 8000)));
+    }
+
+    #[test]
     fn every_expired_device_loses_its_saved_password() {
         let now = 100 * DAY;
         let mut devs = vec![
@@ -1019,6 +1123,7 @@ mod tests {
         upsert(
             &mut devs,
             dev("192.0.2.10", "viewer", true, 2),
+            |_| false,
             &mut recorder(&mut deleted),
         );
         assert_eq!(deleted, ["admin@192.0.2.10:9000"]);
@@ -1035,12 +1140,49 @@ mod tests {
         upsert(
             &mut devs,
             dev("192.0.2.100", "admin", true, 2),
+            |_| false,
             &mut recorder(&mut deleted),
         );
         assert_eq!(devs.len(), MAX_DEVICES);
         assert_eq!(devs[0].host, "192.0.2.100");
         let oldest = format!("admin@192.0.2.{}:9000", 10 + MAX_DEVICES - 1);
         assert_eq!(deleted, [oldest]);
+    }
+
+    #[test]
+    fn upsert_keeps_a_signed_in_device_and_drops_the_oldest_signed_out_one() {
+        let mut devs: Vec<Remembered> = (0..MAX_DEVICES)
+            .map(|i| dev(&format!("192.0.2.{}", 10 + i), "admin", true, 1))
+            .collect();
+        let oldest = devs[MAX_DEVICES - 1].clone();
+        let next = devs[MAX_DEVICES - 2].clone();
+        let mut deleted = Vec::new();
+        upsert(
+            &mut devs,
+            dev("192.0.2.100", "admin", true, 2),
+            |d| d.same_device(&oldest),
+            &mut recorder(&mut deleted),
+        );
+        assert_eq!(devs.len(), MAX_DEVICES);
+        // Still listed, so sign-out and expiry find its saved password.
+        assert!(devs.iter().any(|d| d.same_device(&oldest)));
+        assert_eq!(deleted, [format!("admin@{}:9000", next.host)]);
+    }
+
+    #[test]
+    fn upsert_grows_past_the_cap_when_every_device_is_signed_in() {
+        let mut devs: Vec<Remembered> = (0..MAX_DEVICES)
+            .map(|i| dev(&format!("192.0.2.{}", 10 + i), "admin", true, 1))
+            .collect();
+        let mut deleted = Vec::new();
+        upsert(
+            &mut devs,
+            dev("192.0.2.100", "admin", true, 2),
+            |_| true,
+            &mut recorder(&mut deleted),
+        );
+        assert_eq!(devs.len(), MAX_DEVICES + 1);
+        assert!(deleted.is_empty(), "{deleted:?}");
     }
 
     #[test]
@@ -1057,6 +1199,7 @@ mod tests {
         upsert(
             &mut devs,
             dev("192.0.2.11", "admin", true, 2),
+            |_| false,
             &mut recorder(&mut deleted),
         );
         assert_eq!(devs.len(), 2);
@@ -1073,6 +1216,7 @@ mod tests {
                 channel_count: 4,
                 ..dev("192.0.2.11", "admin", true, 3)
             },
+            |_| false,
             &mut recorder(&mut deleted),
         );
         assert_eq!((devs[0].label.as_str(), devs[0].channel_count), ("NVR", 4));

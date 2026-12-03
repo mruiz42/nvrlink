@@ -1,8 +1,9 @@
-//! Hold to talk: the computer's microphone through the speaker of the camera shown alone.
+//! Hold to talk: the computer's microphone through the speaker of the selected camera
+//! (clicked, or shown alone), in any layout.
 //!
-//! Offered when the camera reports two-way audio (the `two_way_audio_rw` ability for its
-//! channel, or one without a channel as single cameras send) and answers the talk ability
-//! query. Sound goes out only while the mic button or the T key is held: letting go,
+//! Offered when the camera answers the talk ability query with a config we can send. The
+//! ability info only rules a camera out when it lists two-way audio as read-only for this
+//! login; some cameras with a speaker (the E1 Pro) don't list it at all. Sound goes out only while the mic button or the T key is held: letting go,
 //! the window losing focus, leaving the view or an error all stop it ([`Hold`]).
 //!
 //! While held, a thread captures the default input with cpal (through rodio's re-export),
@@ -10,6 +11,15 @@
 //! blocks ([`Blocks`]). A tokio task streams the blocks with
 //! [`bc::bc_protocol::BcCamera::talk_stream_async`], which stops the talk once the
 //! speaker has played what it got. A busy speaker (422) is taken over.
+//!
+//! On release, what was already queued (at most about 2 s) may finish playing, but only
+//! if the camera had accepted the talk before the release; let go earlier, nothing is
+//! sent at all. The connection gets [`CONNECT_TIMEOUT`].
+//!
+//! `NVRLINK_FAKE_TALK=1` (with `--file` only) shows the mic button on the first test clip,
+//! opened alone (selected in the grid with `NVRLINK_FAKE_TALK_GRID=1`), with no microphone
+//! or network behind it; `NVRLINK_FAKE_TALK=on-air`
+//! shows it held. For offline screenshots.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
@@ -35,6 +45,16 @@ const ON_AIR: Color32 = Color32::from_rgb(235, 60, 50);
 /// slow link costs words, not a growing delay.
 const QUEUED_BLOCKS: usize = 32;
 
+/// How long a talk waits for the connection before giving up: past this the user has
+/// usually let go, and words spoken then must not come out of the camera later.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The first and the longest wait before asking a camera again whether it talks.
+const ASK_RETRY_FIRST: Duration = Duration::from_secs(2);
+const ASK_RETRY_MAX: Duration = Duration::from_secs(30);
+/// How long the talk ability query may take. A camera that doesn't talk may never answer.
+const ASK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Microphone buffers queued between the audio callback and the encoder thread.
 const QUEUED_BUFFERS: usize = 64;
 
@@ -52,6 +72,8 @@ struct Shared {
     error: Option<String>,
     /// The session (by number) that failed: the hold ends until released.
     failed: Option<u64>,
+    /// The latest session started: errors of older ones are only logged.
+    current: u64,
     /// The microphone gave only silence so far (no permission, or muted).
     quiet_mic: bool,
 }
@@ -59,6 +81,10 @@ struct Shared {
 impl Shared {
     fn fail(&mut self, session: u64, error: String) {
         log::warn!("talk: {error}");
+        // An earlier talk ending badly (its playout, say) mustn't show during this one.
+        if session != self.current {
+            return;
+        }
         self.error = Some(error);
         self.failed = Some(session);
     }
@@ -80,16 +106,44 @@ impl Drop for Session {
 /// Talk to one camera.
 pub struct Talk {
     pub key: ChannelKey,
-    rt: tokio::runtime::Handle,
     repaint: Repaint,
-    opts: LiveOpts,
     shared: Arc<Mutex<Shared>>,
     hold: Hold,
     session: Option<Session>,
     sessions: u64,
-    /// One talk at a time on this camera: a new one waits for the last one's playout
-    /// and stop, so it doesn't cut it off with its own reset.
-    turn: Arc<tokio::sync::Mutex<()>>,
+    link: Link,
+}
+
+/// Where the sound goes.
+enum Link {
+    Camera {
+        rt: tokio::runtime::Handle,
+        opts: LiveOpts,
+        /// One talk at a time on this camera: a new one waits for the last one's
+        /// playout and stop, so it doesn't cut it off with its own reset.
+        turn: Arc<tokio::sync::Mutex<()>>,
+        /// The talk ability query (retried until it answers); stopped with the view.
+        asking: tokio::task::AbortHandle,
+    },
+    /// `NVRLINK_FAKE_TALK` on a test clip: the control and the on-air state only, with
+    /// no microphone and no network. `held`: on air as if held (for screenshots).
+    Fake { held: bool },
+}
+
+/// The env switch for offline screenshots of the talk control (with `--file` only):
+/// `1` shows the mic button on the selected clip, `on-air` also shows it held.
+pub const FAKE_ENV: &str = "NVRLINK_FAKE_TALK";
+
+/// [`FAKE_ENV`]: None when off, else whether the control shows as held.
+pub fn fake_mode() -> Option<bool> {
+    match std::env::var(FAKE_ENV).ok()?.as_str() {
+        "1" => Some(false),
+        "on-air" => Some(true),
+        other => {
+            log::warn!("{FAKE_ENV}={other} isn't 1 or on-air; ignored");
+            None
+        }
+    }
 }
 
 impl Talk {
@@ -104,13 +158,31 @@ impl Talk {
         let st = shared.clone();
         let o = opts.clone();
         let rp = repaint.clone();
-        rt.spawn(async move {
-            let config = match ask(&o).await {
-                Ok(c) => c,
-                Err(e) => {
-                    log::debug!("talk on {}: {e:#}", o.channel);
-                    None
+        // A failed query (the connection signing in again, a timeout) says nothing about
+        // the camera: ask again, less often each time, until it answers.
+        let asking = rt.spawn(async move {
+            let mut wait = ASK_RETRY_FIRST;
+            let config = loop {
+                match ask(&o).await {
+                    Ok(c) => {
+                        log::info!(
+                            "talk on channel {}: {}",
+                            o.channel,
+                            if c.is_some() {
+                                "offered"
+                            } else {
+                                "not offered (the camera doesn't talk)"
+                            }
+                        );
+                        break c;
+                    }
+                    Err(e) => log::info!(
+                        "talk on channel {}: couldn't ask ({e:#}); asking again in {wait:?}",
+                        o.channel
+                    ),
                 }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(ASK_RETRY_MAX);
             };
             let mut s = st.lock().unwrap();
             s.available = Some(config.is_some());
@@ -120,14 +192,35 @@ impl Talk {
         });
         Self {
             key,
-            rt: rt.clone(),
             repaint,
-            opts,
             shared,
             hold: Hold::default(),
             session: None,
             sessions: 0,
-            turn: Arc::default(),
+            link: Link::Camera {
+                rt: rt.clone(),
+                opts,
+                turn: Arc::default(),
+                asking: asking.abort_handle(),
+            },
+        }
+    }
+
+    /// [`FAKE_ENV`]: a talk control for a test clip that sends nothing anywhere. `held`:
+    /// shown on air from the start.
+    pub fn fake(repaint: Repaint, key: ChannelKey, held: bool) -> Self {
+        let shared = Shared {
+            available: Some(true),
+            ..Default::default()
+        };
+        Self {
+            key,
+            repaint,
+            shared: Arc::new(Mutex::new(shared)),
+            hold: Hold::default(),
+            session: None,
+            sessions: 0,
+            link: Link::Fake { held },
         }
     }
 
@@ -143,6 +236,7 @@ impl Talk {
 
     /// Call every frame the control is drawn, with whether it is held now.
     pub fn hold(&mut self, held: bool) {
+        let held = held || matches!(self.link, Link::Fake { held: true });
         let failed = self.shared.lock().unwrap().failed.take();
         if let Some(id) = failed
             && self.session.as_ref().is_some_and(|s| s.id == id)
@@ -184,10 +278,17 @@ impl Talk {
     /// Start a talk: the microphone thread, then the stream to the camera once the
     /// microphone runs.
     fn begin(&mut self) {
+        let Link::Camera { rt, opts, turn, .. } = &self.link else {
+            // Fake: on air with nothing behind it.
+            return;
+        };
+        self.sessions += 1;
+        let id = self.sessions;
         let config = {
             let mut s = self.shared.lock().unwrap();
             s.error = None;
             s.quiet_mic = false;
+            s.current = id;
             s.config.clone()
         };
         let Some(config) = config else {
@@ -195,8 +296,6 @@ impl Talk {
             self.hold.fail();
             return;
         };
-        self.sessions += 1;
-        let id = self.sessions;
         let stop = Arc::new(AtomicBool::new(false));
         let (block_tx, block_rx) = mpsc::channel(QUEUED_BLOCKS);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -220,16 +319,17 @@ impl Talk {
             self.hold.fail();
             return;
         }
-        let (opts, shared, repaint, turn) = (
-            self.opts.clone(),
+        let (opts, shared, repaint, turn, released) = (
+            opts.clone(),
             self.shared.clone(),
             self.repaint.clone(),
-            self.turn.clone(),
+            turn.clone(),
+            stop.clone(),
         );
-        self.rt.spawn(async move {
+        rt.spawn(async move {
             let _turn = turn.lock_owned().await;
             let r = match ready_rx.await {
-                Ok(Ok(())) => stream(&opts, block_rx, config).await,
+                Ok(Ok(())) => stream(&opts, block_rx, config, released).await,
                 Ok(Err(e)) => Err(anyhow::anyhow!(e)),
                 // The microphone thread ended before starting (the talk was let go).
                 Err(_) => Ok(()),
@@ -247,34 +347,98 @@ impl Drop for Talk {
     fn drop(&mut self) {
         // Leaving the view: never leave the microphone on.
         self.session = None;
+        if let Link::Camera { asking, .. } = &self.link {
+            asking.abort();
+        }
     }
 }
 
 /// Send the blocks to the camera; ends once it has played them and stopped.
+///
+/// `released` is set when the control is let go. Audio goes out only if the talk had
+/// started (the camera accepted the talk config) before that; then what is already
+/// queued (at most [`QUEUED_BLOCKS`]) may finish playing. Let go earlier, while
+/// waiting for the last talk, the connection or the camera, nothing is sent.
 async fn stream(
     opts: &LiveOpts,
     blocks: mpsc::Receiver<Vec<u8>>,
     config: TalkConfig,
+    released: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let cam = pipeline::connect(opts).await?;
-    cam.talk_stream_async(blocks, config).await?;
+    let held = move || !released.load(Ordering::Relaxed);
+    if !held() {
+        return Ok(());
+    }
+    let cam = match tokio::time::timeout(CONNECT_TIMEOUT, pipeline::connect(opts)).await {
+        Ok(cam) => cam?,
+        Err(_) => anyhow::bail!(
+            "no connection to the camera within {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ),
+    };
+    if !held() {
+        return Ok(());
+    }
+    cam.talk_stream_async_if(blocks, config, held).await?;
     Ok(())
 }
 
 /// Whether the camera behind `opts` talks: the talk config to use, or None.
 async fn ask(opts: &LiveOpts) -> anyhow::Result<Option<TalkConfig>> {
     let cam = pipeline::connect(opts).await?;
-    if !talks(&cam.get_abilityinfo().await?, opts.channel) {
-        return Ok(None);
+    let listed = match talk_listing(&cam.get_abilityinfo().await?, opts.channel) {
+        Listing::ReadOnly => {
+            log::info!("talk: this login may not talk (two_way_audio is read-only)");
+            return Ok(None);
+        }
+        Listing::ReadWrite => true,
+        Listing::Absent => false,
+    };
+    let reply = match tokio::time::timeout(ASK_TIMEOUT, cam.talk_ability()).await {
+        Ok(reply) => reply,
+        // Silent, and the ability info doesn't say it talks: it doesn't.
+        Err(_) if !listed => {
+            log::info!(
+                "talk: no answer to the talk query in {} s; taken as no talk",
+                ASK_TIMEOUT.as_secs()
+            );
+            return Ok(None);
+        }
+        // It says it talks: a slow moment, ask again.
+        Err(_) => anyhow::bail!("no answer to the talk query in {} s", ASK_TIMEOUT.as_secs()),
+    };
+    match reply {
+        Ok(ability) => {
+            let config = talk_config(&ability, opts.channel);
+            if config.is_none() {
+                log::info!("talk: the camera's talk format isn't one we can send: {ability:?}");
+            }
+            Ok(config)
+        }
+        // The camera said no: it doesn't talk (not a failure to retry).
+        Err(e @ bc::bc_protocol::Error::MissingAbility { .. }) => {
+            log::info!("talk: {e}");
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
     }
-    let ability = cam.talk_ability().await?;
-    Ok(talk_config(&ability, opts.channel))
 }
 
-/// Whether the ability info lets this login talk on `channel`: an entry for that channel
-/// (or one without a channel, as single cameras send) lists `two_way_audio_rw`.
-fn talks(info: &AbilityInfo, channel: u8) -> bool {
-    [
+/// What the ability info says about two-way audio on a channel.
+#[derive(Debug, PartialEq, Eq)]
+enum Listing {
+    /// `two_way_audio_rw`: this login may talk.
+    ReadWrite,
+    /// Only `two_way_audio_ro`: this login may not talk (don't ask).
+    ReadOnly,
+    /// Not listed: ask the camera, since some with a speaker (the E1 Pro, firmware v3.1)
+    /// leave it out.
+    Absent,
+}
+
+/// Two-way audio for `channel` in the ability info.
+fn talk_listing(info: &AbilityInfo, channel: u8) -> Listing {
+    let values: Vec<&str> = [
         &info.system,
         &info.network,
         &info.alarm,
@@ -289,12 +453,18 @@ fn talks(info: &AbilityInfo, channel: u8) -> bool {
     .into_iter()
     .flatten()
     .flat_map(|t| &t.sub_module)
-    .any(|m| {
-        m.channel_id.is_none_or(|c| c == channel)
-            && m.ability_value
-                .split(',')
-                .any(|a| a.trim() == "two_way_audio_rw")
-    })
+    // An entry for that channel, or one without a channel as single cameras send.
+    .filter(|m| m.channel_id.is_none_or(|c| c == channel))
+    .flat_map(|m| m.ability_value.split(','))
+    .map(str::trim)
+    .collect();
+    if values.contains(&"two_way_audio_rw") {
+        Listing::ReadWrite
+    } else if values.contains(&"two_way_audio_ro") {
+        Listing::ReadOnly
+    } else {
+        Listing::Absent
+    }
 }
 
 /// The talk config to send: the first of each list the device offers (as neolink does),
@@ -619,7 +789,7 @@ impl Hold {
     }
 }
 
-/// The mic button on the picture of the camera shown alone (lower left): whether it is
+/// The mic button on the picture of the selected camera (lower left): whether it is
 /// held down now.
 pub fn mic_button(ui: &mut egui::Ui, tile: Rect, on_air: bool) -> bool {
     let size = 44.0;
@@ -740,6 +910,68 @@ mod tests {
     }
 
     #[test]
+    fn a_talk_let_go_before_it_started_sends_nothing() {
+        // The guard is signed out, so any attempt to connect would fail: a quiet Ok means
+        // the talk gave up before touching the network, and the queued audio is dropped.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let guard = pipeline::LoginGuard::new(false);
+        rt.block_on(guard.disconnect());
+        let opts = LiveOpts {
+            host: std::net::Ipv4Addr::new(192, 0, 2, 1).into(),
+            port: 9000,
+            user: "admin".into(),
+            password: Arc::new(String::new()),
+            channel: 0,
+            stream: bc::bc_protocol::StreamKind::Sub,
+            guard,
+        };
+        let (tx, rx) = mpsc::channel(QUEUED_BLOCKS);
+        tx.try_send(vec![0u8; 8]).unwrap();
+        let released = Arc::new(AtomicBool::new(true));
+        let config = talk_config(&ability("adpcm"), 0).unwrap();
+        rt.block_on(stream(&opts, rx, config, released))
+            .expect("nothing tried");
+        assert!(tx.is_closed(), "the queued audio was dropped");
+        // Still held: it does try (and fails here, signed out).
+        let (_tx, rx) = mpsc::channel(QUEUED_BLOCKS);
+        let config = talk_config(&ability("adpcm"), 0).unwrap();
+        let held = Arc::new(AtomicBool::new(false));
+        assert!(rt.block_on(stream(&opts, rx, config, held)).is_err());
+    }
+
+    #[test]
+    fn an_old_talks_error_does_not_show_during_a_new_one() {
+        let mut s = Shared {
+            current: 2,
+            ..Default::default()
+        };
+        s.fail(1, "old".into());
+        assert_eq!((s.error.as_deref(), s.failed), (None, None));
+        s.fail(2, "now".into());
+        assert_eq!((s.error.as_deref(), s.failed), (Some("now"), Some(2)));
+    }
+
+    #[test]
+    fn a_fake_talk_goes_on_air_with_nothing_behind_it() {
+        let repaint: Repaint = Arc::new(|| {});
+        let mut t = Talk::fake(repaint.clone(), "file:a".into(), false);
+        assert!(t.available());
+        assert!(!t.on_air());
+        t.hold(true);
+        assert!(t.on_air());
+        assert!(t.session.is_none(), "no microphone, no network");
+        t.hold(false);
+        assert!(!t.on_air());
+        // `on-air`: shown held without anything held.
+        let mut t = Talk::fake(repaint, "file:a".into(), true);
+        t.hold(false);
+        assert!(t.on_air());
+    }
+
+    #[test]
     fn downmix_averages_the_channels() {
         assert_eq!(downmix(&[0.5f32, -0.5, 1.0, 0.0], 2), vec![0.0, 0.5]);
         assert_eq!(downmix(&[i16::MAX, i16::MAX], 1).len(), 2);
@@ -837,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn talks_reads_the_ability_for_the_channel() {
+    fn talk_listing_reads_the_ability_for_the_channel() {
         let token = |channel: Option<u8>, value: &str| AbilityInfoToken {
             sub_module: vec![AbilityInfoSubModule {
                 channel_id: channel,
@@ -845,13 +1077,26 @@ mod tests {
             }],
         };
         let mut info = AbilityInfo::default();
-        assert!(!talks(&info, 0));
+        assert_eq!(talk_listing(&info, 0), Listing::Absent, "the E1 Pro: ask");
         info.video = Some(token(Some(1), "osd_rw, two_way_audio_rw"));
-        assert!(talks(&info, 1));
-        assert!(!talks(&info, 0));
+        assert_eq!(talk_listing(&info, 1), Listing::ReadWrite);
+        assert_eq!(
+            talk_listing(&info, 0),
+            Listing::Absent,
+            "another channel's entry says nothing about 0"
+        );
         info.video = Some(token(Some(0), "two_way_audio_ro"));
-        assert!(!talks(&info, 0), "read-only can't talk");
+        assert_eq!(
+            talk_listing(&info, 0),
+            Listing::ReadOnly,
+            "read-only can't talk"
+        );
+        assert_eq!(talk_listing(&info, 1), Listing::Absent);
         info.system = Some(token(None, "two_way_audio_rw"));
-        assert!(talks(&info, 5), "a single camera's entry has no channel");
+        assert_eq!(
+            talk_listing(&info, 0),
+            Listing::ReadWrite,
+            "a single camera's entry has no channel"
+        );
     }
 }

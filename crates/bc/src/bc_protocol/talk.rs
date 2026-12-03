@@ -12,12 +12,10 @@ impl BcCamera {
 	/// It is also sent when the request for talk config returns status code 422
 	///
 	pub async fn talk_stop(&self) -> Result<()> {
-		// Two-way audio gates on the `two_way_audio` ability — battery
-		// Argus cameras don't have it. The talk path is deferred per
-		// spec §10 today; gating it here is a no-cost MissingAbility
-		// shape for any future bairelay caller plus the live neolink
-		// CLI.
-		self.has_ability_rw("two_way_audio").await?;
+		// No `two_way_audio` ability gate on the talk calls: some cameras
+		// with a speaker (the E1 Pro, firmware v3.1) don't list it in the
+		// ability info. The camera itself answers whether it talks
+		// (`talk_ability`, a non-200 reply is `MissingAbility`).
 		let connection = self.get_connection();
 
 		let msg_num = self.new_message_num();
@@ -62,10 +60,9 @@ impl BcCamera {
 	/// Requests the [`TalkAbility`] xml
 	///
 	pub async fn talk_ability(&self) -> Result<TalkAbility> {
-		// Same gate as the active talk methods — querying TalkAbility
-		// on a non-talk camera should surface MissingAbility, not the
-		// generic protocol error the camera replies with.
-		self.has_ability_ro("two_way_audio").await?;
+		// Asked of the camera directly, not gated on the ability info (see
+		// `talk_stop`). A camera that doesn't talk answers with an error code,
+		// reported as `MissingAbility`.
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get = connection.subscribe(MSG_ID_TALKABILITY, msg_num).await?;
@@ -89,6 +86,13 @@ impl BcCamera {
 
 		sub_get.send(get).await?;
 		let msg = sub_get.recv().await?;
+		if msg.meta.response_code != 200 {
+			return Err(Error::MissingAbility {
+				name: "two_way_audio".to_owned(),
+				requested: "read".to_owned(),
+				actual: format!("none (talk query answered {})", msg.meta.response_code),
+			});
+		}
 
 		if let BcBody::ModernMsg(ModernMsg {
 			payload:
@@ -130,10 +134,26 @@ impl BcCamera {
 	///
 	///
 	pub async fn talk(&self, adpcm: &[u8], talk_config: TalkConfig) -> Result<()> {
-		self.has_ability_rw("two_way_audio").await?;
 		let (full_block_size, sample_rate) = talk_format(&talk_config)?;
 		self.start_talk(talk_config).await?;
 
+		if let Err(e) = self.send_buffered(adpcm, full_block_size, sample_rate).await {
+			// As in the streaming path: don't leave the speaker reserved.
+			let _ = self.talk_stop().await;
+			return Err(e);
+		}
+		self.talk_stop().await?;
+
+		Ok(())
+	}
+
+	/// Send `adpcm` for [`BcCamera::talk`], paced, and wait for it to play out.
+	async fn send_buffered(
+		&self,
+		adpcm: &[u8],
+		full_block_size: usize,
+		sample_rate: u16,
+	) -> Result<()> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub = connection.subscribe(MSG_ID_TALK, msg_num).await?;
@@ -157,8 +177,6 @@ impl BcCamera {
 
 		// Talk reset drops whatever the speaker still holds: let it play out first.
 		drain_until(&mut sub, start + queued + PLAYOUT_MARGIN).await;
-		self.talk_stop().await?;
-
 		Ok(())
 	}
 
@@ -223,9 +241,31 @@ impl BcCamera {
 		rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
 		talk_config: TalkConfig,
 	) -> Result<()> {
-		self.has_ability_rw("two_way_audio").await?;
+		self.talk_stream_async_if(rx, talk_config, || true).await
+	}
+
+	///
+	/// [`BcCamera::talk_stream_async`], sending only if `still_wanted` says so
+	/// once the camera has accepted the talk config
+	///
+	/// A push-to-talk control can be let go while the talk is still being set
+	/// up (the TalkConfig round trip, a 422 takeover). Then nothing that was
+	/// queued may go out: the talk is stopped again and `Ok` returned without
+	/// sending a block. Once it has started, the blocks queued in `rx` are
+	/// sent as usual.
+	///
+	pub async fn talk_stream_async_if(
+		&self,
+		rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+		talk_config: TalkConfig,
+		still_wanted: impl FnOnce() -> bool,
+	) -> Result<()> {
 		let (full_block_size, sample_rate) = talk_format(&talk_config)?;
 		self.start_talk(talk_config).await?;
+		if !still_wanted() {
+			drop(rx);
+			return self.talk_stop().await;
+		}
 
 		let playing_until = match self.stream_blocks(rx, full_block_size, sample_rate).await {
 			Ok(until) => until,
@@ -469,7 +509,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		cam.talk_stop().await.expect("talk_stop 200");
 	}
 
@@ -481,7 +520,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let err = cam.talk_stop().await.expect_err("should fail");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
@@ -522,7 +560,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let ability = cam.talk_ability().await.expect("ability");
 		assert_eq!(ability.version, "1.1");
 		assert_eq!(ability.duplex_list.len(), 1);
@@ -537,7 +574,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let err = cam.talk_ability().await.expect_err("should fail");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
 	}
@@ -554,7 +590,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let err = cam
 			.talk(&[0u8; 16], bad_talk_config())
 			.await
@@ -570,7 +605,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let (_tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 		let err = cam
 			.talk_stream(rx, bad_talk_config())
@@ -590,7 +624,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let r = tokio::time::timeout(
 			Duration::from_millis(300),
 			cam.talk(&[0u8; 16], ok_talk_config()),
@@ -620,7 +653,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let adpcm = vec![0u8; 32]; // 4 blocks of 8 bytes = 1 payload
 		tokio::time::timeout(Duration::from_secs(2), cam.talk(&adpcm, cfg))
 			.await
@@ -650,7 +682,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let adpcm = vec![0u8; 32];
 		tokio::time::timeout(Duration::from_secs(2), cam.talk(&adpcm, cfg))
 			.await
@@ -676,7 +707,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 
 		let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 		// Push exactly one full block (8 bytes), then close.
@@ -708,7 +738,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 
 		let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 		tx.send(vec![1u8, 2, 3, 4, 5, 6, 7, 8]).unwrap();
@@ -730,7 +759,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		let (_tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
 		let r = tokio::time::timeout(Duration::from_millis(500), cam.talk_stream(rx, cfg)).await;
@@ -788,7 +816,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		tokio::time::timeout(Duration::from_secs(2), cam.talk(&[0u8; 10], cfg))
 			.await
 			.expect("no hang")
@@ -809,7 +836,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 		tokio::time::timeout(Duration::from_secs(2), cam.talk(&[0u8; 3], cfg))
 			.await
 			.expect("no hang")
@@ -857,7 +883,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 
 		// 13 bytes in odd pieces: one 8-byte block, then a 5-byte tail (a header and
 		// one byte of samples).
@@ -893,7 +918,6 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 
 		let (tx, rx) = tokio::sync::mpsc::channel(8);
 		tx.send(vec![0u8; 12]).await.unwrap(); // a block, then 4 bytes: a header alone
@@ -904,6 +928,35 @@ mod tests {
 			.expect("no hang")
 			.expect("talk ok");
 		assert_eq!(seen.lock().unwrap().len(), 1);
+	}
+
+	#[tokio::test]
+	async fn talk_stream_async_if_sends_nothing_when_let_go_during_set_up() {
+		// Audio queued while the talk was being set up, but the control was let go
+		// before the camera accepted the config: only the config and a stop go out.
+		// A TALK message would not match the next expectation and fail the test.
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 8;
+
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_TALKRESET)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+
+		let (tx, rx) = tokio::sync::mpsc::channel(8);
+		tx.send(vec![0u8; 8]).await.unwrap();
+		tokio::time::timeout(
+			Duration::from_secs(2),
+			cam.talk_stream_async_if(rx, cfg, || false),
+		)
+		.await
+		.expect("no hang")
+		.expect("talk ok");
+		assert!(tx.is_closed(), "the queued audio was dropped");
 	}
 
 	#[tokio::test]
@@ -919,42 +972,25 @@ mod tests {
 			.build()
 			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
-		cam.test_set_ability("two_way_audio", true).await;
 
 		let (_tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 		let r = tokio::time::timeout(Duration::from_millis(200), cam.talk_stream(rx, cfg)).await;
 		assert!(r.is_err(), "still waiting for input, as it should");
 	}
 
-	/// Each public talk method gates on the `two_way_audio` ability;
-	/// a fresh camera with no abilities populated must surface the
-	/// gate as `MissingAbility` (CLI exit code 6) rather than the
-	/// generic protocol error a non-talk camera would otherwise
-	/// reply with.
+	/// The talk calls don't gate on the ability info (the E1 Pro doesn't
+	/// list `two_way_audio`): with no abilities populated, the talk query
+	/// still goes to the camera, and the camera's refusal is `MissingAbility`.
 	#[tokio::test]
-	async fn talk_methods_gate_on_two_way_audio_ability() {
-		// All four entrypoints share the same gate.
-		let mock = MockConnection::new().build().await;
+	async fn talk_ability_asks_the_camera_even_without_the_ability_listed() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKABILITY)
+			.reply_with(|req| reply_err_code(req, 400))
+			.build()
+			.await;
 		let cam = BcCamera::from_mock_connection(mock).await;
 		assert!(matches!(
-			cam.talk_stop().await.unwrap_err(),
-			Error::MissingAbility { .. }
-		));
-		assert!(matches!(
 			cam.talk_ability().await.unwrap_err(),
-			Error::MissingAbility { .. }
-		));
-		// `talk` and `talk_stream` need TalkConfig args; a default-shaped
-		// one suffices because we never reach the body — the gate fires
-		// first.
-		let cfg = TalkConfig::default();
-		assert!(matches!(
-			cam.talk(&[], cfg.clone()).await.unwrap_err(),
-			Error::MissingAbility { .. }
-		));
-		let (_tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-		assert!(matches!(
-			cam.talk_stream(rx, cfg).await.unwrap_err(),
 			Error::MissingAbility { .. }
 		));
 	}

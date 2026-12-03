@@ -661,8 +661,16 @@ impl Playback {
                     let guard = guard.clone();
                     async move {
                         // The device's own months covering this display month (two when
-                        // its clock is in another zone), as fetch_day does for days.
-                        let shift = pipeline::shift(&guard, &cam).await?;
+                        // its clock is in another zone), as fetch_day does for days. The
+                        // dots are a guide: without the clock they go unshifted rather than
+                        // not at all.
+                        let shift = match pipeline::shift(&guard, &cam).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                log::info!("month {month:?}: no device clock ({e:#}); unshifted");
+                                0
+                            }
+                        };
                         let mut found = BTreeSet::new();
                         for dm in device_months(month, shift) {
                             let last = dm.add_months(1).start() - 1;

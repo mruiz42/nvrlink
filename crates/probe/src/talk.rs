@@ -23,9 +23,11 @@ use bc::bc_protocol::BcCamera;
 
 use crate::{Args, connect};
 
-/// Tone frequency and level (a fifth of full scale: clearly audible, not harsh).
+/// Tone frequency.
 const TONE_HZ: f32 = 440.0;
-const TONE_LEVEL: f32 = 0.2;
+/// Tone level, a twentieth of full scale: quiet, since the camera plays it at its own
+/// speaker volume, often loud.
+const TONE_LEVEL: f32 = 0.05;
 /// Blocks sent at once before pacing starts, so the speaker doesn't run dry.
 const LEAD_BLOCKS: usize = 4;
 
@@ -119,6 +121,7 @@ pub async fn run(a: &Args, password: &str) -> Result<()> {
         _ => &[false, true],
     };
     let seconds = a.seconds.clamp(1, 10);
+    println!("  ! playing a tone through the camera's speaker now (its own volume setting)");
     for (i, &high_first) in orders.iter().enumerate() {
         if i > 0 {
             tokio::time::sleep(Duration::from_millis(1500)).await;

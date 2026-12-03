@@ -184,9 +184,10 @@ fn decode_adpcm(data: &[u8]) -> Pcm {
 ///
 /// Sources disagree: RFC 3551 DVI4 says high first; IMA (WAV), GStreamer's encoder (which
 /// neolink talks with) and this crate's decoder of camera audio use low first, and one
-/// client reports a camera that wanted high first. Low first until a live check on the
-/// devices says otherwise; this is the one place to change it.
-pub const ADPCM_HIGH_NIBBLE_FIRST: bool = false;
+/// client reports a camera that wanted high first. Live check (2026-12-03, E1 Pro,
+/// firmware v3.1, probe tone both ways): high first sounded clean, low first scratchy.
+/// This is the one place to change it.
+pub const ADPCM_HIGH_NIBBLE_FIRST: bool = true;
 
 /// DVI-4 / IMA ADPCM encoder for talking through a camera's speaker. Its state carries
 /// from block to block, so consecutive blocks join without a click.

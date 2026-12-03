@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.5.1 (2026-12-03)
+
+Talk through a camera, find devices on the network, and quicker stops.
+
+### Two-way talk
+- **Hold to talk:** select a camera with a speaker and hold the 🎙 button on its picture
+  (or hold **T**). Sound goes out only while it's held, with a red on-air marker; let go
+  and it stops. Works in any layout, not only the single-camera view.
+- Offered on cameras that answer the talk query (the E1 Pro does, though it doesn't list
+  talk among its abilities). A busy speaker is taken over.
+- The macOS app asks for microphone permission.
+
+### Find devices
+- **+ Add device** and the first-run sign-in screen list cameras and recorders found on
+  the local network; click one to fill in its address (you still type the password).
+- **Scan this network** tries port 9000 on every address of your computer's networks, for
+  devices that don't answer the search.
+- **Other network:** type a range (`192.0.2.0/24`, `192.0.2.*`, up to a /22) to scan
+  devices on another subnet, such as a camera VLAN.
+
+### Pan and tilt
+- The pad follows the **selected camera** in any layout (on tiles big enough for it). The
+  arrow keys move the camera in the single-camera view; in the grid they turn the page.
+
+### Reliability
+- Tiles stop within about a second when closed; Sign out and Quit wait at most ~3 s for a
+  stuck connection.
+- A live tile whose decoder stops restarts by itself; in playback it shows Retry.
+
+### Clips
+- Clips from cameras that send ADPCM sound (the E1 Pro) keep it, as PCM at the camera's
+  rate (8 or 16 kHz).
+
+### Fixes and tidying
+- **Sign out** and **Remove device** ask first.
+- Keychain entries of devices dropped from the list are deleted; a signed-in device stays
+  listed until it signs out.
+- The calendar's month dots follow each device's time zone, and still show when the
+  device clock can't be read.
+- T and the arrow keys don't act on the camera while a dialog or menu is open.
+
 ## 0.5.0 (2026-12-01)
 
 Save clips, several devices at once, and pan/tilt.

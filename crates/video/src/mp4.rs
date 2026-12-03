@@ -14,11 +14,12 @@ use ff::ffi;
 
 use crate::{AudioCodec, AudioDecoder, Codec, Decoder, Error, HwMode, ff};
 
-/// Audio further than this from where the sample count puts it is re-timed (a gap).
+/// Audio later than this past where the sample count puts it is re-timed (a gap).
 const AUDIO_SLIP_MS: i64 = 500;
 /// How much video to hold back waiting for the first audio (which sets up the sound
-/// track) before giving up on sound.
-const AUDIO_WAIT_MS: i64 = 2000;
+/// track) before giving up on sound. Public so a caller holding sound back (the ADPCM
+/// rate) can hand it over in time.
+pub const AUDIO_WAIT_MS: i64 = 2000;
 
 /// AAC set-up taken from an ADTS header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -326,12 +327,15 @@ impl Mp4Writer {
     }
 
     /// Add one camera ADPCM block (DVI-4 / IMA: predictor state, then 4-bit samples),
-    /// written as 16-bit PCM. `near_ms` as for [`Mp4Writer::audio`].
-    pub fn adpcm(&mut self, block: &[u8], near_ms: i64) -> Result<(), Error> {
-        if !self.with_audio {
+    /// written as 16-bit PCM at `rate` Hz. The block itself doesn't say its rate (cameras
+    /// send 8 or 16 kHz), so the caller passes it; the first block's rate sets the track.
+    /// `near_ms` as for [`Mp4Writer::audio`].
+    pub fn adpcm(&mut self, block: &[u8], rate: u32, near_ms: i64) -> Result<(), Error> {
+        if !self.with_audio || rate == 0 {
             return Ok(());
         }
-        let pcm = AudioDecoder::new(AudioCodec::Adpcm)?.decode(block)?;
+        let mut pcm = AudioDecoder::new(AudioCodec::Adpcm)?.decode(block)?;
+        pcm.rate = rate;
         if pcm.samples.is_empty() {
             return Ok(());
         }
@@ -373,9 +377,15 @@ impl Mp4Writer {
         }
         let rate = i64::from(cur.rate());
         let origin = self.origin_ms.unwrap_or(near_ms);
-        let near = (near_ms - origin).max(0) * rate / 1000;
+        // Sound from before the clip's first frame isn't in the clip.
+        if near_ms < origin {
+            return Ok(());
+        }
+        let near = (near_ms - origin) * rate / 1000;
+        // Times only rise: sound runs on by its sample count, and jumps ahead only after a
+        // gap. Stamped earlier than that (it arrived in a burst), it still follows on.
         let at = match self.next_sample {
-            Some(n) if (n - near).abs() * 1000 / rate <= AUDIO_SLIP_MS => n,
+            Some(n) if (near - n) * 1000 / rate <= AUDIO_SLIP_MS => n,
             _ => near,
         };
         self.next_sample = Some(at + samples);

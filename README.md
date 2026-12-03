@@ -36,6 +36,8 @@ little CPU.
 - **Single-camera view** with digital zoom and full-resolution snapshots.
 - **Pan and tilt** for cameras that move: a pad on the picture, arrow keys, speed and
   presets.
+- **Two-way talk:** hold to speak through a camera's speaker.
+- **Finds devices** on the network (or a subnet you type) when adding one.
 - **Save clips** as MP4: a marked range or an event in playback, or the last 30 s to
   5 min from live. Downloaded in HD from the recorder, many times faster than real time.
 - **Playback of recordings:** a calendar, a timeline per camera, every camera playing in
@@ -52,7 +54,7 @@ little CPU.
 - **Incoming bandwidth** for the whole recorder and for each camera.
 - **Encrypted connections only** by default (🔒 on every tile).
 
-Not there yet: two-way talk and finding devices on the network. See [Roadmap](#roadmap).
+Not there yet: labelling motion on cameras without AI detection. See [Roadmap](#roadmap).
 
 ## Install
 
@@ -124,9 +126,12 @@ start.
 - Double-click a tile to watch that camera alone. There, scroll (or pinch) to zoom, drag
   to move around, and **Snapshot** saves the picture to `Pictures/nvrlink`. Double-click
   again or press Esc to go back.
-- **Pan and tilt:** in the single-camera view of a camera that can move, hold an arrow on
-  the picture (or an arrow key) to turn it, and let go to stop. The toolbar has the speed
-  and a **Presets** menu to go to a saved position or save the current one.
+- **Pan and tilt:** select a camera that can move (click it, or watch it alone) and hold
+  an arrow on its picture to turn it; let go to stop. In the single-camera view the arrow
+  keys work too. The toolbar has the speed and a **Presets** menu to go to a saved
+  position or save the current one.
+- **Talk:** select a camera with a speaker and hold the 🎙 button on its picture (or hold
+  **T**) to speak through it; let go to stop.
 - **Save clip ▾** in the toolbar saves the last 30 s, 2 min or 5 min of the selected
   camera.
 
@@ -247,7 +252,6 @@ cargo run -p nvrlink -- --file probe-out/Camera_1.h264 --file probe-out/Camera_2
 
 ## Roadmap
 
-- **0.5.1:** two-way talk (#8), and finding devices on the network (#16)
 - **0.6.0:** label motion events on cameras without AI detection, locally (#11)
 
 ## License

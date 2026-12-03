@@ -25,7 +25,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Reolink Baichuan protocol core for bairelay. Modernised vendor of the original neolink_core by thirtythreeforty + QuantumEntangledAndy (https://github.com/QuantumEntangledAndy/neolink)."
-homepage = "https://github.com/mgc8/bairelay"
 readme = false
 keywords = [
     "reolink",

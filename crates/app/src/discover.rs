@@ -169,6 +169,53 @@ pub fn scan_targets(own: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
         .collect()
 }
 
+/// Largest network the range scan takes: a /22 (1022 hosts, a few seconds).
+const MIN_RANGE_PREFIX: u8 = 22;
+
+/// The hosts of a network typed for the scan, for devices on another network than this
+/// computer's (the search's broadcast stays on the local one; a connect is routed).
+/// Takes `192.0.2.0/24` (/22 to /32), `192.0.2`, `192.0.2.*` or `192.0.2.x`, or an
+/// address, meaning its /24. Network and broadcast addresses are left out below /31.
+pub fn parse_range(text: &str) -> Result<Vec<Ipv4Addr>, String> {
+    let text = text.trim();
+    let bad = || format!("\"{text}\" isn't a network: write e.g. 192.0.2.0/24 or 192.0.2.*");
+    let (addr, prefix) = match text.split_once('/') {
+        Some((a, p)) => (a.trim(), p.trim().parse::<u8>().map_err(|_| bad())?),
+        None => (text, 24),
+    };
+    let addr = addr
+        .strip_suffix(".*")
+        .or_else(|| addr.strip_suffix(".x"))
+        .unwrap_or(addr);
+    let parts: Vec<&str> = addr.split('.').collect();
+    let mut octets = [0u8; 4];
+    if !(3..=4).contains(&parts.len()) || (parts.len() == 3 && prefix != 24) {
+        return Err(bad());
+    }
+    for (o, p) in octets.iter_mut().zip(&parts) {
+        *o = p.parse().map_err(|_| bad())?;
+    }
+    if prefix > 32 {
+        return Err(bad());
+    }
+    if prefix < MIN_RANGE_PREFIX {
+        return Err(format!(
+            "/{prefix} is too big to scan; use /{MIN_RANGE_PREFIX} or smaller (e.g. /24)"
+        ));
+    }
+    // In u64: a network at the top of the address space (255.255.255.0/24) ends past
+    // u32::MAX.
+    let size = 1u64 << (32 - prefix);
+    let net = u64::from(u32::from(Ipv4Addr::from(octets))) & !(size - 1);
+    let (first, end) = if size <= 2 {
+        (net, net + size)
+    } else {
+        (net + 1, net + size - 1)
+    };
+    // Every value is below 2^32: `net + size` is at most 2^32 and `end` is exclusive.
+    Ok((first..end).map(|n| Ipv4Addr::from(n as u32)).collect())
+}
+
 /// `NVRLINK_FAKE_DISCOVERY=1`: fake devices, no network.
 pub fn fake_enabled() -> bool {
     std::env::var(FAKE_ENV).is_ok_and(|v| v == "1")
@@ -267,19 +314,20 @@ impl Finder {
             return;
         }
         self.problem = None;
-        self.searching = Some(self.spawn(Job::Search));
+        self.searching = Some(self.spawn(Job::Search, None));
     }
 
-    /// Start the port-9000 scan of the local /24s.
-    pub fn scan(&mut self) {
+    /// Start the port-9000 scan: of `hosts` (a typed range, [`parse_range`]), or of the
+    /// computer's own /24s when None.
+    pub fn scan(&mut self, hosts: Option<Vec<Ipv4Addr>>) {
         if self.scanning.is_some() {
             return;
         }
         self.problem = None;
-        self.scanning = Some(self.spawn(Job::Scan));
+        self.scanning = Some(self.spawn(Job::Scan, hosts));
     }
 
-    fn spawn(&self, job: Job) -> AbortHandle {
+    fn spawn(&self, job: Job, hosts: Option<Vec<Ipv4Addr>>) -> AbortHandle {
         let tx = self.tx.clone();
         let repaint = self.repaint.clone();
         let use_fake = self.fake;
@@ -298,7 +346,7 @@ impl Finder {
                 } else {
                     match job {
                         Job::Search => search(&send).await,
-                        Job::Scan => scan(&send).await,
+                        Job::Scan => scan(&send, hosts).await,
                     }
                 };
                 send(Event::Done(job, res.err()));
@@ -432,12 +480,18 @@ async fn search(send: &(impl Fn(Event) + Sync)) -> Result<(), String> {
 }
 
 /// The port-9000 scan of the local /24s.
-async fn scan(send: &(impl Fn(Event) + Sync)) -> Result<(), String> {
-    let own: Vec<Ipv4Addr> = interfaces()?.into_iter().map(|(ip, _)| ip).collect();
-    let targets = scan_targets(&own);
-    if targets.is_empty() {
-        return Err("This computer has no local network to scan".into());
-    }
+async fn scan(send: &(impl Fn(Event) + Sync), hosts: Option<Vec<Ipv4Addr>>) -> Result<(), String> {
+    let targets = match hosts {
+        Some(h) => h,
+        None => {
+            let own: Vec<Ipv4Addr> = interfaces()?.into_iter().map(|(ip, _)| ip).collect();
+            let targets = scan_targets(&own);
+            if targets.is_empty() {
+                return Err("This computer has no local network to scan".into());
+            }
+            targets
+        }
+    };
     let mut set = JoinSet::new();
     let report = |r: Result<Option<Ipv4Addr>, tokio::task::JoinError>| {
         if let Ok(Some(host)) = r {
@@ -562,6 +616,46 @@ mod tests {
         merge(&mut list, renamed);
         assert_eq!(list.len(), 3);
         assert_eq!(list[1].name, "Back door");
+    }
+
+    #[test]
+    fn parse_range_takes_the_usual_ways_of_writing_a_network() {
+        let net24: Vec<Ipv4Addr> = (1..=254).map(|d| Ipv4Addr::new(192, 0, 2, d)).collect();
+        for text in [
+            "192.0.2.0/24",
+            " 192.0.2.0 / 24 ",
+            "192.0.2",
+            "192.0.2.*",
+            "192.0.2.x",
+            "192.0.2.77",
+            "192.0.2.77/24",
+        ] {
+            assert_eq!(parse_range(text).unwrap(), net24, "{text}");
+        }
+        assert_eq!(parse_range("192.0.2.0/22").unwrap().len(), 1022);
+        assert_eq!(
+            parse_range("192.0.2.9/32").unwrap(),
+            vec![Ipv4Addr::new(192, 0, 2, 9)]
+        );
+        assert_eq!(parse_range("192.0.2.8/30").unwrap().len(), 2);
+        assert_eq!(parse_range("192.0.2.8/31").unwrap().len(), 2);
+        // The top of the address space doesn't overflow.
+        assert_eq!(parse_range("255.255.255.0/24").unwrap().len(), 254);
+        assert_eq!(
+            parse_range("255.255.255.255/32").unwrap(),
+            vec![Ipv4Addr::BROADCAST]
+        );
+        for bad in [
+            "",
+            "hello",
+            "192.0.2.0/21",
+            "192.0.2.0/33",
+            "192.0.2/16",
+            "300.0.2.0/24",
+            "192.0.2.0/x",
+        ] {
+            assert!(parse_range(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

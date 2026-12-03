@@ -228,6 +228,94 @@ struct Out {
     tmp: PathBuf,
     writer: Option<Mp4Writer>,
     codec: Option<Codec>,
+    adpcm: AdpcmRate,
+    /// Position of the first key frame (where the writer starts its wait for sound).
+    first_key: Option<i64>,
+}
+
+/// The ADPCM rates cameras send, for [`AdpcmRate`] to snap to. Only these two: a factor
+/// of two apart, a rough measurement can't mistake one for the other.
+const ADPCM_RATES: [u32; 2] = [8_000, 16_000];
+
+/// Video time the ADPCM has to span before its rate is decided. If the writer's wait for
+/// the first sound ([`video::AUDIO_WAIT_MS`]) is running out first, the rate is decided
+/// then from what has come (see `Out::write`), so the clip still gets its sound track.
+const ADPCM_RATE_SPAN_MS: i64 = 1_000;
+
+/// Works out the rate of a download's ADPCM sound, which the stream doesn't state
+/// (cameras send 8 or 16 kHz, and a wrong guess plays at half or double speed): the
+/// samples received against the video time they span, snapped to the nearest common
+/// rate. Blocks wait here until that span is long enough to tell.
+#[derive(Default)]
+struct AdpcmRate {
+    rate: Option<u32>,
+    /// Blocks not written yet, with the video time each was placed at.
+    held: Vec<(Vec<u8>, i64)>,
+}
+
+impl AdpcmRate {
+    /// Add a block placed at video time `near`: returns the rate and the blocks now ready
+    /// to write (none while the rate is still unknown).
+    fn push(&mut self, block: Vec<u8>, near: i64) -> (u32, Vec<(Vec<u8>, i64)>) {
+        if let Some(rate) = self.rate {
+            return (rate, vec![(block, near)]);
+        }
+        self.held.push((block, near));
+        let span = near - self.held[0].1;
+        if span >= ADPCM_RATE_SPAN_MS {
+            self.rate = Some(self.guess());
+        }
+        self.take()
+    }
+
+    /// Blocks are held, their rate not yet decided.
+    fn waiting(&self) -> bool {
+        self.rate.is_none() && !self.held.is_empty()
+    }
+
+    /// Decide now (at the end of the download, or before the writer stops waiting for
+    /// sound): the rate (a guess from what came, if too little for the full span) and
+    /// every block still held.
+    fn finish(&mut self) -> (u32, Vec<(Vec<u8>, i64)>) {
+        if self.rate.is_none() {
+            self.rate = Some(self.guess());
+        }
+        self.take()
+    }
+
+    fn take(&mut self) -> (u32, Vec<(Vec<u8>, i64)>) {
+        match self.rate {
+            Some(rate) => (rate, std::mem::take(&mut self.held)),
+            None => (0, Vec::new()),
+        }
+    }
+
+    /// The rate the held blocks play at: the samples before the last block over the
+    /// video time to it. 8 kHz (what the decoder always assumed) when they span too
+    /// little to tell.
+    fn guess(&self) -> u32 {
+        const FALLBACK: u32 = 8_000;
+        let (Some(first), Some(last)) = (self.held.first(), self.held.last()) else {
+            return FALLBACK;
+        };
+        let span_ms = last.1 - first.1;
+        if span_ms < ADPCM_RATE_SPAN_MS / 4 {
+            return FALLBACK;
+        }
+        // Two samples per byte after the 4-byte block header.
+        let samples: usize = self.held[..self.held.len() - 1]
+            .iter()
+            .map(|(b, _)| b.len().saturating_sub(4) * 2)
+            .sum();
+        let measured = samples as f64 * 1000.0 / span_ms as f64;
+        ADPCM_RATES
+            .into_iter()
+            .min_by(|a, b| {
+                let off = |r: u32| (measured / f64::from(r)).ln().abs();
+                off(*a).total_cmp(&off(*b))
+            })
+            .unwrap_or(FALLBACK)
+    }
 }
 
 impl Out {
@@ -249,22 +337,59 @@ impl Out {
                 if self.codec != Some(codec) {
                     return Ok(false);
                 }
+                if key && self.first_key.is_none() {
+                    self.first_key = Some(pos);
+                }
+                // The writer sets the clip up without sound once this frame is
+                // AUDIO_WAIT_MS past the first key frame: hand it the held ADPCM first.
+                if self.adpcm.waiting()
+                    && self
+                        .first_key
+                        .is_some_and(|k| pos - k >= video::AUDIO_WAIT_MS)
+                {
+                    let ready = self.adpcm.finish();
+                    self.write_adpcm(ready)?;
+                }
                 if let Some(w) = &mut self.writer {
                     w.video(&data, key, pos).context("writing the clip")?;
                 }
             }
             Item::Audio { codec, data, near } => {
-                if let Some(w) = &mut self.writer {
-                    match codec {
-                        AudioCodec::Aac => w.audio(&data, near),
-                        // Written as PCM: MP4 players don't take IMA ADPCM.
-                        AudioCodec::Adpcm => w.adpcm(&data, near),
+                if self.writer.is_none() {
+                    return Ok(true);
+                }
+                match codec {
+                    AudioCodec::Aac => {
+                        if let Some(w) = &mut self.writer {
+                            w.audio(&data, near).context("writing the clip")?;
+                        }
                     }
-                    .context("writing the clip")?;
+                    // Written as PCM (MP4 players don't take IMA ADPCM), once its rate is
+                    // known.
+                    AudioCodec::Adpcm => {
+                        let ready = self.adpcm.push(data, near);
+                        self.write_adpcm(ready)?;
+                    }
                 }
             }
         }
         Ok(true)
+    }
+
+    fn write_adpcm(&mut self, (rate, blocks): (u32, Vec<(Vec<u8>, i64)>)) -> Result<()> {
+        if let Some(w) = &mut self.writer {
+            for (block, near) in blocks {
+                w.adpcm(&block, rate, near).context("writing the clip")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The download ended: write any sound still held, and hand the writer over.
+    fn finish(&mut self) -> Result<Option<Mp4Writer>> {
+        let held = self.adpcm.finish();
+        self.write_adpcm(held)?;
+        Ok(self.writer.take())
     }
 }
 
@@ -302,9 +427,16 @@ pub async fn save_clip(
         tmp: tmp.clone(),
         writer: None,
         codec: None,
+        adpcm: AdpcmRate::default(),
+        first_key: None,
     };
     let r = download_into(cam, guard, stream, from, to, progress, &mut out).await;
-    let saved = conclude(r, out.writer.take(), &tmp, path, progress)?;
+    let (r, writer) = match out.finish() {
+        Ok(w) => (r, w),
+        // The sound held back for its rate couldn't be written: the clip fails.
+        Err(e) => (r.and(Err(e)), out.writer.take()),
+    };
+    let saved = conclude(r, writer, &tmp, path, progress)?;
     progress.set(1.0);
     Ok(saved)
 }
@@ -624,6 +756,8 @@ mod tests {
             tmp: out_path.clone(),
             writer: None,
             codec: None,
+            adpcm: AdpcmRate::default(),
+            first_key: None,
         };
         let mut done = false;
         for (i, (data, key)) in aus.into_iter().enumerate() {
@@ -665,7 +799,7 @@ mod tests {
         }
         assert!(done, "stops after the end");
         // Frames 20 (key, 2.0 s) to 45 (4.5 s).
-        assert_eq!(out.writer.take().unwrap().finish().unwrap(), 26);
+        assert_eq!(out.finish().unwrap().unwrap().finish().unwrap(), 26);
         let clip = video::ff::format::input(&out_path).unwrap();
         let streams: Vec<_> = clip.streams().collect();
         let v = &streams[0];
@@ -675,8 +809,92 @@ mod tests {
         assert_eq!(streams.len(), 2, "the clip has a sound track");
         let a = &streams[1];
         assert_eq!(a.parameters().id(), video::ff::codec::Id::PCM_S16LE);
+        let rate = unsafe { (*a.parameters().as_ptr()).sample_rate };
+        assert_eq!(rate, 8_000, "the rate measured from the download");
         let asecs = a.duration() as f64 * f64::from(a.time_base());
         assert!((2.3..=2.7).contains(&asecs), "sound lasts {asecs} s");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adpcm_rate_is_measured_against_the_video_time() {
+        // 100 ms of sound with each frame: 400 bytes at 8 kHz, 800 at 16 kHz.
+        for (bytes, want) in [(400usize, 8_000u32), (800, 16_000)] {
+            let mut r = AdpcmRate::default();
+            let mut written = 0;
+            let mut rate = 0;
+            for i in 0..30i64 {
+                let (at, ready) = r.push(vec![0; 4 + bytes], 5_000 + i * 100);
+                if !ready.is_empty() {
+                    rate = at;
+                }
+                written += ready.len();
+            }
+            assert_eq!(rate, want);
+            let (at, rest) = r.finish();
+            assert_eq!(at, want);
+            assert_eq!(written + rest.len(), 30, "every block is written once");
+        }
+        // Too short to tell: held to the end, then the old 8 kHz.
+        let mut r = AdpcmRate::default();
+        assert!(r.push(vec![0; 804], 0).1.is_empty());
+        assert_eq!(r.finish(), (8_000, vec![(vec![0; 804], 0)]));
+    }
+
+    /// ADPCM that starts 1.3 s after the first key frame: its rate span (1 s) would end
+    /// after the writer's 2 s wait for sound, so it's decided early and the clip still
+    /// gets its sound track.
+    #[test]
+    fn late_adpcm_still_gets_a_sound_track() {
+        let dir = scratch("late-adpcm");
+        let raw = dir.join("in.h264");
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .args(["testsrc=size=160x120:rate=10", "-frames:v", "40"])
+            .args(["-c:v", "libx264", "-bf", "0", "-g", "10", "-f", "h264"])
+            .arg(&raw)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            skip("no ffmpeg CLI with libx264");
+            return;
+        }
+        let mut input = video::ff::format::input(&raw).unwrap();
+        let aus: Vec<(Vec<u8>, bool)> = input
+            .packets()
+            .map(|(_, p)| (p.data().unwrap().to_vec(), p.is_key()))
+            .collect();
+        let out_path = dir.join("out.mp4");
+        let mut out = Out {
+            tmp: out_path.clone(),
+            writer: None,
+            codec: None,
+            adpcm: AdpcmRate::default(),
+            first_key: None,
+        };
+        let mut block = vec![0, 0, 0, 0];
+        block.extend((0..400).map(|j| if j / 40 % 2 == 0 { 0x33 } else { 0xBB }));
+        for (i, (data, key)) in aus.into_iter().enumerate() {
+            let pos = i as i64 * 100;
+            let video = Item::Video {
+                data,
+                key,
+                codec: Codec::H264,
+                pos,
+            };
+            assert!(out.write(video).unwrap());
+            if pos >= 1_300 {
+                let sound = Item::Audio {
+                    codec: AudioCodec::Adpcm,
+                    data: block.clone(),
+                    near: pos,
+                };
+                assert!(out.write(sound).unwrap());
+            }
+        }
+        out.finish().unwrap().unwrap().finish().unwrap();
+        let clip = video::ff::format::input(&out_path).unwrap();
+        assert_eq!(clip.streams().count(), 2, "the clip has a sound track");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
