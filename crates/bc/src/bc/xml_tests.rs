@@ -1588,6 +1588,27 @@ fn xml_support_item_multi_channel_roundtrip() {
 	assert_eq!(s.items[1].battery, Some(0));
 }
 
+#[test]
+fn xml_support_item_builtin_ai_from_aitype() {
+	// Channel 0: no AI; 1: people + dog_cat (the 6067 seen on a real camera); 2: no aitype.
+	let xml = indoc!(
+		r#"
+		<?xml version="1.0" encoding="UTF-8" ?>
+		<body>
+		<Support version="1.1">
+		<item><chnID>0</chnID><aitype>0</aitype></item>
+		<item><chnID>1</chnID><aitype>6067</aitype></item>
+		<item><chnID>2</chnID></item>
+		</Support>
+		</body>"#
+	);
+	let parsed = BcXml::try_parse(xml.as_bytes()).unwrap();
+	let items = &parsed.support.as_ref().unwrap().items;
+	assert_eq!(items[0].has_builtin_ai(), Some(false));
+	assert_eq!(items[1].has_builtin_ai(), Some(true));
+	assert_eq!(items[2].has_builtin_ai(), None);
+}
+
 // Property test: `BcXml::try_parse` and `Extension::try_parse` must
 // absorb any byte sequence the post-decryption payload buffer can
 // contain without panicking. ~2270 LOC of `serde` deserializers — the

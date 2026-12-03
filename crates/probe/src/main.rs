@@ -399,6 +399,19 @@ async fn main() -> Result<()> {
                 "  channels: {}",
                 s.channel_num.map_or("?".into(), |n| n.to_string())
             );
+            // What nvrlink's "no built-in AI" rule sees per channel (msg 199 `aitype`).
+            for item in &s.items {
+                println!(
+                    "  channel {}: aitype {}  built-in AI: {}",
+                    item.chn_id,
+                    item.ai_type.map_or("-".into(), |t| t.to_string()),
+                    match item.has_builtin_ai() {
+                        Some(true) => "yes",
+                        Some(false) => "no (motion only)",
+                        None => "unknown",
+                    }
+                );
+            }
             write_text(&a.out, "support.txt", &format!("{s:#?}"))?;
             report.insert("channel_num", json!(s.channel_num));
         }
