@@ -1850,6 +1850,17 @@ impl App {
         }
     }
 
+    /// Held keys (the arrows, T) may act on the camera shown alone: nothing else has
+    /// the keyboard or is in front of it (a text field, the confirm dialog, a menu, the
+    /// Add device window or Settings). Popups are known from the last frame.
+    fn keys_for_camera(&self, ctx: &egui::Context) -> bool {
+        !ctx.egui_wants_keyboard_input()
+            && !self.settings_open
+            && self.confirm.is_none()
+            && !(self.login.is_some() && self.login_window)
+            && !egui::Popup::is_any_open(ctx)
+    }
+
     /// The camera shown alone pans and tilts.
     fn ptz_ready(&self) -> bool {
         !self.playback_on && self.ptz.as_ref().is_some_and(|p| p.available())
@@ -2361,8 +2372,11 @@ impl App {
                         .find(|(k, _)| i.key_down(*k))
                         .map(|(_, d)| d)
                     });
-                    let typing = ui.ctx().egui_wants_keyboard_input();
-                    let dir = pad.or(if typing { None } else { keys });
+                    let dir = pad.or(if self.keys_for_camera(ui.ctx()) {
+                        keys
+                    } else {
+                        None
+                    });
                     let speed = self.ptz_speed;
                     if let Some(p) = &mut self.ptz {
                         p.hold(dir, speed);
@@ -2371,6 +2385,7 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                 }
+                let keys_ok = self.keys_for_camera(ui.ctx());
                 if !self.playback_on
                     && let Some(t) = &mut self.talk
                     && t.available()
@@ -2378,9 +2393,8 @@ impl App {
                     // Hold the mic button, or T, to talk. Nothing goes out while the
                     // window isn't focused or a text field has the keys.
                     let button = crate::talk::mic_button(ui, rect, t.on_air());
-                    let typing = ui.ctx().egui_wants_keyboard_input();
                     let (focused, key) = ui.input(|i| (i.focused, i.key_down(egui::Key::T)));
-                    t.hold(focused && (button || (key && !typing)));
+                    t.hold(focused && (button || (key && keys_ok)));
                     if t.on_air() {
                         crate::talk::on_air_overlay(ui, rect);
                     }
