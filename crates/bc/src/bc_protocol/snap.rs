@@ -1,6 +1,9 @@
 // use futures::{StreamExt, TryStreamExt};
 
-use super::{connection::BcSubscription, BcCamera, Error, Result};
+use super::{
+	connection::{BcConnection, BcSubscription},
+	BcCamera, Error, Result,
+};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
@@ -95,7 +98,7 @@ impl BcCamera {
 					code: 200,
 				});
 			}
-			let mut chunks = SnapChunks::new(sub_get, chunk_sub);
+			let mut chunks = SnapChunks::new(&connection, sub_get, chunk_sub);
 			let expected_size = expected_size as usize;
 
 			let mut result: Vec<u8> = Vec::with_capacity(expected_size);
@@ -213,19 +216,40 @@ impl BcCamera {
 /// subscription for the request's msg_num, or the msg-id wildcard for a
 /// new msg_num. Which one the recorder uses is settled by the first
 /// chunk; every later chunk is read from that same subscription.
+///
+/// The wildcard is shared by the whole connection, so it is held only
+/// until that choice: once the chunks come on the request's msg_num it
+/// is dropped, so another snapshot can take it. If another snapshot
+/// holds it (`SimultaneousSubscription`) this one waits on the request's
+/// msg_num alone. A chunk on a new msg_num is taken only if it starts a
+/// picture: one left over from an aborted snapshot would otherwise be
+/// assembled into this one.
 struct SnapChunks<'a> {
+	conn: &'a BcConnection,
 	on_request: BcSubscription<'a>,
-	on_new: BcSubscription<'a>,
+	/// The wildcard while choosing; `None` once given up.
+	on_new: Option<BcSubscription<'a>>,
 	/// `None` until the first chunk; then whether it came on the
 	/// request's msg_num.
 	use_request: Option<bool>,
 }
 
+/// What the first wait for a chunk returned, and from where.
+enum First {
+	Request(Result<Bc>),
+	New(Result<Bc>),
+}
+
 impl<'a> SnapChunks<'a> {
-	fn new(on_request: BcSubscription<'a>, on_new: BcSubscription<'a>) -> Self {
+	fn new(
+		conn: &'a BcConnection,
+		on_request: BcSubscription<'a>,
+		on_new: BcSubscription<'a>,
+	) -> Self {
 		Self {
+			conn,
 			on_request,
-			on_new,
+			on_new: Some(on_new),
 			use_request: None,
 		}
 	}
@@ -236,26 +260,78 @@ impl<'a> SnapChunks<'a> {
 	/// Whatever the chosen subscription's `recv` returns (for example
 	/// `DroppedSubscriber` when the connection closes).
 	async fn next(&mut self) -> Result<Bc> {
-		match self.use_request {
-			Some(true) => self.on_request.recv().await,
-			Some(false) => self.on_new.recv().await,
-			None => {
-				// Both `recv`s are cancel-safe (an mpsc stream), so the
-				// branch that loses keeps its queue intact.
-				let (msg, use_request) = tokio::select! {
-					m = self.on_request.recv() => (m?, true),
-					m = self.on_new.recv() => (m?, false),
-				};
-				if use_request {
+		match (self.use_request, self.on_new.as_mut()) {
+			(Some(true), _) => self.on_request.recv().await,
+			(Some(false), Some(on_new)) => on_new.recv().await,
+			(Some(false), None) => Err(Error::DroppedSubscriber),
+			(None, _) => self.first().await,
+		}
+	}
+
+	/// The first chunk, from whichever subscription delivers one that
+	/// belongs to this snapshot.
+	async fn first(&mut self) -> Result<Bc> {
+		loop {
+			// Both `recv`s are cancel-safe (an mpsc stream), so the
+			// branch that loses keeps its queue intact.
+			let got = match self.on_new.as_mut() {
+				Some(on_new) => tokio::select! {
+					m = self.on_request.recv() => First::Request(m),
+					m = on_new.recv() => First::New(m),
+				},
+				None => First::Request(self.on_request.recv().await),
+			};
+			match got {
+				First::Request(m) => {
+					let msg = m?;
 					log::debug!("Snap chunks on the request's msg_num {}", msg.meta.msg_num);
-				} else {
-					log::debug!("Snap chunks on new msg_num {}", msg.meta.msg_num);
+					self.use_request = Some(true);
+					self.on_new = None;
+					return Ok(msg);
 				}
-				self.use_request = Some(use_request);
-				Ok(msg)
+				First::New(Err(e)) => {
+					// Typically another snapshot holds the wildcard: the
+					// chunks can still come on the request's msg_num.
+					log::debug!("Snap: no wildcard ({e}); waiting on the request's msg_num");
+					self.on_new = None;
+				}
+				First::New(Ok(msg)) if !stale_chunk(&msg) => {
+					log::debug!("Snap chunks on new msg_num {}", msg.meta.msg_num);
+					self.use_request = Some(false);
+					return Ok(msg);
+				}
+				First::New(Ok(msg)) => {
+					log::debug!(
+						"Snap: ignoring a chunk on msg_num {} that doesn't start a picture",
+						msg.meta.msg_num
+					);
+					// The dispatcher bound the wildcard to that stale
+					// msg_num: take a fresh one (before the old one goes,
+					// so there is no moment without one).
+					self.on_new = Some(self.conn.subscribe_to_id(MSG_ID_SNAP).await?);
+				}
 			}
 		}
 	}
+}
+
+/// JPEG start-of-image marker: every snapshot picture begins with it.
+const JPEG_START: [u8; 2] = [0xFF, 0xD8];
+
+/// A binary chunk that can't be a snapshot's first: its data doesn't
+/// start with a JPEG start-of-image marker (FF D8), so it is the middle
+/// or end of another snapshot's picture. Anything else (an error code, or
+/// a message with no binary payload) is let through for `get_snapshot` to
+/// judge, so a bad reply still fails loudly instead of being waited past.
+fn stale_chunk(msg: &Bc) -> bool {
+	matches!(msg.meta.response_code, 200 | 201)
+		&& matches!(
+			&msg.body,
+			BcBody::ModernMsg(ModernMsg {
+				payload: Some(BcPayloads::Binary(data)),
+				..
+			}) if !data.starts_with(&JPEG_START)
+		)
 }
 
 #[cfg(test)]
@@ -370,7 +446,7 @@ mod tests {
 			// Two chunks with the same msg_num so the `subscribe_to_id`
 			// "upgrade None → Some(msg_num)" path delivers both.
 			injector
-				.push(binary_chunk(42, 200, vec![0xDE, 0xAD, 0xBE]))
+				.push(binary_chunk(42, 200, vec![0xFF, 0xD8, 0xBE]))
 				.await;
 			injector
 				.push(binary_chunk(42, 201, vec![0xEF, 0xCA, 0xFE]))
@@ -382,7 +458,7 @@ mod tests {
 				.await
 				.expect("did not hang")
 				.expect("ok");
-		assert_eq!(bytes, vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]);
+		assert_eq!(bytes, vec![0xFF, 0xD8, 0xBE, 0xEF, 0xCA, 0xFE]);
 		injector_task.await.ok();
 	}
 
@@ -561,7 +637,7 @@ mod tests {
 		// 200/201 sequence.
 		tokio::spawn(async move {
 			tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
-			injector.push(binary_chunk(42, 200, vec![0xAA, 0xBB])).await;
+			injector.push(binary_chunk(42, 200, vec![0xFF, 0xD8])).await;
 			injector.push(binary_chunk(42, 201, vec![0xCC, 0xDD])).await;
 		});
 		let err = tokio::time::timeout(tokio::time::Duration::from_millis(500), cam.get_snapshot())
@@ -681,7 +757,7 @@ mod tests {
 				*seen.lock().unwrap() = n;
 				let mut replies = vec![
 					snap_xml_reply(req, SPLIT_PICTURE),
-					binary_chunk(n, 200, vec![1; 10_000]),
+					binary_chunk(n, 200, picture_start(10_000)),
 				];
 				if burst {
 					replies.push(binary_chunk(n, 200, vec![2; 10_000]));
@@ -707,11 +783,19 @@ mod tests {
 			.unwrap_or(Err(Error::Other("timed out")))
 	}
 
+	/// A first chunk of `len` bytes: the JPEG marker, then 1s.
+	fn picture_start(len: usize) -> Vec<u8> {
+		let mut v = vec![1; len];
+		v[..2].copy_from_slice(&JPEG_START);
+		v
+	}
+
 	fn assert_whole_picture(r: Result<Vec<u8>>) {
 		let picture = r.expect("whole picture");
 		assert_eq!(picture.len(), SPLIT_PICTURE as usize);
-		// The chunks are in order: 10 000 x 1, 10 000 x 2, 5 000 x 3.
-		assert_eq!(picture[0], 1);
+		// The chunks are in order: the marker and 1s (10 000), 10 000 x 2,
+		// 5 000 x 3.
+		assert_eq!(picture[..3], [0xFF, 0xD8, 1]);
 		assert_eq!(picture[10_000], 2);
 		assert_eq!(picture[20_000], 3);
 	}
@@ -734,5 +818,92 @@ mod tests {
 	#[tokio::test]
 	async fn snapshot_burst_chunks_on_new_msg_num() {
 		assert_whole_picture(snapshot_with_chunks(false, true).await);
+	}
+
+	/// Leftovers of an aborted snapshot (the middle and end of its
+	/// picture, on another msg_num) arrive before this snapshot's chunks:
+	/// they are skipped, not assembled.
+	#[tokio::test]
+	async fn snapshot_skips_another_snapshots_leftover_chunks() {
+		let num = std::sync::Arc::new(std::sync::Mutex::new(0u16));
+		let seen = num.clone();
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_SNAP)
+			.reply_with_many(move |req| {
+				*seen.lock().unwrap() = chunk_num(req, false);
+				let stale = req.meta.msg_num.wrapping_add(3);
+				vec![
+					snap_xml_reply(req, SPLIT_PICTURE),
+					binary_chunk(stale, 200, vec![9; 10_000]),
+					binary_chunk(stale, 201, vec![9; 100]),
+				]
+			})
+			.build()
+			.await;
+		let injector = mock.injector();
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("preview", false).await;
+		tokio::spawn(async move {
+			tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+			let n = *num.lock().unwrap();
+			injector
+				.push(binary_chunk(n, 200, picture_start(10_000)))
+				.await;
+			injector.push(binary_chunk(n, 200, vec![2; 10_000])).await;
+			injector.push(binary_chunk(n, 201, vec![3; 5_000])).await;
+		});
+		let r = tokio::time::timeout(tokio::time::Duration::from_millis(1000), cam.get_snapshot())
+			.await
+			.unwrap_or(Err(Error::Other("timed out")));
+		assert_whole_picture(r);
+	}
+
+	/// Two snapshots at once on one connection: the second can't get the
+	/// wildcard (`SimultaneousSubscription`) while the first holds it, and
+	/// must still read its chunks on its request's msg_num.
+	#[tokio::test]
+	async fn concurrent_snapshots_both_complete() {
+		let first = std::sync::Arc::new(std::sync::Mutex::new(0u16));
+		let seen = first.clone();
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_SNAP)
+			// The first request's chunks come later, so it holds the
+			// wildcard while the second one runs.
+			.reply_with_many(move |req| {
+				*seen.lock().unwrap() = req.meta.msg_num;
+				vec![snap_xml_reply(req, SPLIT_PICTURE)]
+			})
+			.expect_msg(MSG_ID_SNAP)
+			.reply_with_many(|req| {
+				let n = req.meta.msg_num;
+				vec![
+					snap_xml_reply(req, SPLIT_PICTURE),
+					binary_chunk(n, 200, picture_start(10_000)),
+					binary_chunk(n, 200, vec![2; 10_000]),
+					binary_chunk(n, 201, vec![3; 5_000]),
+				]
+			})
+			.build()
+			.await;
+		let injector = mock.injector();
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("preview", false).await;
+		tokio::spawn(async move {
+			tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+			let n = *first.lock().unwrap();
+			injector
+				.push(binary_chunk(n, 200, picture_start(10_000)))
+				.await;
+			injector.push(binary_chunk(n, 200, vec![2; 10_000])).await;
+			injector.push(binary_chunk(n, 201, vec![3; 5_000])).await;
+		});
+		let snap = || async {
+			tokio::time::timeout(tokio::time::Duration::from_millis(1000), cam.get_snapshot())
+				.await
+				.unwrap_or(Err(Error::Other("timed out")))
+		};
+		let (a, b) = tokio::join!(snap(), snap());
+		assert_whole_picture(a);
+		assert_whole_picture(b);
 	}
 }
