@@ -342,8 +342,8 @@ pub struct LoginForm {
     compact: bool,
     /// Devices found on the network (the Add device window only; started on first draw).
     finder: Option<Finder>,
-    /// Addresses of devices already added, marked in the found list.
-    added: Vec<String>,
+    /// Address and port of each device already added, marked in the found list.
+    added: Vec<(String, u16)>,
 }
 
 pub enum LoginEvent {
@@ -402,7 +402,7 @@ impl LoginForm {
 
     /// Devices already added (any of `known`), marked in the "On this network" list.
     pub fn with_added(mut self, known: &[Remembered]) -> Self {
-        self.added = known.iter().map(|k| k.host.clone()).collect();
+        self.added = known.iter().map(|k| (k.host.clone(), k.port)).collect();
         self
     }
 
@@ -540,12 +540,13 @@ impl LoginForm {
             .show(ui, |ui| {
                 for d in f.found() {
                     let host = d.host.to_string();
-                    let text = if self.added.contains(&host) {
+                    let text = if self.added.contains(&(host.clone(), d.port)) {
                         format!("{} · added", d.label())
                     } else {
                         d.label()
                     };
-                    let current = self.host.trim() == host;
+                    let current = self.host.trim() == host
+                        && self.port.trim().parse::<u16>().ok() == Some(d.port);
                     if ui
                         .add_sized([width, 22.0], egui::Button::selectable(current, text))
                         .on_hover_text("Fill in this address; you still enter the password")
@@ -587,7 +588,11 @@ impl LoginForm {
         self.notice = None;
         self.host = d.host.to_string();
         self.port = d.port.to_string();
-        if let Some(k) = self.devices.iter().find(|k| k.host == self.host) {
+        if let Some(k) = self
+            .devices
+            .iter()
+            .find(|k| k.host == self.host && k.port == d.port)
+        {
             self.user = k.user.clone();
             self.channels = k.channels.clone();
         }
@@ -895,6 +900,35 @@ mod tests {
     }
 
     const DAY: u64 = 24 * 60 * 60;
+
+    #[test]
+    fn a_found_device_matches_an_added_one_by_address_and_port() {
+        let opts = ConnectOpts {
+            stream: StreamKind::Sub,
+            allow_weak: false,
+        };
+        let mut other_port = dev("192.0.2.10", "viewer", false, 1);
+        other_port.port = 8000;
+        let mut f = LoginForm::new(Remembered::default(), opts)
+            .with_devices(vec![other_port, dev("192.0.2.11", "admin", false, 1)])
+            .with_added(&[dev("192.0.2.11", "admin", false, 1)]);
+        let found = |last, port| discover::Found {
+            host: std::net::Ipv4Addr::new(192, 0, 2, last),
+            port,
+            name: String::new(),
+            kind: discover::Kind::Unknown,
+            searched: false,
+        };
+        f.fill_found(&found(10, 9000));
+        assert_ne!(
+            f.user, "viewer",
+            "same address, another port: another device"
+        );
+        f.fill_found(&found(11, 9000));
+        assert_eq!(f.user, "admin");
+        assert!(f.added.contains(&("192.0.2.11".to_owned(), 9000)));
+        assert!(!f.added.contains(&("192.0.2.11".to_owned(), 8000)));
+    }
 
     #[test]
     fn every_expired_device_loses_its_saved_password() {
