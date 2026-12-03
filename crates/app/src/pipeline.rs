@@ -4,10 +4,11 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -67,15 +68,25 @@ fn next_backoff(d: Duration) -> Duration {
     (d * 2).min(LIVE_MAX_BACKOFF)
 }
 
+/// Lock `m`, even if a panicking decode thread poisoned it: the data behind these locks
+/// stays consistent (plain values replaced whole), and the UI must keep drawing.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// State shared between a tile's pipeline threads and the UI.
 pub struct Tile {
     pub id: u64,
     pub name: String,
     latest: Mutex<Option<Arc<Frame>>>,
     status: Mutex<TileStatus>,
-    stop: AtomicBool,
-    /// Set by the decode thread when it has exited (and released its decoder).
-    decoder_done: AtomicBool,
+    /// Set once by [`Tile::stop`]. A watch (not just a flag) so network waits can end the
+    /// moment it is set; `wait_for` sees a value set before it was called, so no stop is
+    /// missed.
+    stop: tokio::sync::watch::Sender<bool>,
+    /// Decode threads still running (and holding a decoder). A restarted decoder starts
+    /// before the old thread has quite finished, hence a count, not a flag.
+    decoders: AtomicUsize,
     /// Media bytes received from the device (video + audio), for the bandwidth readout.
     bytes: AtomicU64,
     /// The user pressed Retry: cut the wait before the next attempt short.
@@ -99,8 +110,8 @@ impl Tile {
                 state: "starting…".into(),
                 ..Default::default()
             }),
-            stop: AtomicBool::new(false),
-            decoder_done: AtomicBool::new(false),
+            stop: tokio::sync::watch::Sender::new(false),
+            decoders: AtomicUsize::new(0),
             bytes: AtomicU64::new(0),
             retry_now: tokio::sync::Notify::new(),
             audio: Mutex::new(None),
@@ -110,10 +121,10 @@ impl Tile {
     }
     /// Make this camera heard (`Some`) or not.
     pub fn set_audio(&self, feed: Option<Feed>) {
-        *self.audio.lock().unwrap() = feed;
+        *lock(&self.audio) = feed;
     }
     pub fn audible(&self) -> bool {
-        self.audio.lock().unwrap().is_some()
+        lock(&self.audio).is_some()
     }
     /// Whether the camera has sent any audio so far.
     pub fn has_audio(&self) -> bool {
@@ -122,13 +133,13 @@ impl Tile {
     /// Note that audio arrived, and play it if this camera is the one heard.
     fn hear(&self, codec: AudioCodec, data: Vec<u8>) {
         self.has_audio.store(true, Ordering::Relaxed);
-        if let Some(f) = &*self.audio.lock().unwrap() {
+        if let Some(f) = &*lock(&self.audio) {
             f.send(codec, data);
         }
     }
     /// Try to connect again now instead of waiting (the tile's Retry button).
     pub fn retry_now(&self) {
-        if self.status.lock().unwrap().retry.is_some() {
+        if lock(&self.status).retry.is_some() {
             self.retry_now.notify_one();
         }
     }
@@ -141,20 +152,20 @@ impl Tile {
             _ = self.retry_now.notified() => {}
             _ = std::future::ready(()) => {}
         }
-        self.status.lock().unwrap().retry = Some(retry);
-        let go = loop {
-            if self.stopped() {
-                break false;
-            }
-            if retry.at.is_some_and(|at| Instant::now() >= at) {
-                break true;
-            }
-            tokio::select! {
-                _ = self.retry_now.notified() => break !self.stopped(),
-                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+        lock(&self.status).retry = Some(retry);
+        let due = async {
+            match retry.at {
+                Some(at) => tokio::time::sleep_until(at.into()).await,
+                None => std::future::pending().await,
             }
         };
-        self.status.lock().unwrap().retry = None;
+        let go = tokio::select! {
+            biased;
+            _ = self.until_stopped() => false,
+            _ = self.retry_now.notified() => !self.stopped(),
+            _ = due => true,
+        };
+        lock(&self.status).retry = None;
         go
     }
     /// Media bytes received so far.
@@ -171,34 +182,42 @@ impl Tile {
         };
         self.bytes.fetch_add(n as u64, Ordering::Relaxed);
     }
-    /// Whether the decode thread has finished after [`Tile::stop`].
+    /// Whether no decode thread is running (after [`Tile::stop`]: they have finished and
+    /// released their decoders).
     pub fn decoder_done(&self) -> bool {
-        self.decoder_done.load(Ordering::Acquire)
+        self.decoders.load(Ordering::Acquire) == 0
     }
     /// The newest frame not yet handed to the renderer, if any.
     pub fn take_frame(&self) -> Option<Arc<Frame>> {
-        self.latest.lock().unwrap().take()
+        lock(&self.latest).take()
     }
     pub fn status(&self) -> TileStatus {
-        self.status.lock().unwrap().clone()
+        lock(&self.status).clone()
     }
+    /// Stop the tile's pipeline: its network waits end at once, its decode thread soon.
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.send_replace(true);
     }
     pub(crate) fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        *self.stop.borrow()
+    }
+    /// Resolves once the tile is stopped (at once if it already is).
+    async fn until_stopped(&self) {
+        let mut rx = self.stop.subscribe();
+        // The sender lives in `self`, so the channel never closes while this waits.
+        let _ = rx.wait_for(|&s| s).await;
     }
     fn set_state(&self, state: impl Into<String>) {
-        let mut s = self.status.lock().unwrap();
+        let mut s = lock(&self.status);
         s.state = state.into();
         s.error = None;
         s.retry = None;
     }
     fn set_encryption(&self, e: bc::bc_protocol::Encryption) {
-        self.status.lock().unwrap().encryption = Some(e);
+        lock(&self.status).encryption = Some(e);
     }
     fn set_error(&self, err: impl Into<String>) {
-        self.status.lock().unwrap().error = Some(err.into());
+        lock(&self.status).error = Some(err.into());
     }
 }
 
@@ -352,6 +371,48 @@ pub enum Source {
 
 pub type Repaint = Arc<dyn Fn() + Send + Sync>;
 
+/// The queue into a running decode thread, and word of that thread ending.
+struct DecoderLink {
+    tx: SyncSender<Au>,
+    /// Resolves (with an error) when the decode thread has ended, however it ended. Never
+    /// polled again after that: the pipeline replaces the whole link.
+    exited: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// Starts a new decode thread for a tile (the first one, or after one died).
+type NewDecoder = Box<dyn Fn() -> DecoderLink + Send + Sync>;
+
+/// Shown when a tile's decode thread ended while the tile was still wanted.
+const DECODER_STOPPED: &str = "decoder stopped";
+
+/// Start a decode thread running `body` on a queue `depth` frames deep.
+///
+/// A panic in `body` (a decoder bug, say) is caught here: it is logged and shown on the
+/// tile, and the pipeline notices through [`DecoderLink::exited`] and starts a new one.
+fn start_decoder(
+    tile: &Arc<Tile>,
+    depth: usize,
+    body: impl FnOnce(&Tile, Receiver<Au>) + Send + 'static,
+) -> DecoderLink {
+    let (tx, rx) = sync_channel::<Au>(depth);
+    let (exited_tx, exited) = tokio::sync::oneshot::channel::<()>();
+    let tile = tile.clone();
+    tile.decoders.fetch_add(1, Ordering::AcqRel);
+    std::thread::Builder::new()
+        .name(format!("decode-{}", tile.id))
+        .spawn(move || {
+            // The panic hook has already logged the panic itself, with a backtrace.
+            if catch_unwind(AssertUnwindSafe(|| body(&tile, rx))).is_err() && !tile.stopped() {
+                log::error!("tile {} {}: the decoder stopped", tile.id, tile.name);
+                tile.set_error(DECODER_STOPPED);
+            }
+            tile.decoders.fetch_sub(1, Ordering::AcqRel);
+            drop(exited_tx);
+        })
+        .expect("spawn decode thread");
+    DecoderLink { tx, exited }
+}
+
 pub fn spawn(
     tile: Arc<Tile>,
     source: Source,
@@ -368,25 +429,24 @@ pub fn spawn(
         Source::Replay(_) => 32,
         _ => 8,
     };
-    let (tx, rx) = sync_channel::<Au>(depth);
     // The recorder sends playback in bursts; show those frames at their own pace.
     // (Live view is shown as it arrives, and file replays are paced when read.)
     let clock = match &source {
         Source::Replay(o) => Some(o.clock.clone()),
         _ => None,
     };
-    {
+    let new_decoder: NewDecoder = {
         let tile = tile.clone();
-        std::thread::Builder::new()
-            .name(format!("decode-{}", tile.id))
-            .spawn(move || {
-                decode_loop(&tile, rx, hw, &repaint, clock);
-                tile.decoder_done.store(true, Ordering::Release);
+        Box::new(move || {
+            let (repaint, clock) = (repaint.clone(), clock.clone());
+            start_decoder(&tile, depth, move |t, rx| {
+                decode_loop(t, rx, hw, &repaint, clock)
             })
-            .expect("spawn decode thread");
-    }
+        })
+    };
     match source {
         Source::File { es, index, codec } => {
+            let tx = new_decoder().tx;
             std::thread::Builder::new()
                 .name(format!("file-{}", tile.id))
                 .spawn(move || {
@@ -397,10 +457,10 @@ pub fn spawn(
                 .expect("spawn file thread");
         }
         Source::Live(opts) => {
-            rt.spawn(live_loop(tile, tx, opts));
+            rt.spawn(live_loop(tile, opts, new_decoder));
         }
         Source::Replay(opts) => {
-            rt.spawn(replay_loop(tile, tx, opts));
+            rt.spawn(replay_loop(tile, opts, new_decoder));
         }
     }
 }
@@ -425,7 +485,7 @@ impl PlayClock {
 
     /// When to show a frame at `pos_ms` (starting the clock if it hasn't started).
     fn due(&self, pos_ms: i64, now: Instant) -> Instant {
-        let (t0, p0) = *self.anchor.lock().unwrap().get_or_insert((now, pos_ms));
+        let (t0, p0) = *lock(&self.anchor).get_or_insert((now, pos_ms));
         let ahead = (pos_ms - p0) as f64 / f64::from(self.speed) / 1000.0;
         if ahead >= 0.0 {
             t0 + Duration::from_secs_f64(ahead)
@@ -449,7 +509,7 @@ impl PlayClock {
 
     /// The clock's position at `now`, once started.
     fn position_ms(&self, now: Instant) -> Option<i64> {
-        let (t0, p0) = (*self.anchor.lock().unwrap())?;
+        let (t0, p0) = (*lock(&self.anchor))?;
         let played = now.saturating_duration_since(t0).as_secs_f64() * f64::from(self.speed);
         Some(p0 + (played * 1000.0) as i64)
     }
@@ -566,7 +626,7 @@ fn decode_loop(
     while let Ok(au) = rx.recv() {
         // Playback audio, in turn after the frames before it were shown.
         if let Some(codec) = au.audio {
-            if !catching_up && let Some(f) = &*tile.audio.lock().unwrap() {
+            if !catching_up && let Some(f) = &*lock(&tile.audio) {
                 f.send(codec, au.data);
             }
             continue;
@@ -615,14 +675,14 @@ fn decode_loop(
             }
         }
         let d = dec.as_mut().unwrap();
-        tile.status.lock().unwrap().codec = Some(d.codec().name());
+        lock(&tile.status).codec = Some(d.codec().name());
         match d.decode(&au.data, au.pts_us) {
             Ok(frames) => {
                 errors = 0;
                 for f in frames {
                     fps_frames += 1;
                     let el = fps_t0.elapsed();
-                    let mut s = tile.status.lock().unwrap();
+                    let mut s = lock(&tile.status);
                     if el >= Duration::from_secs(1) {
                         s.fps = fps_frames as f32 / el.as_secs_f32();
                         log::debug!("tile {} {}: {:.1} fps", tile.id, tile.name, s.fps);
@@ -663,9 +723,9 @@ fn decode_loop(
                         }
                     }
                     if let Some(pos) = pos {
-                        tile.status.lock().unwrap().pos = Some(pos.div_euclid(1000));
+                        lock(&tile.status).pos = Some(pos.div_euclid(1000));
                     }
-                    *tile.latest.lock().unwrap() = Some(Arc::new(f));
+                    *lock(&tile.latest) = Some(Arc::new(f));
                     repaint();
                 }
             }
@@ -939,14 +999,31 @@ async fn sign_in(o: &LiveOpts) -> Result<BcCamera> {
     }
 }
 
-async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
+/// A live tile: connect, stream, and on any failure try again with backoff until the
+/// tile stops (or the failure is fatal). A stop ends it at once, even mid-wait.
+async fn live_loop(tile: Arc<Tile>, opts: LiveOpts, new_decoder: NewDecoder) {
+    let mut dec = new_decoder();
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0;
     while !tile.stopped() {
         tile.set_state(connecting(failures + 1));
-        let wait = match run_live(&tile, &tx, &opts).await {
-            Ok(Ended::DecoderGone) => return,
+        // Dropping the attempt is safe: the stream stops itself in the background, and
+        // the connection lock and half-made connections are released.
+        let attempt = tokio::select! {
+            biased;
+            _ = tile.until_stopped() => return,
+            r = run_live(&tile, &mut dec, &opts) => r,
+        };
+        let mut decoder_gone = false;
+        let wait = match attempt {
             Ok(Ended::Stopped) => return,
+            Ok(Ended::DecoderGone) => {
+                // The connection is fine: only the decoder needs starting again.
+                log::warn!("tile {} {}: decoder gone; restarting", tile.id, tile.name);
+                tile.set_error(DECODER_STOPPED);
+                decoder_gone = true;
+                backoff
+            }
             Ok(Ended::StreamClosed { got_frames }) => {
                 if got_frames {
                     backoff = Duration::from_secs(1);
@@ -967,7 +1044,7 @@ async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
                     tile.set_state("no camera on this channel");
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                        _ = until_stopped(&tile) => return,
+                        _ = tile.until_stopped() => return,
                     }
                     continue;
                 }
@@ -984,6 +1061,9 @@ async fn live_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: LiveOpts) {
         if !tile.wait_retry(retry).await {
             return;
         }
+        if decoder_gone {
+            dec = new_decoder();
+        }
         backoff = next_backoff(backoff);
     }
 }
@@ -997,28 +1077,21 @@ fn connecting(attempt: u32) -> String {
     }
 }
 
-/// Resolves once the tile is stopped.
-async fn until_stopped(tile: &Tile) {
-    while !tile.stopped() {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 enum Ended {
     Stopped,
     DecoderGone,
     StreamClosed { got_frames: bool },
 }
 
-async fn run_live(tile: &Tile, tx: &SyncSender<Au>, o: &LiveOpts) -> Result<Ended> {
+async fn run_live(tile: &Tile, dec: &mut DecoderLink, o: &LiveOpts) -> Result<Ended> {
     let cam = connect(o).await?;
-    stream_live(&cam, tile, tx, o).await
+    stream_live(&cam, tile, dec, o).await
 }
 
 async fn stream_live(
     cam: &BcCamera,
     tile: &Tile,
-    tx: &SyncSender<Au>,
+    dec: &mut DecoderLink,
     o: &LiveOpts,
 ) -> Result<Ended> {
     tile.set_encryption(cam.encryption());
@@ -1035,7 +1108,13 @@ async fn stream_live(
             let _ = stream.shutdown().await;
             return Ok(Ended::Stopped);
         }
-        let media = match tokio::time::timeout(Duration::from_secs(10), stream.get_data()).await {
+        // Watch the decoder too: with no frames to send it, a dead one would go unnoticed.
+        let got = tokio::select! {
+            biased;
+            _ = &mut dec.exited => return Ok(Ended::DecoderGone),
+            r = tokio::time::timeout(Duration::from_secs(10), stream.get_data()) => r,
+        };
+        let media = match got {
             Err(_) => bail!("no video for 10 s"),
             Ok(Err(e)) if got_frames => {
                 log::info!("tile {}: {e}", tile.id);
@@ -1065,7 +1144,7 @@ async fn stream_live(
             VideoType::H264 => Codec::H264,
             VideoType::H265 => Codec::Hevc,
         });
-        match tx.try_send(Au {
+        match dec.tx.try_send(Au {
             data,
             key,
             codec,
@@ -1084,49 +1163,81 @@ async fn stream_live(
     }
 }
 
-async fn replay_loop(tile: Arc<Tile>, tx: SyncSender<Au>, opts: ReplayOpts) {
+/// A playback tile. A stop ends it at once, even mid-wait (see `live_loop`).
+async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder) {
     // A busy recorder can refuse or drop a playback session; retry a few times, resuming
     // where the other tiles are by now so this one stays in step with the timeline.
     // After the last one, the tile waits for the user's Retry, then tries as many again.
     const ATTEMPTS: u32 = 5;
+    let mut dec = new_decoder();
     let started = Instant::now();
     let mut from = opts.from;
-    // Attempts so far, across rounds (shown on the tile).
-    let mut total = 0;
+    // Attempts so far, across rounds (shown on the tile), and within this round.
+    let (mut total, mut attempt) = (0, 0);
+    let mut backoff = Duration::from_secs(1);
     loop {
-        let mut backoff = Duration::from_secs(1);
-        for attempt in 1..=ATTEMPTS {
-            total += 1;
-            match run_replay(&tile, &tx, &opts, from).await {
-                Ok(()) if tile.stopped() => return,
-                Ok(()) => {
-                    log::debug!("playback {}: no more recordings", tile.name);
-                    return tile.set_state("no more recordings");
+        total += 1;
+        attempt += 1;
+        let ended = tokio::select! {
+            biased;
+            _ = tile.until_stopped() => return,
+            r = run_replay(&tile, &mut dec, &opts, from) => r,
+        };
+        match ended {
+            Ok(ReplayEnd::Finished) if tile.stopped() => return,
+            Ok(ReplayEnd::Finished) => {
+                log::debug!("playback {}: no more recordings", tile.name);
+                return tile.set_state("no more recordings");
+            }
+            Ok(ReplayEnd::DecoderGone) => {
+                // Not the recorder's doing: wait for the user (a decoder that keeps
+                // failing would otherwise restart forever), then start a fresh round.
+                log::warn!("playback {}: decoder gone", tile.name);
+                tile.set_error(DECODER_STOPPED);
+                let retry = Retry {
+                    at: None,
+                    attempt: total + 1,
+                };
+                if !tile.wait_retry(retry).await {
+                    return;
                 }
-                Err(e) if is_fatal(&e) => return tile.set_error(format!("{e}")),
-                Err(e) => {
-                    let msg = format!("{e:#}");
-                    if msg.contains("400") || msg.contains("End of Stream") {
-                        return tile.set_state("no camera on this channel");
-                    }
-                    log::debug!("playback {}: {msg}; attempt {total} failed", tile.name);
-                    tile.set_error(msg);
-                    opts.live.guard.suspect();
-                    let retry = Retry {
-                        at: (attempt < ATTEMPTS).then(|| Instant::now() + backoff),
-                        attempt: total + 1,
-                    };
-                    if !tile.wait_retry(retry).await {
-                        return;
-                    }
-                    tile.set_state(connecting(total + 1));
-                    backoff = (backoff * 2).min(Duration::from_secs(8));
-                    // Resume where the other tiles are by now.
-                    from = opts.from + started.elapsed().as_secs() as i64 * i64::from(opts.speed);
+                dec = new_decoder();
+                (attempt, backoff) = (0, Duration::from_secs(1));
+            }
+            Err(e) if is_fatal(&e) => return tile.set_error(format!("{e}")),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if msg.contains("400") || msg.contains("End of Stream") {
+                    return tile.set_state("no camera on this channel");
+                }
+                log::debug!("playback {}: {msg}; attempt {total} failed", tile.name);
+                tile.set_error(msg);
+                opts.live.guard.suspect();
+                let retry = Retry {
+                    at: (attempt < ATTEMPTS).then(|| Instant::now() + backoff),
+                    attempt: total + 1,
+                };
+                if !tile.wait_retry(retry).await {
+                    return;
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(8));
+                if attempt >= ATTEMPTS {
+                    (attempt, backoff) = (0, Duration::from_secs(1));
                 }
             }
         }
+        tile.set_state(connecting(total + 1));
+        // Resume where the other tiles are by now.
+        from = opts.from + started.elapsed().as_secs() as i64 * i64::from(opts.speed);
     }
+}
+
+/// How a playback attempt ended, other than with an error.
+enum ReplayEnd {
+    /// No more recordings, or the tile stopped.
+    Finished,
+    /// The decode thread ended while the tile was still wanted.
+    DecoderGone,
 }
 
 /// Most playback data held back for the decoder per tile. The recorder sends at about the
@@ -1205,7 +1316,12 @@ fn replay_audio(tile: &Tile, backlog: &mut Backlog, speed: u32, codec: AudioCode
     });
 }
 
-async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64) -> Result<()> {
+async fn run_replay(
+    tile: &Tile,
+    dec: &mut DecoderLink,
+    o: &ReplayOpts,
+    from: i64,
+) -> Result<ReplayEnd> {
     let t0 = Instant::now();
     let cam = connect(&o.live).await?;
     log::debug!(
@@ -1213,17 +1329,17 @@ async fn run_replay(tile: &Tile, tx: &SyncSender<Au>, o: &ReplayOpts, from: i64)
         tile.name,
         t0.elapsed().as_millis()
     );
-    stream_replay(&cam, tile, tx, o, from, t0).await
+    stream_replay(&cam, tile, dec, o, from, t0).await
 }
 
 async fn stream_replay(
     cam: &BcCamera,
     tile: &Tile,
-    tx: &SyncSender<Au>,
+    dec: &mut DecoderLink,
     o: &ReplayOpts,
     from: i64,
     t0: Instant,
-) -> Result<()> {
+) -> Result<ReplayEnd> {
     use crate::clock::{self, Day, from_xml, to_xml};
     // Where a seek's time goes (`RUST_LOG=nvrlink::pipeline=debug`).
     let lap = |what: &str| {
@@ -1235,7 +1351,7 @@ async fn stream_replay(
     };
     tile.set_encryption(cam.encryption());
     if tile.stopped() {
-        return Ok(());
+        return Ok(ReplayEnd::Finished);
     }
     // Frames carry Unix times; the NVR's search and play messages use its local time.
     // Without it the search would ask for the wrong hours: fail and retry instead. (A
@@ -1280,13 +1396,13 @@ async fn stream_replay(
             .map(|(_, r)| r.as_slice())
             .unwrap_or_default();
         if tile.stopped() {
-            return Ok(());
+            return Ok(ReplayEnd::Finished);
         }
         let Some(rec) = recs.iter().find(|r| from_xml(&r.end) > at).cloned() else {
             // Nothing later today: try the next day once, then stop.
             empty_days += 1;
             if empty_days > 1 {
-                return Ok(());
+                return Ok(ReplayEnd::Finished);
             }
             at = day.add_days(1).start();
             continue;
@@ -1294,7 +1410,7 @@ async fn stream_replay(
         empty_days = 0;
         let start = at.max(from_xml(&rec.start));
         let end = from_xml(&rec.end);
-        tile.status.lock().unwrap().pos = Some(start - shift);
+        lock(&tile.status).pos = Some(start - shift);
         tile.set_state("loading…");
         log::debug!(
             "playback {}: recording {}–{}, from {}",
@@ -1316,7 +1432,7 @@ async fn stream_replay(
         lap("playback started");
         if tile.stopped() {
             let _ = stream.shutdown().await;
-            return Ok(());
+            return Ok(ReplayEnd::Finished);
         }
         tile.set_state("waiting for video…");
         let mut got_video = false;
@@ -1328,7 +1444,7 @@ async fn stream_replay(
         loop {
             if tile.stopped() {
                 let _ = stream.shutdown().await;
-                return Ok(());
+                return Ok(ReplayEnd::Finished);
             }
             if tile.behind.swap(false, Ordering::Relaxed)
                 && let Some(ms) = o.clock.position_ms(Instant::now())
@@ -1339,9 +1455,9 @@ async fn stream_replay(
                 resync = Some((ms + o.clock.startup_lead_ms()).div_euclid(1000) + shift);
                 break;
             }
-            if !backlog.feed(tx) {
+            if !backlog.feed(&dec.tx) {
                 let _ = stream.shutdown().await;
-                return Ok(());
+                return Ok(ReplayEnd::DecoderGone);
             }
             // With frames waiting for the decoder, look back often to hand them over.
             let wait = if backlog.is_empty() {
@@ -1349,7 +1465,16 @@ async fn stream_replay(
             } else {
                 Duration::from_millis(10)
             };
-            let media = match tokio::time::timeout(wait, stream.get_data()).await {
+            // A dead decoder must not read as "the device stopped sending" (the end).
+            let got = tokio::select! {
+                biased;
+                _ = &mut dec.exited => {
+                    let _ = stream.shutdown().await;
+                    return Ok(ReplayEnd::DecoderGone);
+                }
+                r = tokio::time::timeout(wait, stream.get_data()) => r,
+            };
+            let media = match got {
                 Err(_) if !backlog.is_empty() => continue,
                 Err(_) => break, // the device stopped sending: treat as the end
                 Ok(Err(_)) => break,
@@ -1420,12 +1545,12 @@ async fn stream_replay(
     // No more recordings: let the decoder show what is left (no stream is open now, so
     // waiting holds up nothing else).
     while !backlog.is_empty() && !tile.stopped() {
-        if !backlog.feed(tx) {
-            break;
+        if !backlog.feed(&dec.tx) {
+            return Ok(ReplayEnd::DecoderGone);
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    Ok(())
+    Ok(ReplayEnd::Finished)
 }
 
 #[cfg(test)]
@@ -1542,15 +1667,148 @@ mod tests {
         let guard = LoginGuard::new(false);
         guard.rejected.store(true, Ordering::Relaxed);
         let tile = Tile::new(1, "test".into());
-        let (tx, _rx) = sync_channel(1);
         // Returns at once instead of retrying with backoff.
         tokio::time::timeout(
             Duration::from_secs(1),
-            live_loop(tile.clone(), tx, opts(guard)),
+            live_loop(tile.clone(), opts(guard), draining_decoder(&tile)),
         )
         .await
         .expect("live_loop must stop after a rejection");
         assert!(tile.status().error.unwrap().contains("rejected"));
+    }
+
+    /// Decode threads that take frames and do nothing with them.
+    fn draining_decoder(tile: &Arc<Tile>) -> NewDecoder {
+        let tile = tile.clone();
+        Box::new(move || start_decoder(&tile, 8, |_, rx| while rx.recv().is_ok() {}))
+    }
+
+    /// A session already signed in over a scripted connection that accepts `msgs` (in
+    /// order) and never answers any of them: a device that never sends video.
+    async fn silent_session(msgs: &[u32]) -> Arc<LoginGuard> {
+        use bc::bc_protocol::connection::mock::MockConnection;
+        let mut script = MockConnection::new();
+        for &m in msgs {
+            script = script.expect_msg(m).reply_none();
+        }
+        let cam = BcCamera::from_mock_connection(script.build().await).await;
+        cam.test_set_ability("preview", true).await;
+        let guard = LoginGuard::new(false);
+        *guard.conn.lock().await = Some(Arc::new(cam));
+        guard
+    }
+
+    /// Poll `cond` every 5 ms for up to `limit`.
+    async fn eventually(limit: Duration, cond: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + limit;
+        while !cond() {
+            if Instant::now() >= end {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        true
+    }
+
+    #[tokio::test]
+    async fn a_stopped_live_tile_ends_within_a_second_while_no_video_comes() {
+        use bc::bc::model::{MSG_ID_VIDEO, MSG_ID_VIDEO_STOP};
+        let guard = silent_session(&[MSG_ID_VIDEO, MSG_ID_VIDEO_STOP]).await;
+        let tile = Tile::new(1, "test".into());
+        let task = tokio::spawn(live_loop(
+            tile.clone(),
+            opts(guard),
+            draining_decoder(&tile),
+        ));
+        // Streaming, waiting on a device that sends nothing (it would wait 10 s).
+        assert!(eventually(Duration::from_secs(2), || tile.status().state == "live").await);
+        tile.stop();
+        let t0 = Instant::now();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the pipeline must end within 1 s of the stop")
+            .unwrap();
+        // Its decode thread follows (the queue into it closed).
+        assert!(
+            eventually(Duration::from_secs(1).saturating_sub(t0.elapsed()), || tile
+                .decoder_done())
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stopped_playback_tile_ends_while_another_signs_in() {
+        let guard = LoginGuard::new(false);
+        // Someone else is signing in (that can take 40 s), holding the connection.
+        let signing_in = guard.conn.lock().await;
+        let tile = Tile::new(1, "test".into());
+        let o = ReplayOpts {
+            live: opts(guard.clone()),
+            from: 0,
+            speed: 1,
+            clock: PlayClock::new(1),
+        };
+        let task = tokio::spawn(replay_loop(tile.clone(), o, draining_decoder(&tile)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "waiting for the connection");
+        tile.stop();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the pipeline must end within 1 s of the stop")
+            .unwrap();
+        drop(signing_in);
+    }
+
+    #[tokio::test]
+    async fn a_decoder_that_panics_shows_an_error_and_is_started_again() {
+        use bc::bc::model::{MSG_ID_VIDEO, MSG_ID_VIDEO_STOP};
+        let guard = silent_session(&[
+            MSG_ID_VIDEO,
+            MSG_ID_VIDEO_STOP,
+            MSG_ID_VIDEO,
+            MSG_ID_VIDEO_STOP,
+        ])
+        .await;
+        let tile = Tile::new(1, "test".into());
+        // The first decode thread panics once streaming starts; later ones work.
+        let started = Arc::new(AtomicUsize::new(0));
+        let new_decoder: NewDecoder = {
+            let (tile, started) = (tile.clone(), started.clone());
+            Box::new(move || {
+                let first = started.fetch_add(1, Ordering::SeqCst) == 0;
+                start_decoder(&tile, 8, move |t, rx| {
+                    if first {
+                        while t.status().state != "live" {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        panic!("test: decoder bug");
+                    }
+                    while rx.recv().is_ok() {}
+                })
+            })
+        };
+        let task = tokio::spawn(live_loop(tile.clone(), opts(guard), new_decoder));
+        // Noticed without any frame to send: an error with a retry countdown, not a
+        // frozen "live" tile.
+        assert!(eventually(Duration::from_secs(2), || tile.status().retry.is_some()).await);
+        let s = tile.status();
+        assert_eq!(s.error.as_deref(), Some(DECODER_STOPPED));
+        assert_eq!(s.retry.unwrap().attempt, 2);
+        assert_eq!(started.load(Ordering::SeqCst), 1, "not before the wait");
+        tile.retry_now();
+        assert!(
+            eventually(Duration::from_secs(2), || {
+                let s = tile.status();
+                s.state == "live" && s.error.is_none()
+            })
+            .await
+        );
+        assert_eq!(started.load(Ordering::SeqCst), 2, "a new decoder");
+        tile.stop();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("stops")
+            .unwrap();
     }
 
     #[test]
