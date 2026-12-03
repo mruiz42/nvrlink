@@ -1,6 +1,6 @@
 // use futures::{StreamExt, TryStreamExt};
 
-use super::{BcCamera, Error, Result};
+use super::{connection::BcSubscription, BcCamera, Error, Result};
 use crate::bc::{model::*, xml::*};
 
 #[cfg(test)]
@@ -19,6 +19,11 @@ impl BcCamera {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get = connection.subscribe(MSG_ID_SNAP, msg_num).await?;
+		// #15: the wildcard for the binary chunks must exist before the
+		// request goes out. The recorder sends the first chunks right
+		// behind the XML reply; installing the wildcard afterwards lost
+		// chunks that arrived on a new msg_num before it was registered.
+		let chunk_sub = connection.subscribe_to_id(MSG_ID_SNAP).await?;
 		let get = Bc {
 			meta: BcMeta {
 				msg_id: MSG_ID_SNAP,
@@ -72,21 +77,11 @@ impl BcCamera {
 		}) = msg.body
 		{
 			log::trace!("Got snap XML {} with size {}", filename, expected_size);
-			// Messages are now sent on ID 109 but not with the same message ID
-			// preumably because the camera considers it to be a new message rather
-			// than a reply
-			//
-			// This means we need to listen for the next 109 grab the message num and
-			// subscribe to it. This is what `subscribe_to_next` is for.
-			//
-			// Race-window note: install the wildcard `subscribe_to_id`
-			// subscriber BEFORE dropping the msg_num-scoped one. The
-			// camera fires its binary chunks on a fresh msg_num right
-			// after the XML reply; a `drop` → `subscribe_to_id` ordering
-			// drops every chunk that lands in between because no
-			// subscriber matches. With the wildcard installed first,
-			// chunks land on the `None` subscriber and the dispatcher's
-			// "upgrade None → Some(msg_num)" path takes over.
+			// The binary chunks follow on ID 109, either on the request's
+			// msg_num (they land in `sub_get`) or on a new one (the
+			// wildcard `chunk_sub`); `SnapChunks` reads whichever
+			// delivers first. `sub_get` stays open: dropping it would
+			// discard chunks already queued in it.
 			//
 			// Hard cap on the snapshot size: the loop below appends every
 			// 200-coded chunk to `result` and only terminates on a non-200
@@ -100,13 +95,12 @@ impl BcCamera {
 					code: 200,
 				});
 			}
-			let mut chunk_sub = connection.subscribe_to_id(MSG_ID_SNAP).await?;
-			drop(sub_get);
+			let mut chunks = SnapChunks::new(sub_get, chunk_sub);
 			let expected_size = expected_size as usize;
 
 			let mut result: Vec<u8> = Vec::with_capacity(expected_size);
 			log::trace!("Waiting for packets on {}", msg_num);
-			let mut msg = chunk_sub.recv().await?;
+			let mut msg = chunks.next().await?;
 
 			while msg.meta.response_code == 200 {
 				// sends 200 while more is to come
@@ -138,7 +132,7 @@ impl BcCamera {
 					result.len(),
 					expected_size
 				);
-				msg = chunk_sub.recv().await?;
+				msg = chunks.next().await?;
 			}
 
 			if msg.meta.response_code == 201 {
@@ -215,16 +209,63 @@ impl BcCamera {
 	}
 }
 
+/// The two places a snapshot's binary chunks can arrive (#15): the
+/// subscription for the request's msg_num, or the msg-id wildcard for a
+/// new msg_num. Which one the recorder uses is settled by the first
+/// chunk; every later chunk is read from that same subscription.
+struct SnapChunks<'a> {
+	on_request: BcSubscription<'a>,
+	on_new: BcSubscription<'a>,
+	/// `None` until the first chunk; then whether it came on the
+	/// request's msg_num.
+	use_request: Option<bool>,
+}
+
+impl<'a> SnapChunks<'a> {
+	fn new(on_request: BcSubscription<'a>, on_new: BcSubscription<'a>) -> Self {
+		Self {
+			on_request,
+			on_new,
+			use_request: None,
+		}
+	}
+
+	/// The next chunk message.
+	///
+	/// # Errors
+	/// Whatever the chosen subscription's `recv` returns (for example
+	/// `DroppedSubscriber` when the connection closes).
+	async fn next(&mut self) -> Result<Bc> {
+		match self.use_request {
+			Some(true) => self.on_request.recv().await,
+			Some(false) => self.on_new.recv().await,
+			None => {
+				// Both `recv`s are cancel-safe (an mpsc stream), so the
+				// branch that loses keeps its queue intact.
+				let (msg, use_request) = tokio::select! {
+					m = self.on_request.recv() => (m?, true),
+					m = self.on_new.recv() => (m?, false),
+				};
+				if use_request {
+					log::debug!("Snap chunks on the request's msg_num {}", msg.meta.msg_num);
+				} else {
+					log::debug!("Snap chunks on new msg_num {}", msg.meta.msg_num);
+				}
+				self.use_request = Some(use_request);
+				Ok(msg)
+			}
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
 
-	// Snap's happy path issues a second `subscribe_to_id(MSG_ID_SNAP)`
-	// and streams binary chunks on arbitrary msg_nums — out of scope
-	// for the in-order scripted `MockConnection` harness. Error paths
-	// (non-200 on the initial XML + missing-ability upstream) are
-	// covered here; the full binary-chunk path lives in live-fire
-	// tests on real hardware.
+	// The scripted `MockConnection` covers the error paths, the
+	// multi-chunk happy path and the #15 chunk handoff (chunks on the
+	// request's msg_num or a new one, at once or later). Which msg_num a
+	// real recorder uses is confirmed by the live probe.
 	#[tokio::test]
 	async fn get_snapshot_missing_ability_returns_err() {
 		// Fresh camera with no abilities populated → the new
@@ -588,5 +629,110 @@ mod tests {
 			.expect("did not hang")
 			.expect_err("should fail");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
+	}
+
+	// #15 regressions: the recorder sends the first binary chunks right
+	// behind the XML reply, either on the request's msg_num or on a new
+	// one. Before the fix, whole 10 000-byte chunks were lost in the
+	// handoff between the two subscriptions, so the total came up short
+	// by a round number.
+
+	const SPLIT_PICTURE: u32 = 25_000;
+
+	fn snap_xml_reply(req: &Bc, size: u32) -> Bc {
+		crate::bc_protocol::connection::mock::reply_200_xml(
+			req,
+			BcXml {
+				snap: Some(Snap {
+					version: "1.1".to_string(),
+					channel_id: 0,
+					logic_channel: Some(0),
+					time: 0,
+					full_frame: Some(0),
+					stream_type: Some("main".to_string()),
+					file_name: Some("snap.jpg".to_string()),
+					picture_size: Some(size),
+				}),
+				..Default::default()
+			},
+		)
+	}
+
+	/// The msg_num the chunks arrive on: the request's, or a new one.
+	fn chunk_num(req: &Bc, same_num: bool) -> u16 {
+		if same_num {
+			req.meta.msg_num
+		} else {
+			req.meta.msg_num.wrapping_add(7)
+		}
+	}
+
+	/// Runs `get_snapshot` against a recorder that answers with the XML
+	/// reply plus the first chunk at once and, unless `burst`, pushes
+	/// the remaining two chunks 50 ms later (`burst` sends them all at
+	/// once with the reply).
+	async fn snapshot_with_chunks(same_num: bool, burst: bool) -> Result<Vec<u8>> {
+		let num = std::sync::Arc::new(std::sync::Mutex::new(0u16));
+		let seen = num.clone();
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_SNAP)
+			.reply_with_many(move |req| {
+				let n = chunk_num(req, same_num);
+				*seen.lock().unwrap() = n;
+				let mut replies = vec![
+					snap_xml_reply(req, SPLIT_PICTURE),
+					binary_chunk(n, 200, vec![1; 10_000]),
+				];
+				if burst {
+					replies.push(binary_chunk(n, 200, vec![2; 10_000]));
+					replies.push(binary_chunk(n, 201, vec![3; 5_000]));
+				}
+				replies
+			})
+			.build()
+			.await;
+		let injector = mock.injector();
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("preview", false).await;
+		if !burst {
+			tokio::spawn(async move {
+				tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+				let n = *num.lock().unwrap();
+				injector.push(binary_chunk(n, 200, vec![2; 10_000])).await;
+				injector.push(binary_chunk(n, 201, vec![3; 5_000])).await;
+			});
+		}
+		tokio::time::timeout(tokio::time::Duration::from_millis(1000), cam.get_snapshot())
+			.await
+			.unwrap_or(Err(Error::Other("timed out")))
+	}
+
+	fn assert_whole_picture(r: Result<Vec<u8>>) {
+		let picture = r.expect("whole picture");
+		assert_eq!(picture.len(), SPLIT_PICTURE as usize);
+		// The chunks are in order: 10 000 x 1, 10 000 x 2, 5 000 x 3.
+		assert_eq!(picture[0], 1);
+		assert_eq!(picture[10_000], 2);
+		assert_eq!(picture[20_000], 3);
+	}
+
+	#[tokio::test]
+	async fn snapshot_split_chunks_on_request_msg_num() {
+		assert_whole_picture(snapshot_with_chunks(true, false).await);
+	}
+
+	#[tokio::test]
+	async fn snapshot_split_chunks_on_new_msg_num() {
+		assert_whole_picture(snapshot_with_chunks(false, false).await);
+	}
+
+	#[tokio::test]
+	async fn snapshot_burst_chunks_on_request_msg_num() {
+		assert_whole_picture(snapshot_with_chunks(true, true).await);
+	}
+
+	#[tokio::test]
+	async fn snapshot_burst_chunks_on_new_msg_num() {
+		assert_whole_picture(snapshot_with_chunks(false, true).await);
 	}
 }
