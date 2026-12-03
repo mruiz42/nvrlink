@@ -172,8 +172,14 @@ fn same_entry(a: &Remembered, b: &Remembered) -> bool {
 /// Put `r` first in the device list, replacing the same device (keeping its name if `r`
 /// has none). Keychain entries nothing points at any more are deleted through `forget`:
 /// the replaced device's when `r` signs in as another user, and those of devices pushed
-/// off the end of the list.
-pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered, forget: &mut Forget) {
+/// off the end of the list, unless `in_use` (still signed in: the next launch would ask
+/// for a password it had saved).
+pub fn upsert(
+    devices: &mut Vec<Remembered>,
+    mut r: Remembered,
+    in_use: impl Fn(&Remembered) -> bool,
+    forget: &mut Forget,
+) {
     if let Some(i) = devices.iter().position(|d| d.same_device(&r)) {
         let old = devices.remove(i);
         if old.user != r.user {
@@ -188,7 +194,14 @@ pub fn upsert(devices: &mut Vec<Remembered>, mut r: Remembered, forget: &mut For
     }
     devices.insert(0, r);
     for dropped in devices.drain(MAX_DEVICES.min(devices.len())..) {
-        forget(&dropped);
+        if in_use(&dropped) {
+            log::info!(
+                "{} left the device list; still signed in, so its password stays",
+                dropped.title()
+            );
+        } else {
+            forget(&dropped);
+        }
     }
 }
 
@@ -1053,6 +1066,7 @@ mod tests {
         upsert(
             &mut devs,
             dev("192.0.2.10", "viewer", true, 2),
+            |_| false,
             &mut recorder(&mut deleted),
         );
         assert_eq!(deleted, ["admin@192.0.2.10:9000"]);
@@ -1069,12 +1083,30 @@ mod tests {
         upsert(
             &mut devs,
             dev("192.0.2.100", "admin", true, 2),
+            |_| false,
             &mut recorder(&mut deleted),
         );
         assert_eq!(devs.len(), MAX_DEVICES);
         assert_eq!(devs[0].host, "192.0.2.100");
         let oldest = format!("admin@192.0.2.{}:9000", 10 + MAX_DEVICES - 1);
         assert_eq!(deleted, [oldest]);
+    }
+
+    #[test]
+    fn upsert_keeps_the_password_of_a_signed_in_device_pushed_off_the_list() {
+        let mut devs: Vec<Remembered> = (0..MAX_DEVICES)
+            .map(|i| dev(&format!("192.0.2.{}", 10 + i), "admin", true, 1))
+            .collect();
+        let oldest = devs[MAX_DEVICES - 1].clone();
+        let mut deleted = Vec::new();
+        upsert(
+            &mut devs,
+            dev("192.0.2.100", "admin", true, 2),
+            |d| d.same_device(&oldest),
+            &mut recorder(&mut deleted),
+        );
+        assert_eq!(devs.len(), MAX_DEVICES);
+        assert!(deleted.is_empty(), "{deleted:?}");
     }
 
     #[test]
@@ -1091,6 +1123,7 @@ mod tests {
         upsert(
             &mut devs,
             dev("192.0.2.11", "admin", true, 2),
+            |_| false,
             &mut recorder(&mut deleted),
         );
         assert_eq!(devs.len(), 2);
@@ -1107,6 +1140,7 @@ mod tests {
                 channel_count: 4,
                 ..dev("192.0.2.11", "admin", true, 3)
             },
+            |_| false,
             &mut recorder(&mut deleted),
         );
         assert_eq!((devs[0].label.as_str(), devs[0].channel_count), ("NVR", 4));

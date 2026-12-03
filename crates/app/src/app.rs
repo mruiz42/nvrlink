@@ -599,7 +599,13 @@ impl App {
         self.arrangement.reconcile_device(&prefix, &keys);
         self.offline.remove(&prefix);
         self.connecting.retain(|c| !c.info.same_device(&info));
-        login::upsert(&mut self.known, info.clone(), &mut login::keychain_forget);
+        let signed_in: Vec<Remembered> = self.devices.iter().map(|d| d.info.clone()).collect();
+        login::upsert(
+            &mut self.known,
+            info.clone(),
+            |d| signed_in.iter().any(|s| s.same_device(d)),
+            &mut login::keychain_forget,
+        );
         self.remembered = Some(info.clone());
         self.devices.push(Device {
             info,
