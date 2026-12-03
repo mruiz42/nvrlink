@@ -353,7 +353,8 @@ pub struct LoginForm {
     devices: Vec<Remembered>,
     /// Shown in a window over the app (adding a device), not as the whole screen.
     compact: bool,
-    /// Devices found on the network (the Add device window only; started on first draw).
+    /// Devices found on the network (the Add device window, or the first-run screen;
+    /// started on first draw).
     finder: Option<Finder>,
     /// Address and port of each device already added, marked in the found list.
     added: Vec<(String, u16)>,
@@ -551,23 +552,29 @@ impl LoginForm {
             .id_salt("found-devices")
             .max_height(150.0)
             .show(ui, |ui| {
-                for d in f.found() {
-                    let host = d.host.to_string();
-                    let text = if self.added.contains(&(host.clone(), d.port)) {
-                        format!("{} · added", d.label())
-                    } else {
-                        d.label()
-                    };
-                    let current = self.host.trim() == host
-                        && self.port.trim().parse::<u16>().ok() == Some(d.port);
-                    if ui
-                        .add_sized([width, 22.0], egui::Button::selectable(current, text))
-                        .on_hover_text("Fill in this address; you still enter the password")
-                        .clicked()
-                    {
-                        clicked = Some(d.clone());
+                // Left-aligned like the heading (the screen's layout centers).
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    for d in f.found() {
+                        let host = d.host.to_string();
+                        let text = if self.added.contains(&(host.clone(), d.port)) {
+                            format!("{} · added", d.label())
+                        } else {
+                            d.label()
+                        };
+                        let current = self.host.trim() == host
+                            && self.port.trim().parse::<u16>().ok() == Some(d.port);
+                        if ui
+                            .add(
+                                egui::Button::selectable(current, text)
+                                    .min_size(egui::vec2(width, 22.0)),
+                            )
+                            .on_hover_text("Fill in this address; you still enter the password")
+                            .clicked()
+                        {
+                            clicked = Some(d.clone());
+                        }
                     }
-                }
+                });
             });
         ui.horizontal(|ui| {
             if ui
@@ -622,7 +629,10 @@ impl LoginForm {
         repaint: &pipeline::Repaint,
     ) -> Option<LoginEvent> {
         let mut event = None;
-        if self.compact && self.finder.is_none() {
+        // Search the network in the Add device window, and on the full-screen form at
+        // first run (nothing remembered to pick from instead).
+        let first_run = !self.auto && self.devices.is_empty() && self.saved.host.is_empty();
+        if (self.compact || first_run) && self.finder.is_none() {
             self.finder = Some(Finder::start(rt, repaint.clone()));
         }
         if let Some(f) = &mut self.finder {
