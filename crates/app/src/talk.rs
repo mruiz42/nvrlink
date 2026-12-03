@@ -10,6 +10,10 @@
 //! blocks ([`Blocks`]). A tokio task streams the blocks with
 //! [`bc::bc_protocol::BcCamera::talk_stream_async`], which stops the talk once the
 //! speaker has played what it got. A busy speaker (422) is taken over.
+//!
+//! On release, what was already queued (at most about 2 s) may finish playing, but only
+//! if the camera had accepted the talk before the release; let go earlier, nothing is
+//! sent at all. The connection gets [`CONNECT_TIMEOUT`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
@@ -34,6 +38,10 @@ const ON_AIR: Color32 = Color32::from_rgb(235, 60, 50);
 /// Blocks queued for the network before the newest are dropped (32 × 64 ms ≈ 2 s): a
 /// slow link costs words, not a growing delay.
 const QUEUED_BLOCKS: usize = 32;
+
+/// How long a talk waits for the connection before giving up: past this the user has
+/// usually let go, and words spoken then must not come out of the camera later.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Microphone buffers queued between the audio callback and the encoder thread.
 const QUEUED_BUFFERS: usize = 64;
@@ -220,16 +228,17 @@ impl Talk {
             self.hold.fail();
             return;
         }
-        let (opts, shared, repaint, turn) = (
+        let (opts, shared, repaint, turn, released) = (
             self.opts.clone(),
             self.shared.clone(),
             self.repaint.clone(),
             self.turn.clone(),
+            stop.clone(),
         );
         self.rt.spawn(async move {
             let _turn = turn.lock_owned().await;
             let r = match ready_rx.await {
-                Ok(Ok(())) => stream(&opts, block_rx, config).await,
+                Ok(Ok(())) => stream(&opts, block_rx, config, released).await,
                 Ok(Err(e)) => Err(anyhow::anyhow!(e)),
                 // The microphone thread ended before starting (the talk was let go).
                 Err(_) => Ok(()),
@@ -251,13 +260,32 @@ impl Drop for Talk {
 }
 
 /// Send the blocks to the camera; ends once it has played them and stopped.
+///
+/// `released` is set when the control is let go. Audio goes out only if the talk had
+/// started (the camera accepted the talk config) before that; then what is already
+/// queued (at most [`QUEUED_BLOCKS`]) may finish playing. Let go earlier, while
+/// waiting for the last talk, the connection or the camera, nothing is sent.
 async fn stream(
     opts: &LiveOpts,
     blocks: mpsc::Receiver<Vec<u8>>,
     config: TalkConfig,
+    released: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let cam = pipeline::connect(opts).await?;
-    cam.talk_stream_async(blocks, config).await?;
+    let held = move || !released.load(Ordering::Relaxed);
+    if !held() {
+        return Ok(());
+    }
+    let cam = match tokio::time::timeout(CONNECT_TIMEOUT, pipeline::connect(opts)).await {
+        Ok(cam) => cam?,
+        Err(_) => anyhow::bail!(
+            "no connection to the camera within {} s",
+            CONNECT_TIMEOUT.as_secs()
+        ),
+    };
+    if !held() {
+        return Ok(());
+    }
+    cam.talk_stream_async_if(blocks, config, held).await?;
     Ok(())
 }
 
@@ -737,6 +765,39 @@ mod tests {
         let mut h = Hold::default();
         assert_eq!(h.fail(), None);
         assert_eq!(h.update(true), None);
+    }
+
+    #[test]
+    fn a_talk_let_go_before_it_started_sends_nothing() {
+        // The guard is signed out, so any attempt to connect would fail: a quiet Ok means
+        // the talk gave up before touching the network, and the queued audio is dropped.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let guard = pipeline::LoginGuard::new(false);
+        rt.block_on(guard.disconnect());
+        let opts = LiveOpts {
+            host: std::net::Ipv4Addr::new(192, 0, 2, 1).into(),
+            port: 9000,
+            user: "admin".into(),
+            password: Arc::new(String::new()),
+            channel: 0,
+            stream: bc::bc_protocol::StreamKind::Sub,
+            guard,
+        };
+        let (tx, rx) = mpsc::channel(QUEUED_BLOCKS);
+        tx.try_send(vec![0u8; 8]).unwrap();
+        let released = Arc::new(AtomicBool::new(true));
+        let config = talk_config(&ability("adpcm"), 0).unwrap();
+        rt.block_on(stream(&opts, rx, config, released))
+            .expect("nothing tried");
+        assert!(tx.is_closed(), "the queued audio was dropped");
+        // Still held: it does try (and fails here, signed out).
+        let (_tx, rx) = mpsc::channel(QUEUED_BLOCKS);
+        let config = talk_config(&ability("adpcm"), 0).unwrap();
+        let held = Arc::new(AtomicBool::new(false));
+        assert!(rt.block_on(stream(&opts, rx, config, held)).is_err());
     }
 
     #[test]

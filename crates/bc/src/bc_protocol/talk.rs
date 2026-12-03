@@ -223,9 +223,32 @@ impl BcCamera {
 		rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
 		talk_config: TalkConfig,
 	) -> Result<()> {
+		self.talk_stream_async_if(rx, talk_config, || true).await
+	}
+
+	///
+	/// [`BcCamera::talk_stream_async`], sending only if `still_wanted` says so
+	/// once the camera has accepted the talk config
+	///
+	/// A push-to-talk control can be let go while the talk is still being set
+	/// up (the TalkConfig round trip, a 422 takeover). Then nothing that was
+	/// queued may go out: the talk is stopped again and `Ok` returned without
+	/// sending a block. Once it has started, the blocks queued in `rx` are
+	/// sent as usual.
+	///
+	pub async fn talk_stream_async_if(
+		&self,
+		rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+		talk_config: TalkConfig,
+		still_wanted: impl FnOnce() -> bool,
+	) -> Result<()> {
 		self.has_ability_rw("two_way_audio").await?;
 		let (full_block_size, sample_rate) = talk_format(&talk_config)?;
 		self.start_talk(talk_config).await?;
+		if !still_wanted() {
+			drop(rx);
+			return self.talk_stop().await;
+		}
 
 		let playing_until = match self.stream_blocks(rx, full_block_size, sample_rate).await {
 			Ok(until) => until,
@@ -904,6 +927,36 @@ mod tests {
 			.expect("no hang")
 			.expect("talk ok");
 		assert_eq!(seen.lock().unwrap().len(), 1);
+	}
+
+	#[tokio::test]
+	async fn talk_stream_async_if_sends_nothing_when_let_go_during_set_up() {
+		// Audio queued while the talk was being set up, but the control was let go
+		// before the camera accepted the config: only the config and a stop go out.
+		// A TALK message would not match the next expectation and fail the test.
+		let mut cfg = ok_talk_config();
+		cfg.audio_config.length_per_encoder = 8;
+
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_TALKRESET)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("two_way_audio", true).await;
+
+		let (tx, rx) = tokio::sync::mpsc::channel(8);
+		tx.send(vec![0u8; 8]).await.unwrap();
+		tokio::time::timeout(
+			Duration::from_secs(2),
+			cam.talk_stream_async_if(rx, cfg, || false),
+		)
+		.await
+		.expect("no hang")
+		.expect("talk ok");
+		assert!(tx.is_closed(), "the queued audio was dropped");
 	}
 
 	#[tokio::test]
