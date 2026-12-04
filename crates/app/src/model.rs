@@ -488,8 +488,15 @@ impl ModelManager {
     /// `Detector::load`.
     pub fn ready_path(&self, spec: &ModelSpec) -> Option<PathBuf> {
         let i = index(spec)?;
-        match (&self.dir, &self.states[i], &self.job) {
-            (Ok(dir), ModelState::Ready, None) => Some(dir.join(spec.file)),
+        // Only a job that may rewrite this file takes it away: a download of another model
+        // must not stop a detector that is running. A check or a file load (target unknown
+        // until hashed) could replace any model.
+        let touches = self.job.as_ref().is_some_and(|j| match j.kind {
+            JobKind::Download(d) => d == i,
+            JobKind::Check | JobKind::LoadFile => true,
+        });
+        match (&self.dir, &self.states[i]) {
+            (Ok(dir), ModelState::Ready) if !touches => Some(dir.join(spec.file)),
             _ => None,
         }
     }
@@ -971,6 +978,23 @@ mod tests {
             Some(PathBuf::from("/nonexistent/yolox_m.onnx"))
         );
         assert_eq!(m.load_status(), &LoadStatus::Done(&MODELS[1]));
+    }
+
+    #[test]
+    fn a_download_of_another_model_keeps_the_ready_one() {
+        let mut m = ModelManager::with_dir(Ok(PathBuf::from("/nonexistent")));
+        m.apply(JobKind::LoadFile, JobResult::Stored(&MODELS[1]));
+        let job = |kind| Job {
+            kind,
+            progress: Arc::new(Progress::default()),
+            rx: mpsc::channel().1,
+        };
+        m.job = Some(job(JobKind::Download(0)));
+        assert!(m.ready_path(&MODELS[1]).is_some(), "unrelated download");
+        m.job = Some(job(JobKind::Download(1)));
+        assert!(m.ready_path(&MODELS[1]).is_none(), "its own download");
+        m.job = Some(job(JobKind::LoadFile));
+        assert!(m.ready_path(&MODELS[1]).is_none(), "a load may replace it");
     }
 
     /// Polls until the running job finishes (the jobs here take milliseconds).

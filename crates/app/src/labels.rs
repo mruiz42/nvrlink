@@ -411,6 +411,11 @@ impl Merger {
         out
     }
 
+    /// Whether any camera has an open event (so [`Merger::tick`] still has work to do).
+    pub fn has_events(&self) -> bool {
+        self.cams.values().any(|c| c.event.is_some())
+    }
+
     /// Forget every camera whose key starts with `prefix` (a device signed out). Their
     /// open alerts are ended by the caller (`Alerts::close_open`).
     pub fn forget(&mut self, prefix: &str) {

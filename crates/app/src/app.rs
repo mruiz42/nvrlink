@@ -3825,8 +3825,9 @@ impl App {
             })
             .flatten();
         self.labeler.sync_model(want);
-        // Re-checks come from the merger's clock: wake up once a second while it may matter.
-        if self.labeler.ready() {
+        // Re-checks and event closes come from the merger's clock: wake up once a second
+        // while it may matter, also when the detector stopped (held kinds still must pass).
+        if self.labeler.ready() || self.labeler.has_events() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
     }

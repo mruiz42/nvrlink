@@ -58,6 +58,9 @@ const FETCHES_PER_DEVICE: usize = 2;
 /// Detector panics in a row before the worker gives up and the model shows as failed.
 const MAX_PANICS: u32 = 3;
 /// Ids of headless tiles; far above the ids of real ones.
+/// How long a new headless fetch waits for the camera's previous one to wind down.
+const PREVIOUS_GONE: Duration = Duration::from_secs(3);
+
 const HEADLESS_TILE_ID: u64 = 1 << 33;
 
 /// Where a burst's frames come from.
@@ -406,6 +409,18 @@ async fn capture(tile: &Arc<Tile>, cancel: &AtomicBool) -> Result<Vec<Arc<Frame>
     }
 }
 
+/// Waits up to `limit` for `tile` to be stopped with its decoders finished; false if it isn't.
+async fn gone(tile: &Tile, limit: Duration) -> bool {
+    let began = Instant::now();
+    while !(tile.stopped() && tile.decoder_done()) {
+        if began.elapsed() >= limit {
+            return false;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    true
+}
+
 /// Stops a headless tile however its capture ends (also when the runtime drops the task).
 struct StopOnDrop(Arc<Tile>);
 
@@ -487,6 +502,12 @@ pub struct Labeler {
     inflight: HashMap<ChannelKey, Inflight>,
     /// Headless fetches running per device (its key prefix).
     fetches: HashMap<String, Arc<AtomicUsize>>,
+    /// The latest headless tile of each camera: a new fetch waits for it to be gone, since
+    /// both use the same preview handle and the old one's stop would end the new stream.
+    headless: HashMap<ChannelKey, Arc<Tile>>,
+    /// Failed verdicts that need no epoch: no worker, nothing to capture, or a burst
+    /// cancelled when the worker stopped. Handed to the merger by the next [`Labeler::poll`].
+    failed: Vec<(ChannelKey, u64, &'static str)>,
 }
 
 impl Labeler {
@@ -505,6 +526,8 @@ impl Labeler {
             next_headless: 0,
             inflight: HashMap::new(),
             fetches: HashMap::new(),
+            headless: HashMap::new(),
+            failed: Vec::new(),
         }
     }
 
@@ -568,14 +591,22 @@ impl Labeler {
             !gone
         });
         self.merger.forget(prefix);
+        self.headless.retain(|key, _| !key.starts_with(prefix));
+        self.failed.retain(|(key, ..)| !key.starts_with(prefix));
     }
 
-    /// Cancels every burst in flight.
+    /// Cancels every burst in flight. Each gets a failed verdict, so a camera's held kinds
+    /// pass as its own instead of waiting for the event's deadline.
     pub fn cancel_all(&mut self) {
-        for f in self.inflight.values() {
+        for (key, f) in self.inflight.drain() {
             f.cancel.store(true, Ordering::Relaxed);
+            self.failed.push((key, f.event, "cancelled"));
         }
-        self.inflight.clear();
+    }
+
+    /// Whether the merger follows an open event (its clock must keep ticking).
+    pub fn has_events(&self) -> bool {
+        self.merger.has_events()
     }
 
     /// An alert edge from the recorder (see [`Merger::on_edge`]).
@@ -632,6 +663,10 @@ impl Labeler {
                     out.extend(self.merger.on_verdict(&key, event, verdict));
                 }
             }
+        }
+        for (key, event, via) in std::mem::take(&mut self.failed) {
+            log::debug!("verdict {key} event {event}: failed, no answer ({via})");
+            out.extend(self.merger.on_verdict(&key, event, Verdict::Failed));
         }
         out
     }
@@ -691,30 +726,29 @@ impl Labeler {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let Some(w) = &self.worker else {
-            return self.answer(key, event, Err("the model isn't ready"), "-");
+            return self.answer(key, event, "the model isn't ready");
         };
         let (epoch, shared) = (w.epoch, w.shared.clone());
-        let (tile, slot, via, headless) = match source {
-            None => return self.answer(key, event, Err("no video"), "-"),
-            Some(FrameSource::Tile(t)) => (t, None, "tile tap", false),
+        let (tile, slot, via, headless, launch) = match source {
+            None => return self.answer(key, event, "no video"),
+            Some(FrameSource::Tile(t)) => (t, None, "tile tap", false, None),
             Some(FrameSource::Headless(opts)) => {
                 let prefix = key.rsplit_once('/').map_or(key.as_str(), |(p, _)| p);
                 let counter = self.fetches.entry(prefix.to_owned()).or_default();
                 let Some(slot) = Slot::take(counter) else {
-                    return self.answer(key, event, Err("busy"), "headless");
+                    return self.answer(key, event, "busy");
                 };
                 self.next_headless += 1;
                 let tile = Tile::new(HEADLESS_TILE_ID + self.next_headless, key.clone());
-                // Never drawn: no repaint per frame.
-                let quiet: Repaint = Arc::new(|| {});
-                pipeline::spawn(
-                    tile.clone(),
-                    Source::Live(opts),
-                    HwMode::Off,
-                    quiet,
-                    &self.rt,
-                );
-                (tile, Some(slot), "headless sub-stream", true)
+                // Started by the capture task once the camera's previous headless tile is gone.
+                let previous = self.headless.insert(key.clone(), tile.clone());
+                (
+                    tile,
+                    Some(slot),
+                    "headless sub-stream",
+                    true,
+                    Some((opts, previous)),
+                )
             }
         };
         self.inflight.insert(
@@ -726,9 +760,28 @@ impl Labeler {
         );
         let tx = self.tx.clone();
         let repaint = self.repaint.clone();
+        let rt = self.rt.clone();
         self.rt.spawn(async move {
             let _slot = slot;
             let _stop = headless.then(|| StopOnDrop(tile.clone()));
+            if let Some((opts, previous)) = launch {
+                if let Some(old) = previous
+                    && !gone(&old, PREVIOUS_GONE).await
+                {
+                    let _ = tx.send(Msg::Done {
+                        epoch,
+                        key,
+                        event,
+                        result: Err("busy".into()),
+                        ms: 0,
+                        via,
+                    });
+                    return repaint();
+                }
+                // Never drawn: no repaint per frame.
+                let quiet: Repaint = Arc::new(|| {});
+                pipeline::spawn(tile.clone(), Source::Live(opts), HwMode::Off, quiet, &rt);
+            }
             let frames = match capture(&tile, &cancel).await {
                 Ok(f) => f,
                 Err(Fail::Cancelled) => return,
@@ -758,32 +811,13 @@ impl Labeler {
         });
     }
 
-    /// A failed verdict without capturing anything, delivered by the next [`poll`].
+    /// A failed verdict without capturing anything, delivered by the next [`poll`]. It
+    /// skips the epoch filter and the in-flight table: it must arrive whether or not a
+    /// worker runs, and leaves nothing behind.
     ///
     /// [`poll`]: Labeler::poll
-    fn answer(
-        &mut self,
-        key: ChannelKey,
-        event: u64,
-        result: Result<Vec<(Kind, f32)>, &str>,
-        via: &'static str,
-    ) {
-        let epoch = self.worker.as_ref().map_or(self.next_epoch, |w| w.epoch);
-        self.inflight.insert(
-            key.clone(),
-            Inflight {
-                event,
-                cancel: Arc::new(AtomicBool::new(false)),
-            },
-        );
-        let _ = self.tx.send(Msg::Done {
-            epoch,
-            key,
-            event,
-            result: result.map_err(str::to_owned),
-            ms: 0,
-            via,
-        });
+    fn answer(&mut self, key: ChannelKey, event: u64, why: &'static str) {
+        self.failed.push((key, event, why));
         (self.repaint)();
     }
 }
@@ -1011,6 +1045,108 @@ mod tests {
             assert_eq!(h, 1536 + u32::from(ch));
             assert!(!usual.contains(&h), "handle {h} is in use");
         }
+    }
+
+    fn labeler() -> (tokio::runtime::Runtime, Labeler) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let repaint: Repaint = Arc::new(|| {});
+        let l = Labeler::new(rt.handle().clone(), repaint);
+        (rt, l)
+    }
+
+    fn motion_edge(kind: Kind, at: i64) -> Edge {
+        Edge {
+            channel: 0,
+            kind,
+            active: true,
+            at,
+            origin: crate::alerts::Origin::Camera,
+        }
+    }
+
+    /// Opens a Both-mode event holding a Person, as the camera reports it; returns the
+    /// burst's event id.
+    fn held_person(l: &mut Labeler) -> u64 {
+        let mut actions = l.on_edge("a/ch0", Mode::Both, &motion_edge(Kind::Motion, 100), 100);
+        actions.extend(l.on_edge("a/ch0", Mode::Both, &motion_edge(Kind::Person, 101), 101));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Emit(_, e) if e.kind == Kind::Person)),
+            "held until the verdict"
+        );
+        actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Burst { event, .. } => Some(*event),
+                Action::Emit(..) => None,
+            })
+            .expect("a burst")
+    }
+
+    fn passes_person_as_camera(actions: &[Action]) -> bool {
+        actions.iter().any(|a| {
+            matches!(a, Action::Emit(_, e)
+                if e.kind == Kind::Person && e.origin == crate::alerts::Origin::Camera)
+        })
+    }
+
+    #[test]
+    fn checked_mode_fails_open_when_no_worker_runs() {
+        let (_rt, mut l) = labeler();
+        let event = held_person(&mut l);
+        l.start(Burst {
+            key: "a/ch0".into(),
+            event,
+            source: None,
+            params: Params::NORMAL,
+        });
+        assert!(passes_person_as_camera(&l.poll()));
+        assert!(l.inflight.is_empty(), "no ghost entry");
+    }
+
+    #[test]
+    fn checked_mode_fails_open_when_the_worker_dies_with_a_burst_in_flight() {
+        let (_rt, mut l) = labeler();
+        let event = held_person(&mut l);
+        l.worker = Some(Worker {
+            epoch: 1,
+            shared: Shared::new(),
+        });
+        l.inflight.insert(
+            "a/ch0".into(),
+            Inflight {
+                event,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        l.fail_worker("gone".into());
+        assert!(passes_person_as_camera(&l.poll()));
+    }
+
+    #[test]
+    fn a_new_headless_fetch_waits_for_the_old_tile_to_go() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let old = Tile::new(1, "old".into());
+            assert!(
+                !gone(&old, Duration::from_millis(100)).await,
+                "still running"
+            );
+            let waiting = tokio::spawn({
+                let old = old.clone();
+                async move { gone(&old, Duration::from_secs(5)).await }
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!waiting.is_finished());
+            old.stop();
+            assert!(waiting.await.unwrap());
+        });
     }
 
     #[test]
