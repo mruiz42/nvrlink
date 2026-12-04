@@ -120,6 +120,8 @@ pub struct Labels {
     pub sources: HashMap<ChannelKey, LabelSource>,
     /// Cameras with their own sensitivity (missing = the shared one).
     pub camera_sensitivity: HashMap<ChannelKey, Sensitivity>,
+    /// Draw what the last check found on the camera's tile (kept boxes and rejected ones).
+    pub show_boxes: bool,
 }
 
 impl Default for Labels {
@@ -130,6 +132,7 @@ impl Default for Labels {
             sensitivity: Sensitivity::Normal,
             sources: HashMap::new(),
             camera_sensitivity: HashMap::new(),
+            show_boxes: false,
         }
     }
 }

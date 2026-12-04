@@ -3217,6 +3217,20 @@ impl App {
                 kind.color(),
             );
         }
+        if !key.contains('@')
+            && let Some(ev) = self.evidence.latest(key.split('#').next().unwrap_or(key))
+            && (self.settings.labels.show_boxes || ev.test)
+        {
+            let video = fit(rect, res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32));
+            let view = if alone {
+                self.zoom.view()
+            } else {
+                crate::render::FULL_VIEW
+            };
+            if draw_evidence(painter, ev, video, view) {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+        }
         let error = st.as_ref().and_then(|s| s.error.clone());
         let has_video = self.has_video.contains(&id);
         if !has_video || error.is_some() {
@@ -3719,6 +3733,103 @@ fn retry_button(ui: &egui::Ui, id: Id, center: egui::Pos2, label: &str) -> bool 
 }
 
 /// Overlay text on video: a translucent rounded backing keeps it legible on any picture.
+/// How long a check's boxes stay on its tile, and how much of that they fade out in.
+const BOXES_SHOWN: Duration = Duration::from_secs(10);
+const BOXES_FADE: Duration = Duration::from_secs(3);
+
+/// Opacity (0..=1) of a check's boxes `age` after it was judged; 0 once they are gone.
+fn boxes_opacity(age: Duration) -> f32 {
+    if age >= BOXES_SHOWN {
+        return 0.0;
+    }
+    let left = BOXES_SHOWN - age;
+    (left.as_secs_f32() / BOXES_FADE.as_secs_f32()).min(1.0)
+}
+
+/// Draws the boxes of `ev`'s best frame on the video rectangle `video` (under zoom `view`):
+/// kept ones solid in their kind's colour with label and score, rejected ones grey and
+/// dashed with the reason, and a "2 s ago" tag. Returns whether anything is shown (the
+/// caller keeps repainting while it fades).
+fn draw_evidence(
+    painter: &egui::Painter,
+    ev: &crate::evidence::Evidence,
+    video: Rect,
+    view: [f32; 4],
+) -> bool {
+    let age = ev.at.elapsed();
+    let alpha = boxes_opacity(age);
+    if alpha <= 0.0 {
+        return false;
+    }
+    for b in ev
+        .report
+        .boxes
+        .iter()
+        .filter(|b| b.frame == ev.report.best_frame)
+    {
+        let Some(r) = crate::evidence::to_screen(b.bbox, video, view) else {
+            continue;
+        };
+        let kept = b.reason == detect::Reason::Kept;
+        let (color, text) = if kept {
+            (
+                crate::evidence::label_color(b.label),
+                format!("{} {:.2}", kind_name(b.label), b.score),
+            )
+        } else {
+            (
+                Color32::from_gray(170),
+                format!("{} {:.2}", detect::report::reason_text(b.reason), b.score),
+            )
+        };
+        let color = color.gamma_multiply(alpha);
+        if kept {
+            painter.rect_stroke(r, 0.0, Stroke::new(2.0, color), StrokeKind::Outside);
+        } else {
+            let corners = [
+                r.left_top(),
+                r.right_top(),
+                r.right_bottom(),
+                r.left_bottom(),
+                r.left_top(),
+            ];
+            painter.extend(egui::Shape::dashed_line(
+                &corners,
+                Stroke::new(1.0, color),
+                5.0,
+                4.0,
+            ));
+        }
+        overlay_text(
+            painter,
+            r.left_top() + vec2(2.0, -1.0),
+            Align2::LEFT_BOTTOM,
+            &text,
+            12.0,
+            color,
+        );
+    }
+    let ago = format!("{} s ago", age.as_secs());
+    overlay_text(
+        painter,
+        video.left_top() + vec2(8.0, 26.0),
+        Align2::LEFT_TOP,
+        &ago,
+        11.0,
+        Color32::from_gray(210).gamma_multiply(alpha),
+    );
+    true
+}
+
+/// The kind a detector label counts as, in words.
+fn kind_name(l: detect::Label) -> &'static str {
+    match l {
+        detect::Label::Person => "Person",
+        detect::Label::Vehicle => "Vehicle",
+        detect::Label::Animal => "Animal",
+    }
+}
+
 fn overlay_text(
     p: &egui::Painter,
     pos: egui::Pos2,
@@ -3862,6 +3973,7 @@ impl App {
             inject_at: Some(Instant::now() + Duration::from_secs(3)),
         });
         self.settings.labels.enabled = true;
+        self.settings.labels.show_boxes = true;
         // Nothing real happens in a screenshot run: no desktop notification, no chime.
         self.settings.alerts.notify = false;
         self.settings.alerts.sound = false;
@@ -4359,6 +4471,17 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn detection_boxes_fade_out_over_ten_seconds() {
+        use super::boxes_opacity;
+        let secs = std::time::Duration::from_secs_f32;
+        assert_eq!(boxes_opacity(secs(0.0)), 1.0);
+        assert_eq!(boxes_opacity(secs(7.0)), 1.0);
+        assert!((boxes_opacity(secs(8.5)) - 0.5).abs() < 1e-3);
+        assert_eq!(boxes_opacity(secs(10.0)), 0.0);
+        assert_eq!(boxes_opacity(secs(60.0)), 0.0);
+    }
+
     #[test]
     fn a_control_follows_its_mode_before_what_the_camera_said() {
         use super::{ControlMode as M, control_shown};

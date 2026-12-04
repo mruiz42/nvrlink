@@ -976,6 +976,16 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
     });
 
     group(ui, |ui| {
+        toggle(
+            ui,
+            &mut l.show_boxes,
+            "Show detection boxes on tiles",
+            "Draws what the last check saw on the camera's tile for ten seconds: solid \
+             boxes for what counted, grey dashed ones for what didn't, with the reason.",
+        );
+    });
+
+    group(ui, |ui| {
         ui.label(RichText::new("Privacy").size(14.0));
         help(
             ui,
