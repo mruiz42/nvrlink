@@ -970,7 +970,7 @@ mod tests {
         assert!(s.offer(ms(300))); // t0
         for t in (340..1300).step_by(40) {
             // Frames before t0 + 1 s are skipped.
-            assert_eq!(s.offer(ms(t)), false, "{t}");
+            assert!(!s.offer(ms(t)), "{t}");
         }
         assert!(s.offer(ms(1300))); // +1 s
         assert!(!s.offer(ms(1340)));
