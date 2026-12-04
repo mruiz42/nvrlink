@@ -369,7 +369,6 @@ fn download(spec: &ModelSpec, dir: &Path, progress: &Progress) -> Result<PathBuf
 /// Shows the native "open file" dialog for a model file. Blocking and modal: call it from the
 /// UI thread (macOS requires that) and hand the path to [`ModelManager::start_load_file`].
 /// `None` if the user cancelled.
-#[allow(dead_code)] // wired in slice 9/10
 pub fn pick_model_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Load model file")
@@ -400,7 +399,6 @@ struct Job {
 
 /// Result of the latest "Load model file…".
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // wired in slice 9/10
 pub enum LoadStatus {
     Idle,
     /// Hashing or copying the picked file.
@@ -428,7 +426,6 @@ pub struct ModelManager {
     load: LoadStatus,
 }
 
-#[allow(dead_code)] // wired in slice 9/10
 impl ModelManager {
     /// A manager for the platform's store directory. All states start as `Checking`; call
     /// [`start_check`](Self::start_check) next.

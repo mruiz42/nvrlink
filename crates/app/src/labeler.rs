@@ -508,8 +508,6 @@ impl Labeler {
         }
     }
 
-    // For the Settings page (slice 10), which shows loading and failure.
-    #[allow(dead_code)]
     pub fn state(&self) -> &RunState {
         &self.state
     }

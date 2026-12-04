@@ -84,8 +84,6 @@ impl Default for Labels {
     }
 }
 
-// Wired in slice 9/10 (labeler and Settings UI).
-#[allow(dead_code)]
 impl Labels {
     /// The camera's chosen source (Automatic when it has none).
     pub fn source_for(&self, key: &str) -> LabelSource {
