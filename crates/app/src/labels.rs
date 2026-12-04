@@ -89,6 +89,9 @@ struct Event {
     start: i64,
     motion_open: bool,
     motion_end: Option<i64>,
+    /// "Always watch" sees movement on this camera (its own flag, like `motion_open`).
+    watch_open: bool,
+    watch_end: Option<i64>,
     /// Kinds nvrlink found so far.
     found: Vec<Kind>,
     /// A verdict (not a failure) arrived.
@@ -103,8 +106,37 @@ struct Event {
 }
 
 impl Event {
+    fn new(id: u64, mode: Mode, start: i64) -> Self {
+        Self {
+            id,
+            mode,
+            start,
+            motion_open: false,
+            motion_end: None,
+            watch_open: false,
+            watch_end: None,
+            found: Vec::new(),
+            checked: false,
+            failed: false,
+            bursts: 0,
+            next_burst: 0,
+            inflight: None,
+            held: Vec::new(),
+        }
+    }
+
+    /// Something (the camera's motion or the watch) still sees movement.
+    fn active(&self) -> bool {
+        self.motion_open || self.watch_open
+    }
+
+    /// When the movement last ended, if it has.
+    fn last_end(&self) -> Option<i64> {
+        self.motion_end.max(self.watch_end)
+    }
+
     fn deadline(&self) -> i64 {
-        self.motion_end
+        self.last_end()
             .unwrap_or(self.start)
             .max(self.start + CLASSIFY_WINDOW)
             + TAIL
@@ -112,7 +144,7 @@ impl Event {
 
     fn wants_recheck(&self, now: i64) -> bool {
         self.mode != Mode::Camera
-            && self.motion_open
+            && self.active()
             && self.inflight.is_none()
             && self.bursts < MAX_BURSTS
             && now >= self.next_burst
@@ -251,20 +283,7 @@ impl Merger {
         if e.active {
             if event.is_none() {
                 self.next_event += 1;
-                let mut ev = Event {
-                    id: self.next_event,
-                    mode,
-                    start: e.at,
-                    motion_open: false,
-                    motion_end: None,
-                    found: Vec::new(),
-                    checked: false,
-                    failed: false,
-                    bursts: 0,
-                    next_burst: 0,
-                    inflight: None,
-                    held: Vec::new(),
-                };
+                let mut ev = Event::new(self.next_event, mode, e.at);
                 if mode != Mode::Camera {
                     ev.started_burst(now);
                     sink.burst(ev.id);
@@ -278,7 +297,10 @@ impl Merger {
                 if e.kind == Kind::Motion {
                     ev.motion_open = false;
                     ev.motion_end = Some(e.at);
-                    sink.close_nvrlink(e.at);
+                    // The watch may still see movement: then nvrlink's kinds go on.
+                    if !ev.watch_open {
+                        sink.close_nvrlink(e.at);
+                    }
                 }
                 if let Some(h) = ev.held.iter_mut().find(|h| h.kind == e.kind) {
                     h.end = Some(e.at); // decided with the start, at the verdict
@@ -286,6 +308,57 @@ impl Merger {
                 }
             }
             sink.close(e.kind, Who::Camera, e.at, Origin::Camera);
+        }
+        out
+    }
+
+    /// "Always watch" saw movement start (`active`) or end on camera `key` at device-local
+    /// time `now`. It opens an event like a motion start, with a burst, but sends no Motion
+    /// edge: the watch only triggers checks. For a camera whose labels are nvrlink's
+    /// (`Nvrlink` or `Either`); `Camera` and `Both` ignore it.
+    pub fn on_watch(
+        &mut self,
+        key: &str,
+        channel: u8,
+        mode: Mode,
+        active: bool,
+        now: i64,
+    ) -> Vec<Action> {
+        let mut out = Vec::new();
+        if !matches!(mode, Mode::Nvrlink | Mode::Either) {
+            return out;
+        }
+        let cam = self.cams.entry(key.to_owned()).or_default();
+        cam.channel = channel;
+        let Cam {
+            channel,
+            holders,
+            event,
+        } = cam;
+        let mut sink = Sink {
+            key,
+            channel: *channel,
+            holders,
+            out: &mut out,
+        };
+        if active {
+            if event.is_none() {
+                self.next_event += 1;
+                let mut ev = Event::new(self.next_event, mode, now);
+                ev.started_burst(now);
+                sink.burst(ev.id);
+                *event = Some(ev);
+            }
+            if let Some(ev) = event.as_mut() {
+                ev.watch_open = true;
+                ev.watch_end = None;
+            }
+        } else if let Some(ev) = event.as_mut() {
+            ev.watch_open = false;
+            ev.watch_end = Some(now);
+            if !ev.motion_open {
+                sink.close_nvrlink(now);
+            }
         }
         out
     }
@@ -362,8 +435,8 @@ impl Merger {
                     Mode::Nvrlink | Mode::Either => {
                         for kind in new {
                             sink.open(kind, Who::Nvrlink, ev.start, Origin::Nvrlink);
-                            // The motion is already over: nothing would end it later.
-                            if let (false, Some(end)) = (ev.motion_open, ev.motion_end) {
+                            // The movement is already over: nothing would end it later.
+                            if let (false, Some(end)) = (ev.active(), ev.last_end()) {
                                 sink.close(kind, Who::Nvrlink, end, Origin::Nvrlink);
                             }
                         }
@@ -397,11 +470,11 @@ impl Merger {
             if ev.inflight.is_some_and(|t| now - t >= BURST_STALE) {
                 ev.inflight = None;
             }
-            if !ev.motion_open && now >= ev.deadline() {
+            if !ev.active() && now >= ev.deadline() {
                 if ev.mode == Mode::Both {
                     ev.release(&mut sink);
                 }
-                sink.close_nvrlink(ev.motion_end.unwrap_or(now));
+                sink.close_nvrlink(ev.last_end().unwrap_or(now));
                 *event = None;
             } else if ev.wants_recheck(now) {
                 ev.started_burst(now);
@@ -828,5 +901,89 @@ mod tests {
         r.edge(Mode::Nvrlink, Motion, true, 100);
         r.m.forget("192.0.2.10:9000/");
         assert!(r.m.cams.is_empty());
+    }
+
+    // --- always watch
+
+    impl Rig {
+        fn watch(&mut self, mode: Mode, active: bool, at: i64) {
+            let a = self.m.on_watch(K, 0, mode, active, at);
+            self.take(a);
+        }
+    }
+
+    #[test]
+    fn a_watch_start_asks_for_a_burst_and_sends_no_motion_edge() {
+        let mut r = Rig::new();
+        r.watch(Mode::Nvrlink, true, 100);
+        assert_eq!(r.bursts, vec![1]);
+        assert!(r.emitted.is_empty(), "no Motion edge, no alert yet");
+        r.verdict(1, found(&[Person]));
+        assert_eq!(r.sent(), vec![(Person, true, 100, Origin::Nvrlink)]);
+        assert!(r.emitted.iter().all(|e| e.kind != Motion));
+    }
+
+    #[test]
+    fn a_watch_keeps_the_event_open_and_rechecks_until_something_is_found() {
+        let mut r = Rig::new();
+        r.watch(Mode::Nvrlink, true, 100);
+        r.verdict(1, found(&[]));
+        for now in 101..140 {
+            r.tick(now);
+        }
+        assert!(
+            r.bursts.len() >= 2,
+            "rechecks while the watch sees movement"
+        );
+        assert!(r.m.has_events());
+        r.verdict(r.bursts[r.bursts.len() - 1], found(&[Vehicle]));
+        let n = r.bursts.len();
+        for now in 140..160 {
+            r.tick(now);
+        }
+        assert_eq!(r.bursts.len(), n, "no more once something was found");
+    }
+
+    #[test]
+    fn the_end_of_a_watch_closes_nvrlinks_alert_and_the_event() {
+        let mut r = Rig::new();
+        r.watch(Mode::Nvrlink, true, 100);
+        r.verdict(1, found(&[Person]));
+        assert_eq!(r.alerts()[0].end, None);
+        r.watch(Mode::Nvrlink, false, 110);
+        assert_eq!(r.alerts()[0].end, Some(110));
+        for now in 111..200 {
+            r.tick(now);
+        }
+        assert!(!r.m.has_events(), "the event closed after its tail");
+    }
+
+    #[test]
+    fn a_watch_and_the_cameras_motion_share_one_event() {
+        let mut r = Rig::new();
+        r.watch(Mode::Nvrlink, true, 100);
+        r.edge(Mode::Nvrlink, Motion, true, 102);
+        assert_eq!(r.bursts, vec![1], "the motion joins the watch's event");
+        r.verdict(1, found(&[Person]));
+        // The camera's motion ends but the watch still sees movement: the alert goes on.
+        r.edge(Mode::Nvrlink, Motion, false, 105);
+        assert_eq!(
+            r.alerts().iter().find(|a| a.kind == Person).unwrap().end,
+            None
+        );
+        r.watch(Mode::Nvrlink, false, 108);
+        assert_eq!(
+            r.alerts().iter().find(|a| a.kind == Person).unwrap().end,
+            Some(108)
+        );
+    }
+
+    #[test]
+    fn a_watch_is_ignored_for_camera_and_both_modes() {
+        for mode in [Mode::Camera, Mode::Both] {
+            let mut r = Rig::new();
+            r.watch(mode, true, 100);
+            assert!(r.bursts.is_empty() && r.emitted.is_empty() && !r.m.has_events());
+        }
     }
 }

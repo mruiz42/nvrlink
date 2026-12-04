@@ -480,6 +480,8 @@ pub struct App {
     // --- AI labels (#11) ---
     /// nvrlink's own labels for cameras without (or with unwanted) built-in AI.
     labeler: Labeler,
+    /// "Always watch": cameras whose movement nvrlink looks for itself.
+    watcher: crate::watch::Watcher,
     /// When the merger was last given the time.
     label_tick: Instant,
     /// What the AI checks saw: the latest per camera and one per alert.
@@ -654,6 +656,7 @@ impl App {
     pub fn new(init: Init) -> Self {
         let next_id = init.channels.len() as u64;
         let labeler = Labeler::new(init.rt.handle().clone(), init.repaint.clone());
+        let watcher = crate::watch::Watcher::new(init.rt.handle().clone(), init.repaint.clone());
         let mut app = Self {
             login: init.login,
             remembered: None,
@@ -674,6 +677,7 @@ impl App {
             fake: init.fake,
             model: ModelManager::new(),
             labeler,
+            watcher,
             label_tick: Instant::now(),
             evidence: Default::default(),
             just_judged: HashMap::new(),
@@ -1347,6 +1351,11 @@ impl App {
                 None => self.models_view(),
             },
             detected: &self.detected,
+            watched: self
+                .channels
+                .iter()
+                .filter_map(|c| Some((c.name.clone(), self.watcher.cpu(&c.key)?)))
+                .collect(),
         };
         let before = self.settings.clone();
         let action = egui::CentralPanel::default()
@@ -1526,6 +1535,15 @@ impl App {
             }
             let mode = self.label_mode(&prefix, &key, e.channel);
             actions.extend(self.labeler.on_edge(&key, mode, &e, now));
+        }
+        for m in self.watcher.poll() {
+            let Some(mode) = self.mode_of_key(&m.key) else {
+                continue;
+            };
+            let Some(channel) = m.key.rsplit_once("ch").and_then(|(_, n)| n.parse().ok()) else {
+                continue;
+            };
+            actions.extend(self.labeler.on_watch(&m.key, channel, mode, m.active, now));
         }
         if self.label_tick.elapsed() >= Duration::from_millis(500) {
             self.label_tick = Instant::now();
@@ -3879,6 +3897,19 @@ fn draw_evidence(
     true
 }
 
+/// Whether the camera's device already has [`crate::watch::MAX_WATCH_PER_DEVICE`] cameras
+/// watched (not counting this one).
+fn watch_full(labels: &crate::settings::Labels, key: &str) -> bool {
+    let prefix = |k: &str| k.rsplit_once("ch").map(|(p, _)| p.to_owned());
+    let device = prefix(key);
+    labels
+        .watch
+        .iter()
+        .filter(|(k, on)| **on && k.as_str() != key && prefix(k) == device)
+        .count()
+        >= crate::watch::MAX_WATCH_PER_DEVICE
+}
+
 fn overlay_text(
     p: &egui::Painter,
     pos: egui::Pos2,
@@ -4018,8 +4049,9 @@ impl App {
         if !fake::labels_requested() {
             return;
         }
+        let watch = fake::watch_requested();
         self.fake_labels = Some(FakeLabels {
-            inject_at: Some(Instant::now() + Duration::from_secs(3)),
+            inject_at: (!watch).then(|| Instant::now() + Duration::from_secs(3)),
             enlarge: fake::enlarge_requested(),
         });
         self.panel_open = true;
@@ -4034,6 +4066,11 @@ impl App {
         }
         self.settings.labels.enabled = true;
         self.settings.labels.show_boxes = true;
+        if watch {
+            self.settings
+                .labels
+                .set_watch(&fake::no_ai_key(self.channels.len()), true);
+        }
         // Nothing real happens in a screenshot run: no desktop notification, no chime.
         self.settings.alerts.notify = false;
         self.settings.alerts.sound = false;
@@ -4103,11 +4140,51 @@ impl App {
             .sync_model(want, self.settings.labels.detector_threads());
         self.labeler.set_log_checks(self.settings.labels.log_checks);
         self.sync_preroll();
+        self.sync_watch();
         // Re-checks and event closes come from the merger's clock: wake up once a second
         // while it may matter, also when the detector stopped (held kinds still must pass).
         if self.labeler.ready() || self.labeler.has_events() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+    }
+
+    /// Makes the watched cameras match the settings: labels and alerts on, the camera's
+    /// labels from nvrlink, at most [`watch::MAX_WATCH_PER_DEVICE`] per device.
+    fn sync_watch(&mut self) {
+        let mut wanted = Vec::new();
+        if self.settings.labels.enabled && self.settings.alerts.enabled {
+            let mut per_device: HashMap<String, usize> = HashMap::new();
+            for ch in &self.channels {
+                if !self.settings.labels.watching(&ch.key)
+                    || !self.mode_of_key(&ch.key).is_some_and(|m| {
+                        m != crate::settings::Mode::Camera && m != crate::settings::Mode::Both
+                    })
+                {
+                    continue;
+                }
+                let prefix = ch.key.rsplit_once("ch").map_or("", |(p, _)| p).to_owned();
+                let n = per_device.entry(prefix).or_default();
+                if *n >= crate::watch::MAX_WATCH_PER_DEVICE {
+                    continue;
+                }
+                let tile = self.running_tile(&ch.key);
+                let headless = match &ch.source {
+                    Source::Live(o) => Some(labeler::headless_opts(o, StreamKind::Sub)),
+                    _ => None,
+                };
+                if tile.is_none() && headless.is_none() {
+                    continue;
+                }
+                *n += 1;
+                wanted.push(crate::watch::Want {
+                    key: ch.key.clone(),
+                    tile,
+                    headless,
+                    pre_event: self.settings.labels.pre_event,
+                });
+            }
+        }
+        self.watcher.sync(wanted);
     }
 
     /// Keeps the pre-event ring on exactly for the live tiles of cameras that use nvrlink's
@@ -4183,13 +4260,11 @@ impl App {
 
     /// The tile or headless fetch a check of `key` reads its frames from.
     fn frame_source(&self, key: &str) -> Option<FrameSource> {
-        let tile = ["#hd", "#sd", ""]
-            .iter()
-            .filter_map(|tag| self.running.get(&format!("{key}{tag}")))
-            .map(|r| &r.tile)
-            .find(|t| !t.stopped());
+        // A shown tile first, then the watch's own stream (the same preview handle a
+        // headless fetch would use), else a short fetch.
+        let tile = self.running_tile(key).or_else(|| self.watcher.tile(key));
         match (tile, self.channels.iter().find(|c| c.key == key)) {
-            (Some(t), _) => Some(FrameSource::Tile(t.clone())),
+            (Some(t), _) => Some(FrameSource::Tile(t)),
             (
                 None,
                 Some(Channel {
@@ -4205,6 +4280,15 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// The camera's running tile on any stream (also one hidden for a few seconds).
+    fn running_tile(&self, key: &str) -> Option<Arc<Tile>> {
+        ["#hd", "#sd", ""]
+            .iter()
+            .filter_map(|tag| self.running.get(&format!("{key}{tag}")))
+            .map(|r| r.tile.clone())
+            .find(|t| !t.stopped())
     }
 
     /// Where the labels of camera `key` (a live or fake-device camera) come from now.
@@ -4236,6 +4320,7 @@ impl App {
             .mode_of_key(&key)
             .unwrap_or(crate::settings::Mode::Camera);
         let ev = self.evidence.latest(&key).cloned();
+        let watch_full = watch_full(&self.settings.labels, &key);
         let action = egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -4250,6 +4335,8 @@ impl App {
                         evidence: ev.as_ref(),
                         test: self.labeler.test_state(&key),
                         detector_ready: self.labeler.ready(),
+                        watch_full,
+                        watch_cpu: self.watcher.cpu(&key),
                     },
                 )
             })

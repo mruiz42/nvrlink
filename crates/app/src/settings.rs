@@ -313,8 +313,6 @@ impl Labels {
         self.watch.get(key).copied().unwrap_or(false)
     }
 
-    // Used by the Always watch toggle once that is built.
-    #[allow(dead_code)]
     pub fn set_watch(&mut self, key: &str, on: bool) {
         if on {
             self.watch.insert(key.to_owned(), true);

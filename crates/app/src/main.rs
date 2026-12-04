@@ -28,6 +28,7 @@ mod settings_ui;
 mod snapshot;
 mod talk;
 mod tune_ui;
+mod watch;
 mod zoom;
 
 use std::net::IpAddr;

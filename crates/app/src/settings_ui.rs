@@ -75,6 +75,8 @@ pub struct Context<'a> {
     pub models: ModelsView,
     /// What each camera last reported about PTZ and talk, by camera key.
     pub detected: &'a std::collections::HashMap<String, Detected>,
+    /// The cameras "Always watch" looks at, with what each costs in cores (0.05 = 5 %).
+    pub watched: Vec<(String, f32)>,
 }
 
 /// What a camera last said it can do (None: not asked yet).
@@ -973,6 +975,36 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
             "Low reports only clear, well-lit objects. High also reports small, far or dim \
              ones, and more false alarms. A camera can have its own under Alerts.",
         );
+    });
+
+    group(ui, |ui| {
+        ui.label(RichText::new("Always watch").size(14.0));
+        if cx.watched.is_empty() {
+            help(
+                ui,
+                "No camera is watched. Turn it on per camera in the Tune AI tab of the \
+                 right panel, for cameras whose own motion detection misses things.",
+            );
+        } else {
+            let total: f32 = cx.watched.iter().map(|(_, c)| c).sum();
+            ui.label(format!(
+                "{} camera{}, {} of one core",
+                cx.watched.len(),
+                if cx.watched.len() == 1 { "" } else { "s" },
+                crate::tune_ui::percent_of_core(total)
+            ));
+            for (name, cpu) in &cx.watched {
+                help(
+                    ui,
+                    &format!("{name}: {}", crate::tune_ui::percent_of_core(*cpu)),
+                );
+            }
+            help(
+                ui,
+                "Watching a camera that isn't on screen opens one more sub-stream on its \
+                 recorder. A camera already shown costs only the comparison.",
+            );
+        }
     });
 
     group(ui, |ui| {

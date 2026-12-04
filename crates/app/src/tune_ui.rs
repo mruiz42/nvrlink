@@ -36,6 +36,10 @@ pub struct TuneCtx<'a> {
     pub test: Option<&'a TestState>,
     /// The detector is loaded and can judge.
     pub detector_ready: bool,
+    /// The camera's device already has the most cameras watched.
+    pub watch_full: bool,
+    /// What watching the camera costs now, in cores, while it is watched.
+    pub watch_cpu: Option<f32>,
 }
 
 /// What the tab keeps between frames: the texture of the picture it shows.
@@ -61,6 +65,8 @@ impl TuneUi {
             evidence,
             test,
             detector_ready,
+            watch_full,
+            watch_cpu,
         } = c;
         let mut action = None;
         ui.add_space(4.0);
@@ -99,10 +105,31 @@ impl TuneUi {
         stream_row(ui, labels, key);
         if matches!(mode, Mode::Nvrlink | Mode::Either) {
             let mut on = labels.watching(key);
-            ui.add_enabled_ui(false, |ui| {
-                ui.checkbox(&mut on, "Always watch")
-                    .on_disabled_hover_text("Coming in a later step");
+            // Turning it off is always possible; turning it on needs room on the device.
+            let enabled = on || !watch_full;
+            ui.add_enabled_ui(enabled, |ui| {
+                if ui
+                    .checkbox(&mut on, "Always watch")
+                    .on_hover_text(
+                        "nvrlink looks for movement itself, for a camera whose own motion \
+                         detection misses things. It only starts checks; it never raises a \
+                         plain motion alert.",
+                    )
+                    .on_disabled_hover_text(format!(
+                        "At most {} cameras per device are watched",
+                        crate::watch::MAX_WATCH_PER_DEVICE
+                    ))
+                    .changed()
+                {
+                    labels.set_watch(key, on);
+                }
             });
+            if let Some(cpu) = watch_cpu {
+                ui.weak(format!(
+                    "Watching costs {} of one core",
+                    percent_of_core(cpu)
+                ));
+            }
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -171,6 +198,15 @@ impl TuneUi {
         }
         ui.add_space(4.0);
         box_list(ui, ev);
+    }
+}
+
+/// "about 7 %", or "less than 1 %" for next to nothing.
+pub fn percent_of_core(cores: f32) -> String {
+    if cores < 0.01 {
+        "less than 1 %".to_owned()
+    } else {
+        format!("about {:.0} %", cores * 100.0)
     }
 }
 
@@ -289,6 +325,12 @@ mod tests {
             shared,
             "others still follow the shared choice"
         );
+    }
+
+    #[test]
+    fn small_costs_read_as_less_than_one_percent() {
+        assert_eq!(percent_of_core(0.004), "less than 1 %");
+        assert_eq!(percent_of_core(0.073), "about 7 %");
     }
 
     #[test]

@@ -43,6 +43,8 @@ pub struct TileStatus {
     pub backend: Option<&'static str>,
     pub res: Option<(u32, u32)>,
     pub fps: f32,
+    /// Seconds spent decoding per second (0.1 = a tenth of one core), updated with `fps`.
+    pub decode_load: f32,
     /// Playback: device-local time (seconds, see `clock`) of the newest frame.
     pub pos: Option<i64>,
     /// What the device agreed to at login.
@@ -820,6 +822,7 @@ fn decode_loop(
     let mut seen_key = false;
     let mut errors = 0u32;
     let (mut fps_frames, mut fps_t0) = (0u32, Instant::now());
+    let mut decode_busy = Duration::ZERO;
     // Playback position of frames not shown yet, by timestamp (see `Au::pos`).
     let mut positions: HashMap<i64, i64> = HashMap::new();
     // Fell behind the clock: drop frames until a key frame near it (the reader starts
@@ -878,7 +881,10 @@ fn decode_loop(
         }
         let d = dec.as_mut().unwrap();
         lock(&tile.status).codec = Some(d.codec().name());
-        match d.decode(&au.data, au.pts_us) {
+        let decode_began = Instant::now();
+        let decoded = d.decode(&au.data, au.pts_us);
+        decode_busy += decode_began.elapsed();
+        match decoded {
             Ok(frames) => {
                 errors = 0;
                 for f in frames {
@@ -887,6 +893,8 @@ fn decode_loop(
                     let mut s = lock(&tile.status);
                     if el >= Duration::from_secs(1) {
                         s.fps = fps_frames as f32 / el.as_secs_f32();
+                        s.decode_load = decode_busy.as_secs_f32() / el.as_secs_f32();
+                        decode_busy = Duration::ZERO;
                         log::debug!("tile {} {}: {:.1} fps", tile.id, tile.name, s.fps);
                         (fps_frames, fps_t0) = (0, Instant::now());
                     }

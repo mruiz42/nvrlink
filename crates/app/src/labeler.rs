@@ -721,6 +721,18 @@ impl Labeler {
         self.merger.on_edge(key, mode, e, now)
     }
 
+    /// "Always watch" saw movement start or end (see [`Merger::on_watch`]).
+    pub fn on_watch(
+        &mut self,
+        key: &str,
+        channel: u8,
+        mode: Mode,
+        active: bool,
+        now: i64,
+    ) -> Vec<Action> {
+        self.merger.on_watch(key, channel, mode, active, now)
+    }
+
     /// Advance the merger's clock (see [`Merger::tick`]).
     pub fn tick(&mut self, now: i64) -> Vec<Action> {
         self.merger.tick(now)
