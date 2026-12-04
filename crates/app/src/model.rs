@@ -34,7 +34,6 @@ const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Where the models are stored: `~/Library/Application Support/nvrlink/models` (macOS),
 /// `%LOCALAPPDATA%\nvrlink\models` (Windows; local rather than roaming because of the size),
 /// `$XDG_DATA_HOME/nvrlink/models` or `~/.local/share/nvrlink/models` (elsewhere).
-#[allow(dead_code)] // wired in slice 9/10
 pub fn store_dir() -> Option<PathBuf> {
     store_dir_from(|k| {
         std::env::var_os(k)
@@ -144,7 +143,6 @@ impl Progress {
 
 /// What the Settings page shows for one model size.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // wired in slice 9/10
 pub enum ModelState {
     /// No file in the store.
     NotDownloaded,
@@ -371,7 +369,6 @@ fn download(spec: &ModelSpec, dir: &Path, progress: &Progress) -> Result<PathBuf
 /// Shows the native "open file" dialog for a model file. Blocking and modal: call it from the
 /// UI thread (macOS requires that) and hand the path to [`ModelManager::start_load_file`].
 /// `None` if the user cancelled.
-#[allow(dead_code)] // wired in slice 9/10
 pub fn pick_model_file() -> Option<PathBuf> {
     rfd::FileDialog::new()
         .set_title("Load model file")
@@ -402,7 +399,6 @@ struct Job {
 
 /// Result of the latest "Load model file…".
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // wired in slice 9/10
 pub enum LoadStatus {
     Idle,
     /// Hashing or copying the picked file.
@@ -421,7 +417,6 @@ pub enum LoadStatus {
 ///
 /// [`poll`]: ModelManager::poll
 /// [`busy`]: ModelManager::busy
-#[allow(dead_code)] // wired in slice 9/10
 pub struct ModelManager {
     /// The store directory, or why there isn't one.
     dir: Result<PathBuf, String>,
@@ -431,7 +426,6 @@ pub struct ModelManager {
     load: LoadStatus,
 }
 
-#[allow(dead_code)] // wired in slice 9/10
 impl ModelManager {
     /// A manager for the platform's store directory. All states start as `Checking`; call
     /// [`start_check`](Self::start_check) next.
@@ -492,6 +486,7 @@ impl ModelManager {
 
     /// The verified model file for `spec`, if it is Ready. This is the only path that may go to
     /// `Detector::load`.
+    #[allow(dead_code)] // wired in slice 9 (labeler)
     pub fn ready_path(&self, spec: &ModelSpec) -> Option<PathBuf> {
         let i = index(spec)?;
         match (&self.dir, &self.states[i], &self.job) {
@@ -501,6 +496,7 @@ impl ModelManager {
     }
 
     /// Verifies what is in the store and deletes leftover `.part` files, on a thread.
+    #[allow(dead_code)] // wired in slice 9 (startup check)
     pub fn start_check(&mut self) -> Result<(), String> {
         let dir = self.job_dir()?;
         let (tx, rx) = mpsc::channel();

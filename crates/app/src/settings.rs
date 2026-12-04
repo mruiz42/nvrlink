@@ -26,8 +26,6 @@ pub struct Settings {
 /// How strict the detector is about what counts as found. Maps to score, motion and box-size
 /// limits in the detector.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-// Wired in slice 9/10 (labeler and Settings UI).
-#[allow(dead_code)]
 pub enum Sensitivity {
     Low,
     #[default]
@@ -37,8 +35,6 @@ pub enum Sensitivity {
 
 /// Where the labels for a camera's alerts come from (the choice in Settings, per camera).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-// Wired in slice 9/10 (labeler and Settings UI).
-#[allow(dead_code)]
 pub enum LabelSource {
     /// nvrlink for cameras without built-in AI, the camera's own otherwise. Stored as no entry.
     #[default]
@@ -66,8 +62,6 @@ pub enum Mode {
 /// nvrlink's own labels: the model, the sensitivity and the per-camera choices.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-// Wired in slice 9/10 (labeler and Settings UI).
-#[allow(dead_code)]
 pub struct Labels {
     /// Run the detector. Off until the user turns it on (it needs a model download).
     pub enabled: bool,
@@ -92,8 +86,6 @@ impl Default for Labels {
     }
 }
 
-// Wired in slice 9/10 (labeler and Settings UI).
-#[allow(dead_code)]
 impl Labels {
     /// The camera's chosen source (Automatic when it has none).
     pub fn source_for(&self, key: &str) -> LabelSource {
@@ -110,6 +102,7 @@ impl Labels {
     }
 
     /// The camera's sensitivity: its own, or the shared one.
+    #[allow(dead_code)] // wired in slice 9 (labeler)
     pub fn sensitivity_for(&self, key: &str) -> Sensitivity {
         self.camera_sensitivity
             .get(key)

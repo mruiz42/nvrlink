@@ -3,10 +3,14 @@
 
 use eframe::egui::{self, Color32, RichText, vec2};
 
+use detect::{MODELS, ModelSpec};
+
+use crate::alerts::AiCaps;
 use crate::app::ERROR_TEXT;
 use crate::layout::Pin;
+use crate::model::{LoadStatus, ModelState};
 use crate::playback::Kind;
-use crate::settings::{Resolution, Settings};
+use crate::settings::{LabelSource, Labels, Mode, Resolution, Sensitivity, Settings};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
@@ -15,6 +19,7 @@ pub enum Section {
     Video,
     Display,
     Alerts,
+    Labels,
     About,
 }
 
@@ -26,16 +31,18 @@ impl Section {
             "video" => Section::Video,
             "display" => Section::Display,
             "alerts" => Section::Alerts,
+            "labels" | "ai" => Section::Labels,
             "about" => Section::About,
             _ => return None,
         })
     }
 
-    const ALL: [Section; 5] = [
+    const ALL: [Section; 6] = [
         Section::Account,
         Section::Video,
         Section::Display,
         Section::Alerts,
+        Section::Labels,
         Section::About,
     ];
     fn label(self) -> &'static str {
@@ -44,6 +51,7 @@ impl Section {
             Section::Video => "Video",
             Section::Display => "Display",
             Section::Alerts => "Alerts",
+            Section::Labels => "AI labels",
             Section::About => "About",
         }
     }
@@ -61,6 +69,38 @@ pub struct Context<'a> {
     pub hw_forced_off: bool,
     /// Where alerts come from, and any notification / sound problems.
     pub alert_status: Vec<String>,
+    /// The AI-label models and the latest "Load model file…".
+    pub models: ModelsView,
+}
+
+/// What Settings → AI labels shows about the model store.
+pub struct ModelsView {
+    /// One per catalog entry, in catalog order.
+    pub rows: Vec<ModelRow>,
+    /// Outcome of the latest "Load model file…".
+    pub load: LoadStatus,
+    /// `(received, total)` bytes while a picked file is being checked and copied.
+    pub load_progress: Option<(u64, u64)>,
+    /// A download, copy or check is running: the buttons that start one are off.
+    pub busy: bool,
+    /// How long the loaded detector takes per frame, once it has run (the warm-up).
+    pub ms_per_frame: Option<u32>,
+}
+
+pub struct ModelRow {
+    pub spec: &'static ModelSpec,
+    pub state: ModelState,
+}
+
+/// A model operation the user asked for; the app runs it on its `ModelManager`.
+pub enum ModelOp {
+    /// Download this model (the only internet request nvrlink makes).
+    Download(&'static ModelSpec),
+    /// Stop the running download or file load.
+    Cancel,
+    Remove(&'static ModelSpec),
+    /// Pick a model file and add it to the store.
+    LoadFile,
 }
 
 /// A device under Account (signed in or remembered).
@@ -119,6 +159,8 @@ pub struct Camera {
     pub model: Option<String>,
     /// Its HD/SD pin (the same as the tile menu's), if any.
     pub pin: Option<Pin>,
+    /// Whether it has the recorder's own people / vehicle / animal detection.
+    pub ai: AiCaps,
 }
 
 pub enum Action {
@@ -137,6 +179,8 @@ pub enum Action {
     ClearPins,
     /// Pin a camera to HD or SD, or (`None`) let it follow the Stream quality setting.
     Pin(String, Option<Pin>),
+    /// A model download, removal or file load in AI labels.
+    Model(ModelOp),
 }
 
 const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
@@ -197,6 +241,7 @@ pub fn show(
                         Section::Video => video(ui, s, cx, &mut action),
                         Section::Display => display(ui, s),
                         Section::Alerts => alerts(ui, s, cx),
+                        Section::Labels => labels(ui, &mut s.labels, cx, &mut action),
                         Section::About => about(ui),
                     }
                 });
@@ -466,6 +511,7 @@ fn display(ui: &mut egui::Ui, s: &mut Settings) {
 fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
     title(ui, "Alerts");
     let a = &mut s.alerts;
+    let labels = &mut s.labels;
     group(ui, |ui| {
         toggle(
             ui,
@@ -534,8 +580,15 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
                 help(
                     ui,
                     "Switch alerts off for a camera, or give it its own choice of what to \
-                     alert on.",
+                     alert on and where its labels come from.",
                 );
+                if !labels.enabled {
+                    help(
+                        ui,
+                        "nvrlink's own labels are off (Settings → AI labels): until they are on \
+                         every camera uses its own.",
+                    );
+                }
                 ui.add_space(4.0);
                 let default = format!("Default ({})", kinds_summary(&a.kinds));
                 camera_rows(ui, cx, |ui, cam| {
@@ -558,6 +611,7 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
                     if on && let Some(kinds) = a.camera_kinds.get_mut(&cam.key) {
                         ui.horizontal_wrapped(|ui| kind_checkboxes(ui, kinds));
                     }
+                    ui.add_enabled_ui(on, |ui| camera_labels(ui, labels, cam));
                 });
             });
         }
@@ -592,9 +646,393 @@ fn about(ui: &mut egui::Ui) {
             ui,
             "nvrlink is free software under the GNU Affero General Public License v3.0 or \
              later. The protocol implementation comes from neolink via bairelay (AGPL-3.0). \
-             Release builds include FFmpeg (LGPL 2.1 or later). See NOTICE.md for details.",
+             Release builds include FFmpeg (LGPL 2.1 or later). Optional AI labels use YOLOX \
+             (Apache-2.0), trained on COCO (CC BY 4.0). See NOTICE.md for details.",
         );
     });
+}
+
+/// The per-camera "Labels from" and optional sensitivity rows (under Alerts → Each camera).
+fn camera_labels(ui: &mut egui::Ui, l: &mut Labels, cam: &Camera) {
+    let choice = l.source_for(&cam.key);
+    // Either and Both mean nothing without camera labels to add to or check.
+    let choices: &[LabelSource] = if cam.ai == AiCaps::NoAi {
+        &[
+            LabelSource::Automatic,
+            LabelSource::Camera,
+            LabelSource::Nvrlink,
+        ]
+    } else {
+        &[
+            LabelSource::Automatic,
+            LabelSource::Camera,
+            LabelSource::Nvrlink,
+            LabelSource::Either,
+            LabelSource::Both,
+        ]
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Labels from");
+        egui::ComboBox::from_id_salt(("labels-from", &cam.key))
+            .selected_text(source_label(choice, cam.ai))
+            .show_ui(ui, |ui| {
+                for &c in choices {
+                    if ui
+                        .selectable_label(choice == c, source_label(c, cam.ai))
+                        .on_hover_text(source_help(c))
+                        .clicked()
+                    {
+                        l.set_source(&cam.key, c);
+                    }
+                }
+            });
+    });
+    // Sensitivity matters only where nvrlink's labels are used.
+    if l.effective_source(&cam.key, cam.ai, true) != Mode::Camera {
+        let own = l.camera_sensitivity.get(&cam.key).copied();
+        let default = format!("Default ({})", sensitivity_label(l.sensitivity));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Sensitivity");
+            egui::ComboBox::from_id_salt(("labels-sens", &cam.key))
+                .selected_text(own.map_or(default.clone(), |s| sensitivity_label(s).to_owned()))
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(own.is_none(), &default).clicked() {
+                        l.set_camera_sensitivity(&cam.key, None);
+                    }
+                    for s in SENSITIVITIES {
+                        if ui
+                            .selectable_label(own == Some(s), sensitivity_label(s))
+                            .clicked()
+                        {
+                            l.set_camera_sensitivity(&cam.key, Some(s));
+                        }
+                    }
+                });
+        });
+    }
+}
+
+/// A source's menu text. Automatic says what it resolves to for this camera.
+fn source_label(c: LabelSource, ai: AiCaps) -> String {
+    match c {
+        LabelSource::Automatic => format!(
+            "Automatic ({})",
+            match ai {
+                AiCaps::NoAi => "nvrlink, no built-in AI",
+                AiCaps::HasAi => "camera, has built-in AI",
+                AiCaps::Unknown => "camera",
+            }
+        ),
+        LabelSource::Camera if ai == AiCaps::NoAi => "Camera (motion only)".into(),
+        LabelSource::Camera => "Camera".into(),
+        LabelSource::Nvrlink => "nvrlink".into(),
+        LabelSource::Either => "Camera + nvrlink".into(),
+        LabelSource::Both => "Camera, checked by nvrlink".into(),
+    }
+}
+
+fn source_help(c: LabelSource) -> &'static str {
+    match c {
+        LabelSource::Automatic => {
+            "nvrlink's labels for a camera without built-in AI, the camera's own otherwise"
+        }
+        LabelSource::Camera => "Only what the camera's own AI says",
+        LabelSource::Nvrlink => "Only what nvrlink finds in the video",
+        LabelSource::Either => "What the camera says, plus anything nvrlink adds",
+        LabelSource::Both => {
+            "A camera label alerts only if nvrlink also finds it (fewer false alarms)"
+        }
+    }
+}
+
+const SENSITIVITIES: [Sensitivity; 3] = [Sensitivity::Low, Sensitivity::Normal, Sensitivity::High];
+
+fn sensitivity_label(s: Sensitivity) -> &'static str {
+    match s {
+        Sensitivity::Low => "Low",
+        Sensitivity::Normal => "Normal",
+        Sensitivity::High => "High",
+    }
+}
+
+/// A model's download size in decimal MB, as file managers show it ("36 MB", "~101 MB").
+fn size_text(bytes: u64) -> String {
+    let mb = (bytes + 500_000) / 1_000_000;
+    if mb >= 90 {
+        format!("~{mb} MB")
+    } else {
+        format!("{mb} MB")
+    }
+}
+
+/// The plain trade-off between the two models.
+fn model_help(spec: &ModelSpec) -> &'static str {
+    match spec.id {
+        "accurate" => {
+            "Slower and uses more memory, but better at night and at spotting small or \
+             far-away people, vehicles and animals."
+        }
+        _ => "Fast and light; fine for most views. May miss small or far-away objects at night.",
+    }
+}
+
+fn percent(received: u64, total: u64) -> u64 {
+    (received.min(total) * 100).checked_div(total).unwrap_or(0)
+}
+
+fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<Action>) {
+    let m = &cx.models;
+    title(ui, "AI labels");
+    let chosen = detect::find(&l.model).unwrap_or(&MODELS[0]);
+    let chosen_state = m
+        .rows
+        .iter()
+        .find(|r| r.spec.id == chosen.id)
+        .map_or(ModelState::NotDownloaded, |r| r.state.clone());
+    let ready = chosen_state == ModelState::Ready;
+
+    group(ui, |ui| {
+        // Off until a model is Ready; a model that went away can still be switched off.
+        ui.add_enabled_ui(ready || l.enabled, |ui| {
+            toggle(
+                ui,
+                &mut l.enabled,
+                "Label motion with nvrlink's detector",
+                "nvrlink looks at the video around each motion alert and says whether it saw \
+                 a person, a vehicle or an animal, on this computer. Cameras without built-in \
+                 AI get person / vehicle / animal alerts this way.",
+            );
+        });
+        if !ready && !l.enabled {
+            help(ui, "Download a model below to turn this on.");
+        }
+    });
+
+    group(ui, |ui| {
+        ui.label(RichText::new("Model").size(14.0));
+        ui.add_space(4.0);
+        for row in &m.rows {
+            let spec = row.spec;
+            let default = if spec.id == MODELS[0].id {
+                ", default"
+            } else {
+                ""
+            };
+            ui.radio_value(
+                &mut l.model,
+                spec.id.to_owned(),
+                format!("{} ({}{default})", spec.label, size_text(spec.bytes)),
+            );
+            ui.indent(("model", spec.id), |ui| {
+                help(ui, model_help(spec));
+                model_controls(ui, row, m, action);
+            });
+            ui.add_space(4.0);
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!m.busy, egui::Button::new("Load model file…"))
+                .on_hover_text("Add a model file you already have; nvrlink checks it first")
+                .clicked()
+            {
+                *action = Some(Action::Model(ModelOp::LoadFile));
+            }
+            match (&m.load, m.load_progress) {
+                (LoadStatus::Working, Some((got, total))) if total > 0 => {
+                    ui.weak(format!("Checking the file… {}%", percent(got, total)));
+                    if ui.small_button("Cancel").clicked() {
+                        *action = Some(Action::Model(ModelOp::Cancel));
+                    }
+                }
+                (LoadStatus::Working, _) => {
+                    ui.weak("Checking the file…");
+                }
+                (LoadStatus::Failed(why), _) => {
+                    ui.colored_label(ERROR_TEXT, why);
+                }
+                (LoadStatus::Done(spec), _) => {
+                    ui.weak(format!("Added the {} model.", spec.label));
+                }
+                (LoadStatus::Idle, _) => {}
+            }
+        });
+        help(
+            ui,
+            "For computers without internet: get the file from the nvrlink releases page or \
+             the YOLOX project on another computer. nvrlink checks it before using it.",
+        );
+    });
+
+    group(ui, |ui| {
+        ui.label(RichText::new("Sensitivity").size(14.0));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            for s in SENSITIVITIES {
+                ui.radio_value(&mut l.sensitivity, s, sensitivity_label(s));
+            }
+        });
+        help(
+            ui,
+            "Low reports only clear, well-lit objects. High also reports small, far or dim \
+             ones, and more false alarms. A camera can have its own under Alerts.",
+        );
+    });
+
+    group(ui, |ui| {
+        ui.label(RichText::new("Privacy").size(14.0));
+        help(
+            ui,
+            "The download is nvrlink's only internet request, and it is made only when you \
+             click Download. It fetches one model file from github.com/mruiz42/nvrlink. Video \
+             frames never leave this computer.",
+        );
+        ui.add_space(6.0);
+        ui.label(RichText::new("Credits").size(14.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            help(ui, "Detector:");
+            ui.hyperlink_to(
+                RichText::new("YOLOX").size(12.5),
+                "https://github.com/Megvii-BaseDetection/YOLOX",
+            );
+            help(ui, "by Megvii (Apache-2.0), trained on");
+            ui.hyperlink_to(
+                RichText::new("COCO").size(12.5),
+                "https://cocodataset.org/#termsofuse",
+            );
+            help(ui, "(");
+            ui.hyperlink_to(
+                RichText::new("CC BY 4.0").size(12.5),
+                "https://creativecommons.org/licenses/by/4.0/",
+            );
+            help(ui, ").");
+        });
+    });
+}
+
+/// The state line and buttons under one model's radio row.
+fn model_controls(ui: &mut egui::Ui, row: &ModelRow, m: &ModelsView, action: &mut Option<Action>) {
+    let spec = row.spec;
+    let download = |ui: &mut egui::Ui, label: String, action: &mut Option<Action>| {
+        if ui
+            .add_enabled(!m.busy, egui::Button::new(label))
+            .on_hover_text("Connects to github.com once to fetch this file")
+            .clicked()
+        {
+            *action = Some(Action::Model(ModelOp::Download(spec)));
+        }
+    };
+    ui.horizontal_wrapped(|ui| match &row.state {
+        ModelState::NotDownloaded => {
+            ui.weak("Not downloaded");
+            download(ui, format!("Download ({})", size_text(spec.bytes)), action);
+        }
+        ModelState::Checking => {
+            ui.weak("Checking…");
+        }
+        ModelState::Downloading { received, total } => {
+            let pct = percent(*received, *total);
+            ui.weak(format!("Downloading {pct}%"));
+            ui.add(egui::ProgressBar::new(pct as f32 / 100.0).desired_width(140.0));
+            if ui.button("Cancel").clicked() {
+                *action = Some(Action::Model(ModelOp::Cancel));
+            }
+        }
+        ModelState::Ready => {
+            match m.ms_per_frame {
+                Some(ms) => ui.weak(format!("Ready · about {ms} ms per frame")),
+                None => ui.weak("Ready"),
+            };
+            if ui
+                .add_enabled(!m.busy, egui::Button::new("Remove"))
+                .on_hover_text("Delete the file from this computer")
+                .clicked()
+            {
+                *action = Some(Action::Model(ModelOp::Remove(spec)));
+            }
+        }
+        ModelState::Failed(why) => {
+            ui.colored_label(ERROR_TEXT, why);
+            download(ui, "Download again".into(), action);
+        }
+    });
+}
+
+/// `NVRLINK_FAKE_MODEL=ready|downloading|failed`: model states for offline screenshots of
+/// Settings → AI labels, so no download is needed. Honoured only when every camera is a
+/// `--file` test clip, so nothing real can be faked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FakeModel {
+    Ready,
+    Downloading,
+    Failed,
+}
+
+const FAKE_MODEL_ENV: &str = "NVRLINK_FAKE_MODEL";
+
+/// The fake state asked for, if any.
+pub fn fake_model(files_only: bool) -> Option<FakeModel> {
+    decide_fake(std::env::var(FAKE_MODEL_ENV).ok().as_deref(), files_only)
+}
+
+fn decide_fake(v: Option<&str>, files_only: bool) -> Option<FakeModel> {
+    let v = v?;
+    let m = match v {
+        "ready" => FakeModel::Ready,
+        "downloading" => FakeModel::Downloading,
+        "failed" => FakeModel::Failed,
+        _ => {
+            log::warn!("{FAKE_MODEL_ENV}={v} isn't ready, downloading or failed; ignored");
+            return None;
+        }
+    };
+    if !files_only {
+        log::warn!("{FAKE_MODEL_ENV} works with --file test clips only; ignored");
+        return None;
+    }
+    Some(m)
+}
+
+impl FakeModel {
+    /// The model list to show: Standard in this state, Accurate not downloaded.
+    pub fn view(self) -> ModelsView {
+        let standard = match self {
+            FakeModel::Ready => ModelState::Ready,
+            FakeModel::Downloading => ModelState::Downloading {
+                received: MODELS[0].bytes * 2 / 5,
+                total: MODELS[0].bytes,
+            },
+            FakeModel::Failed => {
+                ModelState::Failed("download failed: could not reach github.com".into())
+            }
+        };
+        ModelsView {
+            rows: vec![
+                ModelRow {
+                    spec: &MODELS[0],
+                    state: standard,
+                },
+                ModelRow {
+                    spec: &MODELS[1],
+                    state: ModelState::NotDownloaded,
+                },
+            ],
+            load: LoadStatus::Idle,
+            load_progress: None,
+            busy: self == FakeModel::Downloading,
+            ms_per_frame: (self == FakeModel::Ready).then_some(115),
+        }
+    }
+
+    /// Camera `i`'s fake built-in AI: the first has none, the second has it.
+    pub fn caps(i: usize) -> AiCaps {
+        match i {
+            0 => AiCaps::NoAi,
+            1 => AiCaps::HasAi,
+            _ => AiCaps::Unknown,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -615,5 +1053,37 @@ mod tests {
             assert!(!l.contains('🔒') && !tip.is_empty(), "{e:?}");
         }
         assert_eq!(encryption_label(None), None);
+    }
+
+    #[test]
+    fn progress_percent_is_clamped() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(40, 100), 40);
+        assert_eq!(percent(150, 100), 100);
+    }
+
+    #[test]
+    fn model_sizes_read_as_stated() {
+        assert_eq!(size_text(MODELS[0].bytes), "36 MB");
+        assert_eq!(size_text(MODELS[1].bytes), "~101 MB");
+    }
+
+    #[test]
+    fn fake_model_needs_clips_and_a_known_value() {
+        assert_eq!(decide_fake(Some("ready"), true), Some(FakeModel::Ready));
+        assert_eq!(decide_fake(Some("ready"), false), None);
+        assert_eq!(decide_fake(Some("bogus"), true), None);
+        assert_eq!(decide_fake(None, true), None);
+    }
+
+    #[test]
+    fn automatic_says_what_it_resolves_to() {
+        assert_eq!(
+            source_label(LabelSource::Automatic, AiCaps::NoAi),
+            "Automatic (nvrlink, no built-in AI)"
+        );
+        assert!(
+            source_label(LabelSource::Automatic, AiCaps::HasAi).starts_with("Automatic (camera")
+        );
     }
 }

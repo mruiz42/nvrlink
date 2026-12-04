@@ -366,8 +366,6 @@ impl AlertService {
     }
 
     /// Which channels have the recorder's own AI (look up with [`caps_of`]).
-    // Wired in slice 9 (App::process_alerts feeds it to the merger).
-    #[allow(dead_code)]
     pub fn ai_caps(&self) -> HashMap<u8, AiCaps> {
         self.ai_caps.lock().unwrap().clone()
     }

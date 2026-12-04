@@ -20,6 +20,7 @@ use crate::fake;
 use crate::groups;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Pin, Preset, pick_stream};
 use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session};
+use crate::model::{self, ModelManager};
 use crate::notify::Notifier;
 use crate::pipeline::{self, LiveOpts, Repaint, ReplayOpts, Source, Tile, TileStatus};
 use crate::playback::{self, Playback};
@@ -440,6 +441,8 @@ pub struct App {
     /// `NVRLINK_FAKE_DEVICES`: fake devices for screenshots; nothing is saved or
     /// connected.
     fake: Option<fake::Mode>,
+    /// The AI-label model files (Settings → AI labels).
+    model: ModelManager,
 }
 
 /// Incoming stream bandwidth, measured once a second from the pipelines' byte counters.
@@ -597,6 +600,7 @@ impl App {
             start_playback: init.start_playback,
             bandwidth: Bandwidth::default(),
             fake: init.fake,
+            model: ModelManager::new(),
             channels: init.channels,
             running: HashMap::new(),
             heard: None,
@@ -1207,17 +1211,24 @@ impl App {
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
+        let fake_model = settings_ui::fake_model(files_only || self.fake.is_some());
         let cameras: Vec<settings_ui::Camera> = self
             .channels
             .iter()
             .filter(|c| !c.is_file())
-            .map(|c| settings_ui::Camera {
+            .enumerate()
+            .map(|(i, c)| settings_ui::Camera {
                 key: c.key.clone(),
                 name: c.name.clone(),
                 model: c.model.clone(),
                 pin: self.arrangement.pins.get(&c.key).copied(),
+                ai: match fake_model {
+                    Some(_) => settings_ui::FakeModel::caps(i),
+                    None => self.camera_ai(&c.key),
+                },
             })
             .collect();
+        self.model_frame(ui.ctx());
         let cx = settings_ui::Context {
             devices: &devices,
             files_only,
@@ -1242,6 +1253,10 @@ impl App {
                     v.push(format!("Sound unavailable: {e}"));
                 }
                 v
+            },
+            models: match fake_model {
+                Some(f) => f.view(),
+                None => self.models_view(),
             },
         };
         let before = self.settings.clone();
@@ -1283,11 +1298,74 @@ impl App {
             Some(settings_ui::Action::ForgetUnencrypted(prefix)) => {
                 self.forget_unencrypted(&prefix);
             }
+            Some(settings_ui::Action::Model(op)) => self.model_op(op),
             Some(settings_ui::Action::AddDevice) => {
                 self.settings_open = false;
                 self.open_add_device(None, None);
             }
             None => {}
+        }
+    }
+
+    // --- AI-label models: what Settings -> AI labels reads and does ------------------------
+
+    /// Collects a finished model job and keeps repainting while one runs, so progress moves.
+    fn model_frame(&mut self, ctx: &egui::Context) {
+        self.model.poll();
+        if self.model.busy() {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+    }
+
+    fn models_view(&self) -> settings_ui::ModelsView {
+        settings_ui::ModelsView {
+            rows: detect::MODELS
+                .iter()
+                .map(|spec| settings_ui::ModelRow {
+                    spec,
+                    state: self.model.state(spec),
+                })
+                .collect(),
+            load: self.model.load_status().clone(),
+            load_progress: self.model.load_progress(),
+            busy: self.model.busy(),
+            // Filled in with the detector's warm-up timing once the labeler reports it.
+            ms_per_frame: None,
+        }
+    }
+
+    /// The recorder's built-in AI for the camera `key` ("host:port/ch<N>"), as the alert
+    /// service of its device read it.
+    fn camera_ai(&self, key: &str) -> alerts::AiCaps {
+        let Some(d) = self.devices.iter().find(|d| key.starts_with(&d.prefix)) else {
+            return alerts::AiCaps::Unknown;
+        };
+        let channel = key[d.prefix.len()..]
+            .strip_prefix("ch")
+            .and_then(|n| n.parse::<u8>().ok());
+        match (&d.alert_service, channel) {
+            (Some(svc), Some(ch)) => alerts::caps_of(&svc.ai_caps(), ch),
+            _ => alerts::AiCaps::Unknown,
+        }
+    }
+
+    fn model_op(&mut self, op: settings_ui::ModelOp) {
+        use settings_ui::ModelOp;
+        let started = match op {
+            ModelOp::Download(spec) => self.model.start_download(spec),
+            ModelOp::Cancel => {
+                self.model.cancel();
+                Ok(())
+            }
+            ModelOp::Remove(spec) => self.model.remove(spec),
+            // Modal native dialog; `None` = the user closed it.
+            ModelOp::LoadFile => match model::pick_model_file() {
+                Some(path) => self.model.start_load_file(path),
+                None => Ok(()),
+            },
+        };
+        if let Err(why) = started {
+            log::warn!("AI-label model: {why}");
         }
     }
 
