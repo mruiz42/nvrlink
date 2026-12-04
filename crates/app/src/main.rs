@@ -7,6 +7,7 @@ mod clips;
 mod clock;
 mod creds;
 mod discover;
+mod fake;
 mod fetch;
 mod groups;
 mod layout;
@@ -56,10 +57,11 @@ OPTIONS:
     --page <N>               Start on this page (1-based)
     --fresh                  Ignore the saved arrangement
     --playback               Start in playback mode
-    --allow-unencrypted      Accept devices that refuse AES encryption (old firmware);
-                             video and commands then cross the network readable
+    --allow-unencrypted      Accept every device that refuses AES encryption, for this run
+                             (old firmware); video and commands then cross the network
+                             readable. One device can be allowed from the sign-in window.
     --test-drag <FROM>TO>    Developer aid: script a mouse drag 2.5 s after start
-                             (FROM/TO: slot:N, cam:N or sidebar)
+                             (FROM/TO: slot:N, cam:N, bell:N or sidebar; FROM alone hovers)
     --open-settings <SECTION> Developer aid: start on the Settings page
                              (account, video, display, alerts or about)
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
@@ -186,7 +188,7 @@ fn file_channel(path: &std::path::Path) -> Result<(String, String, Source)> {
         _ => Codec::H264,
     };
     let index = path.with_file_name(format!("{stem}_index.jsonl"));
-    let key = format!("file:{}", path.display());
+    let key = format!("{}{}", app::FILE_KEY_PREFIX, path.display());
     Ok((
         key,
         stem,
@@ -205,9 +207,14 @@ fn main() -> Result<()> {
     let args = parse_args()?;
     let rt = tokio::runtime::Runtime::new()?;
 
+    // Offline screenshots of devices: the test clips become fake devices' cameras.
+    let fake = fake::mode(!args.files.is_empty() && args.host.is_none());
     let mut channels: Vec<Channel> = Vec::new();
     for (i, f) in args.files.iter().enumerate() {
-        let (key, name, source) = file_channel(f)?;
+        let (mut key, name, source) = file_channel(f)?;
+        if fake.is_some() {
+            key = fake::clip_key(i, args.files.len());
+        }
         channels.push(Channel {
             key,
             name,
@@ -359,6 +366,7 @@ fn main() -> Result<()> {
                 render_state: rs,
                 screenshot,
                 test_drag,
+                fake,
                 rt,
             })))
         }),

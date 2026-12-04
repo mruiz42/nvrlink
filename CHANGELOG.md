@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+### Sidebar
+- **Click a camera** in the sidebar to select it, as on its tile: the grid turns to its
+  page, and in single-camera playback it switches playback to that camera.
+- **Double-click** watches it alone (putting it back on the grid first if it was taken off).
+- The selected camera is marked in the sidebar too. Dragging onto a tile works as before.
+- Click anywhere on a group's header to fold it.
+- **Bell on each camera row:** click it to mute or unmute that camera's alerts (the same
+  setting as ⚙ Settings → Alerts). A muted camera shows a crossed bell; otherwise the bell
+  appears on hover. Clicking it doesn't select the camera.
+- The device right-click menu is gone: Sign out, Reconnect and Remove are in
+  **⚙ Settings → Devices**. Double-click a signed-out device still signs in, and an offline
+  device keeps its Reconnect button.
+
+### Encryption
+- **Connect without encryption (#4):** when a device won't encrypt, the sign-in window
+  says what that exposes and offers to connect it anyway, optionally remembered for that
+  device (its address and port) only. Remembered exceptions are listed in ⚙ Settings →
+  Devices with **Remove exception**; removing one while the device is connected
+  unencrypted signs it out (its saved password is kept). The default stays encrypted-only;
+  `--allow-unencrypted` still accepts every device for one run.
+- **Encryption per device:** ⚙ Settings → Devices shows each connected device's
+  encryption. 🔒 only when the video is encrypted too (full AES); plain AES, which leaves
+  the video readable, is "⚠ Video not encrypted".
+- Tiles no longer show "🔒 AES". They warn whenever the video isn't encrypted, now
+  including plain AES ("⚠ VIDEO NOT ENCRYPTED"), even with stream details hidden.
+- Settings → Devices shows "signing in…" (no button) for a device signing in; it used to
+  offer Sign in, which started a second sign-in.
+
+### Protocol
+- **Snapshots (msg 109) come back whole (#15).** The recorder's first picture chunks could
+  arrive before nvrlink listened for them and were lost, leaving the picture short by
+  10 000 or 20 000 bytes on some channels. (The app itself doesn't use msg 109; the probe
+  does.)
+
+### Development
+- `NVRLINK_FAKE_DEVICES=1` (with `--file` test clips only) shows fake devices at
+  192.0.2.x for offline screenshots of the sidebar and Settings; `=offer` also opens the
+  encryption offer. Nothing is saved or connected.
+- `--test-drag` takes `bell:N` points and a hover-only form (`cam:N` without `>`).
+
 ## 0.5.1 (2026-12-03)
 
 Talk through a camera, find devices on the network, and quicker stops.

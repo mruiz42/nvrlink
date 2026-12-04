@@ -12,10 +12,11 @@ use eframe::egui::{
 use eframe::egui_wgpu;
 use video::HwMode;
 
-use bc::bc_protocol::{Direction, StreamKind};
+use bc::bc_protocol::{Direction, Encryption, StreamKind};
 
 use crate::alerts::{self, AlertService, Alerts};
 use crate::creds;
+use crate::fake;
 use crate::groups;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Pin, Preset, pick_stream};
 use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session};
@@ -40,6 +41,17 @@ pub struct Channel {
     pub source: Source,
     /// Stable id: keys the GPU textures, so they survive moves between slots.
     pub id: u64,
+}
+
+/// How a `--file` clip's key starts.
+pub const FILE_KEY_PREFIX: &str = "file:";
+
+impl Channel {
+    /// A `--file` clip listed as a file. A clip standing in for a fake device's camera
+    /// (`NVRLINK_FAKE_DEVICES`) is keyed like a device's camera and counts as one.
+    fn is_file(&self) -> bool {
+        self.key.starts_with(FILE_KEY_PREFIX)
+    }
 }
 
 /// Where a snapshot went, for the toolbar.
@@ -87,6 +99,30 @@ enum DeviceState {
     SignedOut,
 }
 
+/// Why a saved device couldn't sign in.
+struct Offline {
+    why: String,
+    /// It refused encryption: signing in again needs the user's choice (the offer), as
+    /// retrying would fail the same way.
+    unencrypted: bool,
+}
+
+impl Offline {
+    fn because(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            unencrypted: false,
+        }
+    }
+
+    fn wont_encrypt() -> Self {
+        Self {
+            why: login::WONT_ENCRYPT.to_owned(),
+            unencrypted: true,
+        }
+    }
+}
+
 /// A device as listed in the sidebar.
 struct SidebarDevice {
     info: Remembered,
@@ -104,6 +140,12 @@ enum SideAction {
     Remove(String),
     Add,
     Fold(groups::SectionId),
+    /// A camera row clicked: select it (and show its page); not placed, just mark the row.
+    Pick(ChannelKey),
+    /// A camera row double-clicked: watch it alone (placing it first if it isn't).
+    Open(ChannelKey),
+    /// A camera row's bell clicked: mute or unmute that camera's alerts.
+    ToggleAlerts(ChannelKey),
 }
 
 /// Sign out or Remove device, asked for from the sidebar or Settings and done only once the
@@ -258,6 +300,8 @@ pub struct Init {
     pub render_state: egui_wgpu::RenderState,
     pub screenshot: Option<Screenshot>,
     pub test_drag: Option<TestDrag>,
+    /// `NVRLINK_FAKE_DEVICES` (test clips only).
+    pub fake: Option<fake::Mode>,
     pub rt: tokio::runtime::Runtime,
 }
 
@@ -268,6 +312,8 @@ pub enum DragPoint {
     Slot(usize),
     /// Row in the camera sidebar.
     Camera(usize),
+    /// The alerts bell of a row in the camera sidebar.
+    Bell(usize),
     /// Anywhere on the sidebar (the remove-from-layout drop zone).
     Sidebar,
 }
@@ -276,28 +322,34 @@ pub enum DragPoint {
 /// real drag-and-drop path can be exercised without a human.
 pub struct TestDrag {
     pub from: DragPoint,
-    pub to: DragPoint,
+    /// `None`: only move the pointer to `from` and leave it there (a hover).
+    pub to: Option<DragPoint>,
     pub at: Instant,
     step: usize,
 }
 
 impl TestDrag {
-    /// Parse `FROM>TO`, each `slot:N`, `cam:N` or `sidebar`.
+    /// Parse `FROM>TO` (a drag, or a click when both are the same), or just `FROM` (a
+    /// hover); each `slot:N`, `cam:N`, `bell:N` or `sidebar`.
     pub fn parse(spec: &str, at: Instant) -> Result<Self, String> {
         fn point(s: &str) -> Result<DragPoint, String> {
             match s.split_once(':') {
                 Some(("slot", n)) => n.parse().map(DragPoint::Slot).map_err(|e| e.to_string()),
                 Some(("cam", n)) => n.parse().map(DragPoint::Camera).map_err(|e| e.to_string()),
+                Some(("bell", n)) => n.parse().map(DragPoint::Bell).map_err(|e| e.to_string()),
                 None if s == "sidebar" => Ok(DragPoint::Sidebar),
                 _ => Err(format!(
-                    "bad drag point {s:?} (use slot:N, cam:N or sidebar)"
+                    "bad drag point {s:?} (use slot:N, cam:N, bell:N or sidebar)"
                 )),
             }
         }
-        let (a, b) = spec.split_once('>').ok_or("expected FROM>TO")?;
+        let (a, b) = match spec.split_once('>') {
+            Some((a, b)) => (a, Some(point(b)?)),
+            None => (spec, None),
+        };
         Ok(Self {
             from: point(a)?,
-            to: point(b)?,
+            to: b,
             at,
             step: 0,
         })
@@ -354,6 +406,9 @@ pub struct App {
     slot_rects: Vec<(usize, Rect)>,
     sidebar_rows: Vec<Rect>,
     sidebar_rect: Option<Rect>,
+    /// A camera not on the grid, clicked in the sidebar: its row is marked (there's no tile
+    /// to select). Cleared when a tile is clicked.
+    sidebar_pick: Option<ChannelKey>,
     rt: tokio::runtime::Runtime,
     login: Option<LoginForm>,
     /// Connection details to remember (no password); set after an in-app sign-in.
@@ -364,7 +419,7 @@ pub struct App {
     /// Saved devices signing in in the background.
     connecting: Vec<Connecting>,
     /// Devices that couldn't sign in (prefix → why), shown in the sidebar.
-    offline: HashMap<String, String>,
+    offline: HashMap<String, Offline>,
     /// Every device signed in to before, most recent first (saved; no passwords).
     known: Vec<Remembered>,
     /// The sign-in form is a window over the app (adding a device).
@@ -382,6 +437,9 @@ pub struct App {
     playback_on: bool,
     start_playback: bool,
     bandwidth: Bandwidth,
+    /// `NVRLINK_FAKE_DEVICES`: fake devices for screenshots; nothing is saved or
+    /// connected.
+    fake: Option<fake::Mode>,
 }
 
 /// Incoming stream bandwidth, measured once a second from the pipelines' byte counters.
@@ -471,6 +529,43 @@ fn fetch_names(
     inbox
 }
 
+/// The tile warning for a connection whose video isn't encrypted (`None` when it is, or
+/// before sign-in reports anything). Plain `Aes` says so specifically: commands are
+/// encrypted there but the video is not.
+fn encryption_warning(e: Option<Encryption>) -> Option<&'static str> {
+    match e {
+        Some(e) if pipeline::video_encrypted(e) => None,
+        Some(Encryption::Aes) => Some("⚠ VIDEO NOT ENCRYPTED"),
+        Some(_) => Some("⚠ NOT ENCRYPTED"),
+        None => None,
+    }
+}
+
+/// The stream details at the bottom of a tile: "H.264 1920×1080 · 15 fps · VideoToolbox ·
+/// 850 kbit/s", plus the encryption warning when the video isn't encrypted. Encryption
+/// itself is listed per device in Settings → Devices, not here.
+fn tile_info_line(
+    codec: Option<&str>,
+    (w, h): (u32, u32),
+    fps: f32,
+    backend: Option<&str>,
+    bps: Option<f64>,
+    encryption: Option<Encryption>,
+) -> String {
+    let mut info = format!(
+        "{} {w}×{h} · {fps:.0} fps · {}",
+        codec.unwrap_or("?"),
+        backend.unwrap_or("?")
+    );
+    if let Some(bps) = bps {
+        info.push_str(&format!(" · {}", bitrate(bps)));
+    }
+    if let Some(warning) = encryption_warning(encryption) {
+        info.push_str(&format!(" · {warning}"));
+    }
+    info
+}
+
 /// "850 kbit/s" / "2.4 Mbit/s"
 fn bitrate(bps: f64) -> String {
     // Compare the rounded value, so 999.7 kbit/s reads "1.0 Mbit/s", not "1000 kbit/s".
@@ -501,6 +596,7 @@ impl App {
             playback_on: false,
             start_playback: init.start_playback,
             bandwidth: Bandwidth::default(),
+            fake: init.fake,
             channels: init.channels,
             running: HashMap::new(),
             heard: None,
@@ -534,6 +630,7 @@ impl App {
             slot_rects: Vec::new(),
             sidebar_rows: Vec::new(),
             sidebar_rect: None,
+            sidebar_pick: None,
             rt: init.rt,
         };
         if let Some(s) = init.session {
@@ -553,6 +650,7 @@ impl App {
                     app.rt.handle(),
                     app.repaint.clone(),
                     &info,
+                    &app.known,
                     app.connect_opts,
                 ) {
                     app.connecting.push(Connecting { info, rx });
@@ -589,12 +687,63 @@ impl App {
                 app.arrangement.focus_on(&first);
             }
         }
+        if let Some(mode) = app.fake {
+            app.install_fake_devices(mode);
+        }
         if crate::discover::fake_enabled() && app.login.is_none() {
             app.open_add_device(None, None);
             app.login_offered.clear();
             app.login = app.login.take().map(|f| f.with_devices(Vec::new()));
         }
         app
+    }
+
+    /// `NVRLINK_FAKE_DEVICES`: list the fake devices instead of the saved ones (which are
+    /// never shown, so no real address appears), with no connection behind any of them.
+    fn install_fake_devices(&mut self, mode: fake::Mode) {
+        let devices = fake::devices(self.channels.len());
+        self.known.clear();
+        // The real last connection would come back as the sign-in form's device (and sign
+        // in by itself) once every fake device is removed.
+        self.remembered = None;
+        for d in &devices {
+            let prefix = device_prefix(&d.info.host, d.info.port);
+            match &d.state {
+                fake::State::Connected(encryption) => {
+                    let guard = pipeline::LoginGuard::new(false);
+                    guard.note_encryption(*encryption);
+                    self.devices.push(Device {
+                        info: d.info.clone(),
+                        guard,
+                        prefix,
+                        alert_service: None,
+                        names: None,
+                    });
+                }
+                fake::State::WontEncrypt => {
+                    self.offline.insert(prefix, Offline::wont_encrypt());
+                }
+                fake::State::SignedOut => {}
+            }
+            self.known.push(d.info.clone());
+        }
+        self.settings.alerts.set_camera(&fake::muted_key(), false);
+        // A sign-in form built before this (from the real last connection) would show a
+        // real address and connect for real: replace it with an offline one over the fake
+        // devices.
+        if self.login.is_some() {
+            self.login_offered = self.known.clone();
+            self.login = Some(
+                LoginForm::new(Remembered::default(), self.connect_opts)
+                    .with_devices(self.known.clone())
+                    .offline(),
+            );
+        }
+        if mode == fake::Mode::Offer
+            && let Some(d) = devices.iter().find(|d| d.state == fake::State::WontEncrypt)
+        {
+            self.open_unencrypted_offer(d.info.clone());
+        }
     }
 
     /// A device signed in: add its cameras (replacing it if it was there already).
@@ -623,12 +772,15 @@ impl App {
         self.offline.remove(&prefix);
         self.connecting.retain(|c| !c.info.same_device(&info));
         let signed_in: Vec<Remembered> = self.devices.iter().map(|d| d.info.clone()).collect();
+        let mut forget = self.keychain_forget();
         login::upsert(
             &mut self.known,
             info.clone(),
             |d| signed_in.iter().any(|s| s.same_device(d)),
-            &mut login::keychain_forget,
+            &mut forget,
         );
+        // The list decides the exception (`upsert`), never the copy that signed in.
+        info.allow_unencrypted = self.known.first().is_some_and(|k| k.allow_unencrypted);
         self.remembered = Some(info.clone());
         self.devices.push(Device {
             info,
@@ -682,26 +834,27 @@ impl App {
         self.connecting
             .retain(|c| device_prefix(&c.info.host, c.info.port) != prefix);
         let is = |r: &Remembered| device_prefix(&r.host, r.port) == prefix;
+        let mut forget = self.keychain_forget();
         if forget_password {
-            login::forget_saved_password(
-                &mut self.known,
-                &mut self.remembered,
-                is,
-                &mut login::keychain_forget,
-            );
+            login::forget_saved_password(&mut self.known, &mut self.remembered, is, &mut forget);
         }
         if forget_device {
-            login::forget_device(
-                &mut self.known,
-                &mut self.remembered,
-                is,
-                &mut login::keychain_forget,
-            );
+            login::forget_device(&mut self.known, &mut self.remembered, is, &mut forget);
             self.arrangement.remove_device(prefix);
             self.offline.remove(prefix);
         }
         self.reset_playback();
         self.show_login_if_alone();
+    }
+
+    /// Deletes a device's saved password from the keychain; with fake devices nothing
+    /// (they have no entry, and fake mode touches no keychain).
+    fn keychain_forget(&self) -> fn(&Remembered) {
+        if self.fake.is_some() {
+            |_| {}
+        } else {
+            login::keychain_forget
+        }
     }
 
     /// Playback follows the cameras: start it again when devices come or go.
@@ -732,7 +885,7 @@ impl App {
         }
         let why = self.known.iter().find_map(|k| {
             let e = self.offline.get(&device_prefix(&k.host, k.port))?;
-            Some(format!("{}: {e}", k.title()))
+            Some(format!("{}: {}", k.title(), e.why))
         });
         let r = self
             .remembered
@@ -740,7 +893,10 @@ impl App {
             .or_else(|| self.known.first().cloned())
             .unwrap_or_default();
         self.login_offered = self.known.clone();
-        let form = LoginForm::new(r, self.connect_opts).with_devices(self.known.clone());
+        let mut form = LoginForm::new(r, self.connect_opts).with_devices(self.known.clone());
+        if self.fake.is_some() {
+            form = form.offline();
+        }
         self.login = Some(match why {
             Some(e) => form.with_error(e),
             None => form,
@@ -749,6 +905,18 @@ impl App {
 
     /// The Add device window (`prefill`: a device to sign in to again, with `error`).
     fn open_add_device(&mut self, prefill: Option<Remembered>, error: Option<String>) {
+        self.open_add_device_with(prefill, error, false);
+    }
+
+    /// `open_add_device`; `keep_saved`: the saved password stays usable for the retry
+    /// (the encryption offer, where it was never sent). Everywhere else the window asks
+    /// for the password: after a rejection it has just been deleted.
+    fn open_add_device_with(
+        &mut self,
+        prefill: Option<Remembered>,
+        error: Option<String>,
+        keep_saved: bool,
+    ) {
         let offered: Vec<Remembered> = self
             .known
             .iter()
@@ -761,8 +929,11 @@ impl App {
             .cloned()
             .collect();
         let mut r = prefill.unwrap_or_default();
-        // The window never signs in by itself.
-        r.saved_password = false;
+        // The window never signs in by itself: with `keep_saved` the error stops it
+        // (`with_error`).
+        if !(keep_saved && error.is_some()) {
+            r.saved_password = false;
+        }
         let mut form = LoginForm::new(r, self.connect_opts)
             .compact()
             .with_devices(offered.clone())
@@ -770,17 +941,80 @@ impl App {
         if let Some(e) = error {
             form = form.with_error(e);
         }
+        if self.fake.is_some() {
+            form = form.offline();
+        }
         self.login_offered = offered;
         self.login = Some(form);
         self.login_window = true;
     }
 
+    /// The Add device window for a saved device that refused encryption, offering to
+    /// connect it without.
+    fn open_unencrypted_offer(&mut self, info: Remembered) {
+        let msg = format!("{}: {}.", info.title(), login::WONT_ENCRYPT);
+        // Its flag may come from a copy: what the list says now counts.
+        let saved = self
+            .known
+            .iter()
+            .any(|k| k.same_device(&info) && k.saved_password);
+        let info = Remembered {
+            saved_password: saved,
+            ..info
+        };
+        self.open_add_device_with(Some(info), Some(msg), true);
+        self.login = self.login.take().map(LoginForm::with_unencrypted_offer);
+    }
+
+    /// Remove exception (Settings → Devices): the device must encrypt again. A session
+    /// running without encryption ends now, keeping its saved password, so its next
+    /// sign-in asks again; one that is encrypted after all carries on (user's call, Q2),
+    /// requiring AES on its reconnects (Q-R1). A sign-in under way is checked when it ends
+    /// (`poll_devices`); an open form reads the list every frame. With
+    /// `--allow-unencrypted` every device may skip encryption this run anyway, so only the
+    /// saved exception goes.
+    fn forget_unencrypted(&mut self, prefix: &str) {
+        login::forget_unencrypted(&mut self.known, &mut self.remembered, |r| {
+            device_prefix(&r.host, r.port) == prefix
+        });
+        if self.connect_opts.allow_weak {
+            return;
+        }
+        let Some(d) = self.devices.iter().find(|d| d.prefix == prefix) else {
+            return;
+        };
+        match login::recheck(false, d.guard.encryption()) {
+            login::Recheck::Keep => {}
+            login::Recheck::RequireAes => d.guard.require_aes(),
+            login::Recheck::Refuse => self.remove_device(prefix, false, false),
+        }
+    }
+
     /// Sign in to a saved device again (its saved password), or open the form for it.
     fn reconnect(&mut self, info: Remembered) {
+        let prefix = device_prefix(&info.host, info.port);
+        // It refused encryption last time: retrying would fail the same way, so ask (unless
+        // it has been allowed since).
+        if self.offline.get(&prefix).is_some_and(|o| o.unencrypted)
+            && !login::allows_unencrypted(
+                self.connect_opts.allow_weak,
+                &self.known,
+                &info.host,
+                info.port,
+            )
+        {
+            self.open_unencrypted_offer(info);
+            return;
+        }
+        if self.fake.is_some() {
+            log::info!("fake devices: not signing in to {}", info.title());
+            return;
+        }
         match login::sign_in_saved(
             self.rt.handle(),
             self.repaint.clone(),
             &info,
+            &self.known,
             self.connect_opts,
         ) {
             Some(rx) => {
@@ -807,25 +1041,53 @@ impl App {
             let prefix = device_prefix(&c.info.host, c.info.port);
             match r {
                 Some(Ok(session)) => {
+                    let allowed = login::allows_unencrypted(
+                        self.connect_opts.allow_weak,
+                        &self.known,
+                        &c.info.host,
+                        c.info.port,
+                    );
+                    match login::recheck(allowed, session.guard.encryption()) {
+                        login::Recheck::Keep => {}
+                        login::Recheck::RequireAes => session.guard.require_aes(),
+                        login::Recheck::Refuse => {
+                            // Signed in unencrypted on an exception removed meanwhile.
+                            let g = session.guard.clone();
+                            self.rt.spawn(async move { g.disconnect().await });
+                            self.offline.insert(prefix, Offline::wont_encrypt());
+                            if self.login.is_none() {
+                                self.open_unencrypted_offer(c.info);
+                            }
+                            continue;
+                        }
+                    }
                     c.info.last_sign_in = creds::now_secs();
                     self.add_device(session, c.info);
                 }
-                Some(Err((e, rejected))) => {
-                    if rejected {
+                Some(Err(e)) => {
+                    if e.rejected() {
                         // The saved password no longer works: delete it (and never try it
                         // again: devices lock the account after a few wrong passwords).
+                        let mut forget = self.keychain_forget();
                         login::forget_saved_password(
                             &mut self.known,
                             &mut self.remembered,
                             |r| r.same_device(&c.info),
-                            &mut login::keychain_forget,
+                            &mut forget,
                         );
                     }
-                    self.offline.insert(prefix, e);
+                    if e.kind == login::ErrorKind::Unencrypted {
+                        self.offline.insert(prefix, Offline::wont_encrypt());
+                        if self.login.is_none() {
+                            self.open_unencrypted_offer(c.info);
+                        }
+                    } else {
+                        self.offline.insert(prefix, Offline::because(e.msg));
+                    }
                 }
                 None => {
                     self.offline
-                        .insert(prefix, "Signing in was interrupted".to_owned());
+                        .insert(prefix, Offline::because("Signing in was interrupted"));
                 }
             }
         }
@@ -837,13 +1099,32 @@ impl App {
             .filter(|d| d.guard.rejected())
             .map(|d| d.info.clone())
             .collect();
-        for info in rejected {
+        for mut info in rejected {
             let prefix = device_prefix(&info.host, info.port);
             self.remove_device(&prefix, true, false);
+            // Just deleted: the window must ask for the password, not offer "saved".
+            info.saved_password = false;
             let msg = "The device rejected the password (was it changed?). Please sign in again.";
-            self.offline.insert(prefix, msg.to_owned());
+            self.offline.insert(prefix, Offline::because(msg));
             if self.login.is_none() {
                 self.open_add_device(Some(info), Some(msg.to_owned()));
+            }
+        }
+        // A session that refused AES on a reconnect (its exception removed, or a device
+        // that stopped encrypting): its tiles have stopped; sign it out and offer, as at
+        // sign-in. The saved password stays: it was never sent.
+        let refused: Vec<Remembered> = self
+            .devices
+            .iter()
+            .filter(|d| d.guard.refused_encryption())
+            .map(|d| d.info.clone())
+            .collect();
+        for info in refused {
+            let prefix = device_prefix(&info.host, info.port);
+            self.remove_device(&prefix, false, false);
+            self.offline.insert(prefix, Offline::wont_encrypt());
+            if self.login.is_none() {
+                self.open_unencrypted_offer(info);
             }
         }
         if self.connecting.is_empty() {
@@ -908,14 +1189,28 @@ impl App {
                 prefix: d.prefix.clone(),
                 title: d.info.title(),
                 user: d.info.user.clone(),
-                signed_in: matches!(d.state, DeviceState::Connected),
+                state: match &d.state {
+                    DeviceState::Connected => settings_ui::RowState::Connected,
+                    DeviceState::Connecting => settings_ui::RowState::SigningIn,
+                    DeviceState::Offline(why) => settings_ui::RowState::Offline(why.clone()),
+                    DeviceState::SignedOut => settings_ui::RowState::SignedOut,
+                },
+                encryption: self
+                    .devices
+                    .iter()
+                    .find(|x| x.prefix == d.prefix)
+                    .and_then(|x| x.guard.encryption()),
+                unencrypted_allowed: self
+                    .known
+                    .iter()
+                    .any(|k| k.allow_unencrypted && device_prefix(&k.host, k.port) == d.prefix),
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
         let cameras: Vec<settings_ui::Camera> = self
             .channels
             .iter()
-            .filter(|c| matches!(c.source, Source::Live(_)))
+            .filter(|c| !c.is_file())
             .map(|c| settings_ui::Camera {
                 key: c.key.clone(),
                 name: c.name.clone(),
@@ -984,6 +1279,9 @@ impl App {
                         self.settings_open = false;
                     }
                 }
+            }
+            Some(settings_ui::Action::ForgetUnencrypted(prefix)) => {
+                self.forget_unencrypted(&prefix);
             }
             Some(settings_ui::Action::AddDevice) => {
                 self.settings_open = false;
@@ -1220,6 +1518,7 @@ impl App {
                 .find(|(s, _)| *s == n)
                 .map(|(_, r)| r.center()),
             DragPoint::Camera(i) => self.sidebar_rows.get(i).map(|r| r.center()),
+            DragPoint::Bell(i) => self.sidebar_rows.get(i).map(|r| bell_rect(*r).center()),
             DragPoint::Sidebar => self
                 .sidebar_rect
                 .map(|r| r.center_bottom() - vec2(0.0, 60.0)),
@@ -1975,11 +2274,7 @@ impl App {
     /// Every device the sidebar lists, in a steady order (by name): signed in,
     /// connecting, offline or signed out. None while replaying files.
     fn sidebar_devices(&self) -> Vec<SidebarDevice> {
-        if self
-            .channels
-            .iter()
-            .any(|c| !matches!(c.source, Source::Live(_)))
-        {
+        if self.channels.iter().any(Channel::is_file) {
             return Vec::new();
         }
         let mut out: Vec<SidebarDevice> = Vec::new();
@@ -2001,7 +2296,7 @@ impl App {
         }
         for k in &self.known {
             let state = match self.offline.get(&device_prefix(&k.host, k.port)) {
-                Some(why) => DeviceState::Offline(why.clone()),
+                Some(o) => DeviceState::Offline(o.why.clone()),
                 None => DeviceState::SignedOut,
             };
             add(k.clone(), state);
@@ -2030,7 +2325,7 @@ impl App {
         let files: Vec<(String, String)> = self
             .channels
             .iter()
-            .filter(|c| !matches!(c.source, Source::Live(_)))
+            .filter(|c| c.is_file())
             .map(|c| (c.key.clone(), c.name.clone()))
             .collect();
         groups::layout(&input, &files)
@@ -2073,10 +2368,7 @@ impl App {
         }
         self.sidebar_rows = rows;
         ui.add_space(8.0);
-        if self
-            .channels
-            .iter()
-            .all(|c| matches!(c.source, Source::Live(_)))
+        if !self.channels.iter().any(Channel::is_file)
             && ui
                 .button("+ Add device")
                 .on_hover_text("Sign in to another NVR or camera; its cameras join the grid")
@@ -2086,7 +2378,9 @@ impl App {
         }
         ui.add_space(4.0);
         ui.weak(
-            "Drag a camera onto a tile.\nDrop a tile here to remove it.\nRight-click for more.",
+            "Click a camera to select it, double-click to watch it alone, or drag it onto \
+             a tile.\nDrop a tile here to remove it.\nSign out or remove devices in \
+             Settings → Devices.",
         );
         for a in side {
             self.side_action(a);
@@ -2129,29 +2423,27 @@ impl App {
         folded: bool,
         side: &mut Vec<SideAction>,
     ) {
-        let resp = ui
-            .horizontal(|ui| {
-                let (_, arrow) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::click());
-                egui::collapsing_header::paint_default_icon(
-                    ui,
-                    if folded { 0.0 } else { 1.0 },
-                    &arrow,
-                );
-                if arrow.clicked() {
-                    side.push(SideAction::Fold(section.id.clone()));
+        let resp = ui.horizontal(|ui| {
+            let (_, arrow) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::click());
+            egui::collapsing_header::paint_default_icon(ui, if folded { 0.0 } else { 1.0 }, &arrow);
+            match section.header {
+                groups::Header::Device(d) => device_line(ui, &devices[d], true),
+                groups::Header::Devices => {
+                    ui.strong("Devices");
                 }
-                match section.header {
-                    groups::Header::Device(d) => device_line(ui, &devices[d], true),
-                    groups::Header::Devices => {
-                        ui.strong("Devices");
-                    }
-                    groups::Header::Files => {
-                        ui.strong("Files");
-                    }
+                groups::Header::Files => {
+                    ui.strong("Files");
                 }
-            })
-            .response
-            .interact(Sense::click());
+            }
+            arrow.clicked()
+        });
+        // A click anywhere on the header folds it, not only on the arrow.
+        let arrow_clicked = resp.inner;
+        let resp = resp.response.interact(Sense::click());
+        if arrow_clicked || resp.clicked() {
+            side.push(SideAction::Fold(section.id.clone()));
+        }
+        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         match section.header {
             groups::Header::Device(d) => {
                 let dev = &devices[d];
@@ -2160,7 +2452,6 @@ impl App {
                 if resp.double_clicked() && signed_out(dev) {
                     side.push(SideAction::SignIn(dev.info.clone()));
                 }
-                resp.context_menu(|ui| device_menu(ui, dev, side));
             }
             groups::Header::Devices => {
                 resp.on_hover_text("Single cameras (not on a recorder)");
@@ -2186,16 +2477,19 @@ impl App {
             key: ch.key.clone(),
             from_slot: None,
         };
+        // The row's background (selected or hovered) goes under its content: reserve it.
+        let bg = ui.painter().add(egui::Shape::Noop);
         let row = ui
             .dnd_drag_source(
                 Id::unique(("sidebar", section.key(), &ch.key)),
                 payload,
                 |ui| {
                     ui.horizontal(|ui| {
+                        // Full width, so the whole row is clickable and highlighted.
+                        ui.set_min_width(ui.available_width());
                         let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                         ui.painter()
                             .circle_filled(dot.center(), 4.0, status_color(st.as_ref()));
-                        ui.add(egui::Label::new(&ch.name).selectable(false));
                         let place = match slot {
                             None => "not shown".to_owned(),
                             Some(s) if self.arrangement.grid_page_count() > 1 => {
@@ -2203,33 +2497,105 @@ impl App {
                             }
                             Some(_) => String::new(),
                         };
-                        if !place.is_empty() {
-                            ui.weak(place);
-                        }
+                        // The bell sits at the right end: name and place stop short of it.
+                        let room = vec2(
+                            (ui.available_width() - BELL_SPACE).max(0.0),
+                            ui.spacing().interact_size.y,
+                        );
+                        ui.allocate_ui_with_layout(
+                            room,
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(egui::Label::new(&ch.name).selectable(false).truncate());
+                                if !place.is_empty() {
+                                    ui.weak(place);
+                                }
+                            },
+                        );
                     })
                 },
             )
             .response;
         let rect = row.rect;
-        let row = row.on_hover_text({
+        // Click selects (as on its tile), double-click watches it alone; press and move
+        // still drags it onto a tile.
+        let row = row
+            .interact(Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        // The bell is registered after the row, so it is on top: a click on it toggles
+        // the alerts without selecting the row, and pressing on it drags nothing (egui gives
+        // click and drag to the last widget registered that senses both).
+        let bell_hovered = if ch.is_file() {
+            false
+        } else {
+            let muted = !self.settings.alerts.camera_on(&ch.key);
+            let bell = ui
+                .interact(
+                    bell_rect(rect),
+                    Id::unique(("bell", section.key(), &ch.key)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if muted || row.hovered() || bell.hovered() {
+                let color = if muted {
+                    Color32::from_rgb(255, 180, 90)
+                } else if bell.hovered() {
+                    Color32::WHITE
+                } else {
+                    Color32::from_gray(150)
+                };
+                bell_icon(
+                    ui.painter(),
+                    bell.rect.center(),
+                    muted,
+                    Stroke::new(1.3, color),
+                );
+            }
+            if bell.clicked() {
+                side.push(SideAction::ToggleAlerts(ch.key.clone()));
+            }
+            let hovered = bell.hovered();
+            bell.on_hover_text(bell_tip(muted, self.settings.alerts.enabled));
+            hovered
+        };
+        if row.double_clicked() {
+            side.push(SideAction::Open(ch.key.clone()));
+        } else if row.clicked() {
+            side.push(SideAction::Pick(ch.key.clone()));
+        }
+        let pick = self.sidebar_pick.as_deref();
+        let marked = marked_row(
+            pick,
+            pick.is_some_and(|p| self.arrangement.slot_of(p).is_none()),
+            self.arrangement.selected(),
+        ) == Some(ch.key.as_str());
+        let fill = if marked {
+            Some(ACCENT.gamma_multiply(0.35))
+        } else if row.hovered() {
+            Some(Color32::from_white_alpha(10))
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().set(
+                bg,
+                egui::Shape::rect_filled(rect.expand2(vec2(2.0, 1.0)), 3.0, fill),
+            );
+        }
+        if bell_hovered {
+            return Some(rect);
+        }
+        row.on_hover_text({
             let state = st.map_or("Not streaming".to_owned(), |s| s.error.unwrap_or(s.state));
             let t = match &ch.model {
                 Some(m) => format!("{m}\n{state}"),
                 None => state,
             };
             match device {
-                Some(d) => format!(
-                    "{}\nSigned in as {}\n{t}\nRight-click for more",
-                    d.info.title(),
-                    d.info.user
-                ),
+                Some(d) => format!("{}\nSigned in as {}\n{t}", d.info.title(), d.info.user),
                 None => t,
             }
         });
-        if let Some(d) = device {
-            row.interact(Sense::click())
-                .context_menu(|ui| device_menu(ui, d, side));
-        }
         Some(rect)
     }
 
@@ -2254,7 +2620,6 @@ impl App {
         if resp.double_clicked() && signed_out(d) {
             side.push(SideAction::SignIn(d.info.clone()));
         }
-        resp.context_menu(|ui| device_menu(ui, d, side));
         None
     }
 
@@ -2265,6 +2630,20 @@ impl App {
             SideAction::Remove(prefix) => self.ask_confirm(prefix, true),
             SideAction::Add => self.open_add_device(None, None),
             SideAction::Fold(id) => self.settings.groups.toggle_collapsed(&id),
+            SideAction::Pick(key) => {
+                if self.arrangement.slot_of(&key).is_some() {
+                    self.sidebar_pick = None;
+                    self.arrangement.select_and_show(&key);
+                } else {
+                    self.sidebar_pick = Some(key);
+                }
+            }
+            SideAction::ToggleAlerts(key) => self.settings.alerts.toggle_camera(&key),
+            SideAction::Open(key) => {
+                self.sidebar_pick = None;
+                self.arrangement.place_first_free(&key);
+                self.arrangement.focus_on(&key);
+            }
         }
     }
 
@@ -2379,6 +2758,7 @@ impl App {
                 // A click selects the camera (its sound plays); it stays selected until
                 // another camera is clicked.
                 self.arrangement.select(k);
+                self.sidebar_pick = None;
             }
             if let Some(k) = &key
                 && !focused
@@ -2564,13 +2944,13 @@ impl App {
         // An unencrypted connection is always flagged, even with stream details hidden.
         if !self.settings.display.tile_info
             && let Some(s) = &st
-            && s.encryption.is_some_and(|e| !e.is_strong())
+            && let Some(warning) = encryption_warning(s.encryption)
         {
             overlay_text(
                 painter,
                 pos2(rect.min.x + 8.0, rect.max.y - 6.0),
                 Align2::LEFT_BOTTOM,
-                "⚠ NOT ENCRYPTED",
+                warning,
                 12.0,
                 Color32::from_rgb(255, 180, 90),
             );
@@ -2578,20 +2958,14 @@ impl App {
         if self.settings.display.tile_info
             && let (Some(s), Some((w, h))) = (&st, res)
         {
-            let mut info = format!(
-                "{} {w}×{h} · {:.0} fps · {}",
-                s.codec.unwrap_or("?"),
+            let info = tile_info_line(
+                s.codec,
+                (w, h),
                 s.fps,
-                s.backend.unwrap_or("?")
+                s.backend,
+                self.bandwidth.rates.get(key).copied(),
+                s.encryption,
             );
-            if let Some(bps) = self.bandwidth.rates.get(key) {
-                info.push_str(&format!(" · {}", bitrate(*bps)));
-            }
-            match s.encryption {
-                Some(e) if e.is_strong() => info.push_str(" · 🔒 AES"),
-                Some(_) => info.push_str(" · ⚠ NOT ENCRYPTED"),
-                None => {}
-            }
             overlay_text(
                 painter,
                 pos2(rect.min.x + 8.0, rect.max.y - 6.0),
@@ -2744,56 +3118,16 @@ fn device_details(ui: &mut egui::Ui, d: &SidebarDevice, side: &mut Vec<SideActio
 
 fn device_hover(resp: egui::Response, d: &SidebarDevice) {
     resp.on_hover_text(match &d.state {
-        DeviceState::Connected => format!("Signed in as {}. Right-click for more", d.info.user),
+        DeviceState::Connected => format!("Signed in as {}", d.info.user),
         DeviceState::Connecting => "Signing in…".to_owned(),
-        DeviceState::Offline(_) => "Right-click for more".to_owned(),
-        DeviceState::SignedOut => "Double-click or right-click to sign in".to_owned(),
+        DeviceState::Offline(_) => "Double-click to sign in again".to_owned(),
+        DeviceState::SignedOut => "Double-click to sign in".to_owned(),
     });
 }
 
 /// Not signed in and not trying to: Sign in applies.
 fn signed_out(d: &SidebarDevice) -> bool {
     matches!(d.state, DeviceState::SignedOut | DeviceState::Offline(_))
-}
-
-/// A device's right-click menu.
-fn device_menu(ui: &mut egui::Ui, d: &SidebarDevice, side: &mut Vec<SideAction>) {
-    if signed_out(d) {
-        let label = if matches!(d.state, DeviceState::Offline(_)) {
-            "Reconnect"
-        } else {
-            "Sign in"
-        };
-        if ui
-            .button(label)
-            .on_hover_text(if d.info.saved_password {
-                "With the saved password"
-            } else {
-                "Enter the password"
-            })
-            .clicked()
-        {
-            side.push(SideAction::SignIn(d.info.clone()));
-            ui.close();
-        }
-    }
-    if matches!(d.state, DeviceState::Connected)
-        && ui
-            .button("Sign out")
-            .on_hover_text("Disconnect and forget its saved password")
-            .clicked()
-    {
-        side.push(SideAction::SignOut(d.prefix.clone()));
-        ui.close();
-    }
-    if ui
-        .button("Remove device")
-        .on_hover_text("Sign out, and drop it and its cameras from nvrlink")
-        .clicked()
-    {
-        side.push(SideAction::Remove(d.prefix.clone()));
-        ui.close();
-    }
 }
 
 fn status_color(st: Option<&TileStatus>) -> Color32 {
@@ -2863,22 +3197,7 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, badge: usize) -> e
     let stroke = Stroke::new(1.4, color);
     let c = rect.center();
     match icon {
-        Icon::Bell => {
-            // Dome, flared rim and clapper.
-            let pts = vec![
-                c + vec2(-5.5, 4.0),
-                c + vec2(-4.0, 2.0),
-                c + vec2(-4.0, -2.0),
-                c + vec2(-2.5, -5.0),
-                c + vec2(0.0, -6.0),
-                c + vec2(2.5, -5.0),
-                c + vec2(4.0, -2.0),
-                c + vec2(4.0, 2.0),
-                c + vec2(5.5, 4.0),
-            ];
-            painter.add(egui::Shape::closed_line(pts, stroke));
-            painter.circle_filled(c + vec2(0.0, 6.0), 1.6, color);
-        }
+        Icon::Bell => bell_icon(painter, c, false, stroke),
         Icon::Gear => {
             for i in 0..8 {
                 let a = i as f32 * std::f32::consts::TAU / 8.0;
@@ -2903,6 +3222,61 @@ fn icon_button(ui: &mut egui::Ui, icon: Icon, selected: bool, badge: usize) -> e
         painter.galley(pill.center() - galley.size() / 2.0, galley, Color32::BLACK);
     }
     resp
+}
+
+/// A bell centred on `c` (dome, flared rim and clapper), struck through when `crossed`.
+fn bell_icon(painter: &egui::Painter, c: egui::Pos2, crossed: bool, stroke: Stroke) {
+    let pts = vec![
+        c + vec2(-5.5, 4.0),
+        c + vec2(-4.0, 2.0),
+        c + vec2(-4.0, -2.0),
+        c + vec2(-2.5, -5.0),
+        c + vec2(0.0, -6.0),
+        c + vec2(2.5, -5.0),
+        c + vec2(4.0, -2.0),
+        c + vec2(4.0, 2.0),
+        c + vec2(5.5, 4.0),
+    ];
+    painter.add(egui::Shape::closed_line(pts, stroke));
+    painter.circle_filled(c + vec2(0.0, 6.0), 1.6, stroke.color);
+    if crossed {
+        painter.line_segment([c + vec2(-7.0, -7.0), c + vec2(7.0, 7.0)], stroke);
+    }
+}
+
+/// Room kept free at the right end of a sidebar camera row for its bell.
+const BELL_SPACE: f32 = 22.0;
+
+/// Where a sidebar camera row's bell is.
+fn bell_rect(row: Rect) -> Rect {
+    Rect::from_center_size(
+        egui::pos2(row.right() - 10.0, row.center().y),
+        vec2(18.0, 18.0),
+    )
+}
+
+/// The one sidebar camera row shown selected: a camera picked in the sidebar that has no
+/// tile (`pick_unplaced`) wins over the grid's selection, so two rows never light up.
+fn marked_row<'a>(
+    pick: Option<&'a str>,
+    pick_unplaced: bool,
+    selected: Option<&'a str>,
+) -> Option<&'a str> {
+    pick.filter(|_| pick_unplaced).or(selected)
+}
+
+/// The bell's tooltip. `enabled`: alerts are on at all (Settings → Alerts).
+fn bell_tip(muted: bool, enabled: bool) -> String {
+    let tip = if muted {
+        "Alerts muted for this camera. Click to turn them on"
+    } else {
+        "Mute alerts from this camera"
+    };
+    if enabled {
+        tip.to_owned()
+    } else {
+        format!("{tip}\n(Alerts are off in Settings)")
+    }
 }
 
 /// A speaker centred near `c`, `scale` 1 for toolbar size: sound waves when `on`, a cross
@@ -3149,6 +3523,7 @@ impl App {
     fn login_form(&mut self, ui: &mut egui::Ui) -> Option<LoginEvent> {
         let rt = self.rt.handle().clone();
         let form = self.login.as_mut()?;
+        form.set_exceptions(&self.known);
         let ev = form.show(ui, &rt, &self.repaint);
         // Devices forgotten (×) in the form's list.
         let still = form.devices().to_vec();
@@ -3175,6 +3550,7 @@ impl App {
             session,
             mut remembered,
             remember,
+            remember_unencrypted,
         } = ev;
         if remember {
             match creds::save(
@@ -3197,7 +3573,29 @@ impl App {
         }
         self.login = None;
         self.login_window = false;
+        let (host, port) = (remembered.host.clone(), remembered.port);
         self.add_device(session, remembered);
+        if remember_unencrypted {
+            // Only ever for this device (its address and port), see
+            // `login::allows_unencrypted`.
+            login::remember_unencrypted(&mut self.known, &host, port);
+            // `add_device` took the flag from the list before it was set: the running
+            // device's copy must agree with the list.
+            for d in self
+                .devices
+                .iter_mut()
+                .filter(|d| d.info.host == host && d.info.port == port)
+            {
+                d.info.allow_unencrypted = true;
+            }
+            if let Some(r) = self
+                .remembered
+                .as_mut()
+                .filter(|r| r.host == host && r.port == port)
+            {
+                r.allow_unencrypted = true;
+            }
+        }
     }
 }
 
@@ -3445,8 +3843,19 @@ impl eframe::App for App {
         if Instant::now() < t.at {
             return;
         }
-        let (Some(a), Some(b)) = (self.drag_point(t.from), self.drag_point(t.to)) else {
-            return; // geometry not known yet (or the target is not on screen)
+        let Some(a) = self.drag_point(t.from) else {
+            return; // geometry not known yet (or the point is not on screen)
+        };
+        let Some(to) = t.to else {
+            // A hover: move there and stay.
+            raw.events.push(egui::Event::PointerMoved(a));
+            eprintln!("test hover at {a:?}");
+            self.test_drag = None;
+            ctx.request_repaint();
+            return;
+        };
+        let Some(b) = self.drag_point(to) else {
+            return;
         };
         let step = t.step;
         const MOVES: usize = 12;
@@ -3468,7 +3877,23 @@ impl eframe::App for App {
                 modifiers: Default::default(),
             },
             _ => {
-                eprintln!("test drag done; slots: {:?}", self.arrangement.slots);
+                // Channel indices, never keys: settings load from real storage even in
+                // scripted runs, and their keys hold real device addresses.
+                let row = |k: &str| self.channels.iter().position(|c| c.key == k);
+                let slots: Vec<Option<usize>> = self
+                    .arrangement
+                    .slots
+                    .iter()
+                    .map(|s| s.as_deref().and_then(row))
+                    .collect();
+                let muted: Vec<usize> = (0..self.channels.len())
+                    .filter(|&i| !self.settings.alerts.camera_on(&self.channels[i].key))
+                    .collect();
+                eprintln!(
+                    "test drag done; slots (channel rows): {slots:?}; selected: {:?}; \
+                     muted: {muted:?}",
+                    self.arrangement.selected().and_then(row)
+                );
                 self.test_drag = None;
                 return;
             }
@@ -3481,6 +3906,10 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // Fake devices must never reach the saved device list or settings.
+        if self.fake.is_some() {
+            return;
+        }
         eframe::set_value(storage, &self.storage_key, &self.arrangement);
         eframe::set_value(storage, "sidebar", &self.sidebar);
         eframe::set_value(storage, "panel", &self.panel_open);
@@ -3517,7 +3946,44 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_sidebar_row_is_marked() {
+        use super::marked_row;
+        // Picked in the sidebar (no tile) while another camera is selected in the grid.
+        assert_eq!(marked_row(Some("a"), true, Some("b")), Some("a"));
+        // The pick got a tile since: the grid's selection shows.
+        assert_eq!(marked_row(Some("a"), false, Some("b")), Some("b"));
+        assert_eq!(marked_row(None, false, Some("b")), Some("b"));
+        assert_eq!(marked_row(None, false, None), None);
+    }
+
     use super::*;
+
+    #[test]
+    fn tile_info_has_no_lock_and_warns_unless_video_is_encrypted() {
+        let line = |e| tile_info_line(Some("H.264"), (640, 360), 15.0, Some("software"), None, e);
+        assert_eq!(line(None), "H.264 640×360 · 15 fps · software");
+        let full = line(Some(Encryption::FullAes));
+        assert_eq!(full, "H.264 640×360 · 15 fps · software");
+        let aes = line(Some(Encryption::Aes));
+        assert!(aes.ends_with(" · ⚠ VIDEO NOT ENCRYPTED"), "{aes}");
+        for e in [Encryption::None, Encryption::BcEncrypt, Encryption::Unknown] {
+            assert!(line(Some(e)).ends_with(" · ⚠ NOT ENCRYPTED"), "{e:?}");
+        }
+        for e in [
+            None,
+            Some(Encryption::FullAes),
+            Some(Encryption::Aes),
+            Some(Encryption::None),
+        ] {
+            let l = line(e);
+            assert!(!l.contains("🔒") && !l.contains(" AES"), "{l}");
+        }
+        assert_eq!(
+            tile_info_line(None, (1, 1), 0.0, None, Some(850_000.0), None),
+            "? 1×1 · 0 fps · ? · 850 kbit/s"
+        );
+    }
 
     #[test]
     fn confirmations_name_the_device_and_what_is_lost() {

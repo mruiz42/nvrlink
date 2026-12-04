@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, RichText, vec2};
 
+use crate::app::ERROR_TEXT;
 use crate::layout::Pin;
 use crate::playback::Kind;
 use crate::settings::{Resolution, Settings};
@@ -68,7 +69,47 @@ pub struct DeviceRow {
     pub prefix: String,
     pub title: String,
     pub user: String,
-    pub signed_in: bool,
+    pub state: RowState,
+    /// What it agreed to at sign-in (connected devices only).
+    pub encryption: Option<bc::bc_protocol::Encryption>,
+    /// The user allowed it to connect without encryption (remembered exception).
+    pub unencrypted_allowed: bool,
+}
+
+/// How a device's encryption is listed, with the tooltip that explains it; `None` when not
+/// known (not signed in). Only `FullAes` gets the lock: it alone covers the video.
+pub fn encryption_label(
+    e: Option<bc::bc_protocol::Encryption>,
+) -> Option<(&'static str, &'static str)> {
+    use bc::bc_protocol::Encryption as E;
+    Some(match e? {
+        E::FullAes => ("🔒 Encrypted", "Commands and video are encrypted (AES)."),
+        E::Aes => (
+            "⚠ Video not encrypted",
+            "Commands are encrypted (AES), but the device sends video unencrypted: anyone on \
+             your network can watch it.",
+        ),
+        E::BcEncrypt => (
+            "⚠ Not encrypted",
+            "Only Reolink's weak scrambling (BCEncrypt): anyone on your network can watch the \
+             video and read the commands.",
+        ),
+        E::None | E::Unknown => (
+            "⚠ Not encrypted",
+            "Anyone on your network can watch the video and read the commands.",
+        ),
+    })
+}
+
+/// Where a device's sign-in stands, for its row (and which button it gets).
+pub enum RowState {
+    Connected,
+    /// Signing in now: no button (a second sign-in would only race the first).
+    SigningIn,
+    /// Couldn't sign in, and why: Reconnect.
+    Offline(String),
+    /// Remembered, not signed in: Sign in.
+    SignedOut,
 }
 
 /// One camera in the per-camera lists.
@@ -90,6 +131,8 @@ pub enum Action {
     Remove(String),
     /// Open the Add device window.
     AddDevice,
+    /// Drop the device's encryption exception (key prefix).
+    ForgetUnencrypted(String),
     /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
     ClearPins,
     /// Pin a camera to HD or SD, or (`None`) let it follow the Stream quality setting.
@@ -97,6 +140,8 @@ pub enum Action {
 }
 
 const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
+/// The tiles' "not encrypted" orange.
+const WARNING_TEXT: Color32 = Color32::from_rgb(255, 180, 90);
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -200,10 +245,21 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
         for d in cx.devices {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&d.title).size(14.0));
-                if d.signed_in {
-                    ui.weak(format!("as {}", d.user));
-                } else {
-                    ui.weak("signed out");
+                match &d.state {
+                    RowState::Connected => ui.weak(format!("as {}", d.user)),
+                    RowState::SigningIn => ui.weak("signing in…"),
+                    RowState::Offline(why) => ui.colored_label(ERROR_TEXT, why),
+                    RowState::SignedOut => ui.weak("signed out"),
+                };
+                if let RowState::Connected = d.state
+                    && let Some((label, tip)) = encryption_label(d.encryption)
+                {
+                    let color = if label.starts_with('⚠') {
+                        WARNING_TEXT
+                    } else {
+                        ui.visuals().weak_text_color()
+                    };
+                    ui.colored_label(color, label).on_hover_text(tip);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -213,19 +269,51 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
                     {
                         *action = Some(Action::Remove(d.prefix.clone()));
                     }
-                    if d.signed_in {
-                        if ui
+                    let clicked = match d.state {
+                        RowState::Connected => ui
                             .button("Sign out")
                             .on_hover_text("Disconnect this device and forget its saved password")
                             .clicked()
-                        {
-                            *action = Some(Action::SignOut(d.prefix.clone()));
-                        }
-                    } else if ui.button("Sign in").clicked() {
-                        *action = Some(Action::SignIn(d.prefix.clone()));
+                            .then(|| Action::SignOut(d.prefix.clone())),
+                        RowState::SigningIn => None,
+                        RowState::Offline(_) => ui
+                            .button("Reconnect")
+                            .on_hover_text("Try signing in again")
+                            .clicked()
+                            .then(|| Action::SignIn(d.prefix.clone())),
+                        RowState::SignedOut => ui
+                            .button("Sign in")
+                            .clicked()
+                            .then(|| Action::SignIn(d.prefix.clone())),
+                    };
+                    if clicked.is_some() {
+                        *action = clicked;
                     }
                 });
             });
+            if d.unencrypted_allowed {
+                ui.indent(("exception", &d.prefix), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(WARNING_TEXT, "Unencrypted allowed")
+                            .on_hover_text(
+                                "You chose to connect this device (this address and port) without \
+                             encryption when it refused it. Other devices still have to \
+                             encrypt.",
+                            );
+                        if ui
+                            .small_button("Remove exception")
+                            .on_hover_text(
+                                "Require encryption again. If it is connected without \
+                                 encryption now, it is signed out (its saved password is \
+                                 kept) and the next sign-in asks again.",
+                            )
+                            .clicked()
+                        {
+                            *action = Some(Action::ForgetUnencrypted(d.prefix.clone()));
+                        }
+                    });
+                });
+            }
         }
         ui.add_space(8.0);
         if ui
@@ -368,8 +456,9 @@ fn display(ui: &mut egui::Ui, s: &mut Settings) {
             ui,
             &mut s.display.tile_info,
             "Stream details on tiles",
-            "Codec, resolution, frame rate, decoder, bitrate and encryption at the bottom of \
-             each tile. A warning for unencrypted connections is always shown.",
+            "Codec, resolution, frame rate, decoder and bitrate at the bottom of each tile. \
+             A warning for video that isn't encrypted is always shown. Each device's \
+             encryption is listed in Settings → Devices.",
         );
     });
 }
@@ -506,4 +595,25 @@ fn about(ui: &mut egui::Ui) {
              Release builds include FFmpeg (LGPL 2.1 or later). See NOTICE.md for details.",
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bc::bc_protocol::Encryption as E;
+
+    #[test]
+    fn only_full_aes_gets_the_lock() {
+        let label = |e| encryption_label(Some(e)).map(|(l, _)| l);
+        assert_eq!(label(E::FullAes), Some("🔒 Encrypted"));
+        assert_eq!(label(E::Aes), Some("⚠ Video not encrypted"));
+        for e in [E::None, E::BcEncrypt, E::Unknown] {
+            assert_eq!(label(e), Some("⚠ Not encrypted"), "{e:?}");
+        }
+        for e in [E::Aes, E::None, E::BcEncrypt, E::Unknown] {
+            let (l, tip) = encryption_label(Some(e)).unwrap();
+            assert!(!l.contains('🔒') && !tip.is_empty(), "{e:?}");
+        }
+        assert_eq!(encryption_label(None), None);
+    }
 }

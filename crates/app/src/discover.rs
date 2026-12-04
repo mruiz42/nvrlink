@@ -273,8 +273,9 @@ pub struct Finder {
 }
 
 impl Finder {
-    /// Start the LAN search right away.
-    pub fn start(rt: &tokio::runtime::Handle, repaint: Repaint) -> Self {
+    /// Start the LAN search right away. `fake`: the fixed 192.0.2.x devices and no network
+    /// (`NVRLINK_FAKE_DISCOVERY`, or `NVRLINK_FAKE_DEVICES`).
+    pub fn start(rt: &tokio::runtime::Handle, repaint: Repaint, fake: bool) -> Self {
         let (tx, rx) = channel();
         let mut f = Self {
             found: Vec::new(),
@@ -285,7 +286,7 @@ impl Finder {
             searching: None,
             scanning: None,
             problem: None,
-            fake: fake_enabled(),
+            fake,
         };
         f.search();
         f

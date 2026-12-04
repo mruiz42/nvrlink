@@ -52,7 +52,8 @@ little CPU.
 - **Settings page** for the account, video, tile display and alerts, with per-camera
   stream quality and alert choices.
 - **Incoming bandwidth** for the whole recorder and for each camera.
-- **Encrypted connections only** by default (🔒 on every tile).
+- **Encrypted connections only** by default; each device's encryption is listed in
+  **⚙ Settings → Devices**, and a tile whose video isn't encrypted says so.
 
 Not there yet: labelling motion on cameras without AI detection. See [Roadmap](#roadmap).
 
@@ -112,8 +113,8 @@ time.
 **Several devices:** **+ Add device** in the sidebar (or **⚙ Settings → Devices**) signs in
 to another recorder or camera. Each recorder gets a group in the sidebar; stand-alone
 cameras share one called **Devices**. Remembered devices stay listed when signed out:
-double-click or right-click one to sign in. Devices with a saved password connect at
-start.
+double-click one to sign in. Devices with a saved password connect at start. Sign out,
+Reconnect and Remove are in **⚙ Settings → Devices**.
 
 **Live view:**
 - Pick a layout from the toolbar.
@@ -121,9 +122,9 @@ start.
 - Drop a tile on the sidebar, or right-click it, to remove it from the grid.
 - Right-click a tile to pin it to HD or SD.
 - **←** / **→** change page.
-- Click a tile to select it. **🔈** in the toolbar turns sound on for the selected camera,
+- Click a tile, or a camera in the sidebar, to select it. **🔈** in the toolbar turns sound on for the selected camera,
   with a volume slider next to it.
-- Double-click a tile to watch that camera alone. There, scroll (or pinch) to zoom, drag
+- Double-click a tile (or a camera in the sidebar) to watch that camera alone. There, scroll (or pinch) to zoom, drag
   to move around, and **Snapshot** saves the picture to `Pictures/nvrlink`. Double-click
   again or press Esc to go back.
 - **Pan and tilt:** select a camera that can move (click it, or watch it alone) and hold
@@ -163,10 +164,12 @@ when it's done.
 **Alerts:** while nvrlink is open, a detection makes the camera's tile flash and adds it
 to the list behind **🔔**. Click an alert to watch that camera. Desktop notifications and a chime
 can be switched on or off, and alerts filtered by kind, in **⚙ Settings → Alerts**. Each
-camera can have alerts off or its own choice of kinds there too. Plain motion is off by
-default.
+camera can have alerts off or its own choice of kinds there too; the **bell** at the end
+of a camera's row in the sidebar mutes or unmutes it in one click (muted cameras show a
+crossed bell). Plain motion is off by default.
 
-**Settings (⚙):** devices (add, sign out, remove), stream quality and hardware decoding, what tiles show, and
+**Settings (⚙):** devices (add, sign in or out, reconnect, remove; each one's encryption
+and any encryption exception), stream quality and hardware decoding, what tiles show, and
 alerts. Changes apply at once and are remembered.
 
 ### Command-line options
@@ -190,7 +193,7 @@ nvrlink --host 192.0.2.20 --stream main --playback
 | `--page <N>` | Start on page N |
 | `--fresh` | Ignore the saved layout |
 | `--hw auto\|off` | Hardware decoding on or off (default `auto`) |
-| `--allow-unencrypted` | Accept devices that won't use AES (old firmware; see below) |
+| `--allow-unencrypted` | Accept every device that won't use AES, for this run (old firmware; see below) |
 
 For scripts, `NVRLINK_PASSWORD` together with `--host` signs in without the window
 prompt.
@@ -208,9 +211,16 @@ prompt.
   and asks again, instead of retrying. Reolink devices lock the account after a few wrong
   attempts.
 - **Encryption:** nvrlink only uses connections the device encrypts with AES. If a device
-  won't, nvrlink stops before sending anything derived from your password.
-  `--allow-unencrypted` lifts that for old cameras. Use it only on a network you trust,
-  because video and commands then travel readable.
+  won't, nvrlink stops before sending anything derived from your password, and the sign-in
+  window offers **Connect without encryption** for that device, spelling out the risk.
+  Tick **Remember for this device** to not be asked again for that address and port; the
+  exception is listed in **⚙ Settings → Devices** (**Remove exception**) and goes with the
+  device. Other devices still have to encrypt. `--allow-unencrypted` accepts every device
+  for one run. Use either only on a network you trust, because video and commands then
+  travel readable.
+- **Video encryption:** some devices encrypt commands but not video (plain AES rather than
+  full AES). **⚙ Settings → Devices** shows 🔒 Encrypted only when the video is encrypted
+  too, and "⚠ Video not encrypted" otherwise; their tiles show the warning as well.
 - **Use a strong, unique password.** The protocol's login can be brute-forced offline by
   someone who records it on your network. Keep port 9000 off the internet: use a trusted
   LAN or a VPN.
