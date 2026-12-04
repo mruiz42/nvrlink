@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 (unreleased)
+## 0.6.0 (2026-12-03)
 
 ### AI labels on your computer (#11)
 - Cameras without built-in AI detection report only plain motion. nvrlink can now check
