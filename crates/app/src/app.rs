@@ -3959,12 +3959,12 @@ impl App {
             ) => Some(FrameSource::Headless(labeler::headless_opts(o))),
             _ => None,
         };
-        let params = labeler::params_for(self.settings.labels.sensitivity_for(&key));
+        let cfg = labeler::config_for(&self.settings.labels, &self.settings.alerts, &key);
         Burst {
             key,
             event,
             source,
-            params,
+            cfg,
         }
     }
 }

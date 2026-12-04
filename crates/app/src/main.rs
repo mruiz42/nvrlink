@@ -7,6 +7,7 @@ mod clips;
 mod clock;
 mod creds;
 mod discover;
+mod evidence;
 mod fake;
 mod fetch;
 mod groups;

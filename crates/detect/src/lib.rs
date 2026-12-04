@@ -10,6 +10,7 @@
 //! objects over a few frames).
 
 pub mod catalog;
+pub mod check;
 pub mod moving;
 pub mod post;
 pub mod pre;
@@ -23,6 +24,10 @@ use std::sync::Arc;
 use tract_onnx::prelude::*;
 
 pub use catalog::{MODEL_BASE_URL, MODELS, ModelSpec, find, identify};
+pub use check::{
+    BoxEvidence, CheckConfig, CheckError, CheckFrame, CheckReport, ClassRule, Crops, Engine,
+    FrameInfo, Interrupt, Movement, Preset, Reason, run,
+};
 pub use moving::{FrameDetections, Luma, Params, Verdict, box_changed, verdict};
 pub use pre::Image;
 pub use verify::{HashingReader, VerifyError, sha256_reader, verify};

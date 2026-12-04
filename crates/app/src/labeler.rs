@@ -11,8 +11,9 @@
 //!    right after.
 //! 2. The frames become a [`Job`] for the single detector thread, through a queue of
 //!    [`QUEUE`] jobs. A full queue answers at once with a failed verdict ("busy").
-//! 3. The detector thread runs YOLOX, drops static objects (`detect::verdict`) and reports
-//!    back through a channel the UI drains once per frame.
+//! 3. The detector thread runs the shared check (`detect::run`: YOLOX, then the rules and the
+//!    movement test) and reports back, with a picture of the best frame, through a channel
+//!    the UI drains once per frame.
 //!
 //! Nothing here blocks the UI or a video pipeline: the UI thread only pushes into bounded
 //! queues and reads a channel; capture runs on the tokio runtime; inference on its own
@@ -29,15 +30,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bc::bc_protocol::StreamKind;
-use detect::{Detection, Detector, FrameDetections, Image, ModelSpec, Params};
+use detect::{
+    CheckConfig, CheckError, CheckFrame, CheckReport, Detector, Image, Interrupt, ModelSpec, Preset,
+};
 use video::{Frame, HwMode};
 
 use crate::alerts::Edge;
+use crate::evidence::{PICTURE_MAX_W, Picture, picture_of};
 use crate::labels::{Action, Merger, Verdict};
 use crate::layout::ChannelKey;
 use crate::pipeline::{self, HEADLESS_HANDLE_BASE, LiveOpts, Repaint, Source, Tile};
 use crate::playback::Kind;
-use crate::settings::Mode;
+use crate::settings::{Alerts, Labels, Mode, Sensitivity};
 
 /// Jobs waiting for the detector. A job is at most [`FRAMES`] frames, so the worst case is
 /// about 30 MB of main-stream frames held at once.
@@ -77,7 +81,7 @@ pub struct Burst {
     pub event: u64,
     /// `None` when the camera has no video source at all (answered with a failed verdict).
     pub source: Option<FrameSource>,
-    pub params: Params,
+    pub cfg: CheckConfig,
 }
 
 /// What the detector thread is doing, for Settings and for deciding the camera's mode.
@@ -98,7 +102,7 @@ struct Job {
     key: ChannelKey,
     event: u64,
     frames: Vec<Arc<Frame>>,
-    params: Params,
+    cfg: CheckConfig,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     /// For the log: where the frames came from.
@@ -129,11 +133,11 @@ impl Shared {
         })
     }
 
-    /// Queues `job`; gives it back if the queue is full or closed.
-    fn push(&self, job: Job) -> Result<(), Job> {
+    /// Queues `job`; gives it back (boxed: a job is large) if the queue is full or closed.
+    fn push(&self, job: Job) -> Result<(), Box<Job>> {
         let mut q = lock(&self.queue);
         if q.closed || q.jobs.len() >= QUEUE {
-            return Err(job);
+            return Err(Box::new(job));
         }
         q.jobs.push_back(job);
         self.wake.notify_one();
@@ -171,23 +175,12 @@ enum Msg {
         epoch: u64,
         key: ChannelKey,
         event: u64,
-        result: Result<Vec<(Kind, f32)>, String>,
+        result: Result<(CheckReport, Option<Picture>), String>,
         ms: u32,
         via: &'static str,
     },
     /// The thread gave up (too many panics).
     Died { epoch: u64, why: String },
-}
-
-/// The model behind the detector thread; a trait so tests run without a model file.
-trait Engine: Send {
-    fn detect(&self, image: &Image) -> Result<Vec<Detection>, String>;
-}
-
-impl Engine for Detector {
-    fn detect(&self, image: &Image) -> Result<Vec<Detection>, String> {
-        Detector::detect(self, image).map_err(|e| e.to_string())
-    }
 }
 
 fn kind_of(l: detect::Label) -> Kind {
@@ -213,65 +206,48 @@ fn image_of(f: &Frame) -> Image<'_> {
 /// How a job ended, short of an error.
 enum Outcome {
     Cancelled,
-    Found(Vec<(Kind, f32)>),
+    Done(CheckReport, Option<Picture>),
 }
 
-/// Runs the detector over the job's frames and combines them into the kinds of *moving*
-/// things found. Stops early once the second frame or later already shows one.
-fn run_job(engine: &dyn Engine, job: &Job) -> Result<Outcome, String> {
-    if job.frames.len() < 2 {
-        // Whether something moves can't be told from one picture.
-        return Err("too few frames".into());
-    }
-    let images: Vec<Image> = job.frames.iter().map(|f| image_of(f)).collect();
-    let mut found: Vec<Vec<Detection>> = Vec::with_capacity(images.len());
-    for (i, image) in images.iter().enumerate() {
-        if job.cancel.load(Ordering::Relaxed) {
-            return Ok(Outcome::Cancelled);
-        }
-        if Instant::now() > job.deadline {
-            return Err("late".into());
-        }
-        found.push(engine.detect(image)?);
-        if i == 0 {
-            continue;
-        }
-        let verdict = verdict_of(&images, &found, &job.params)?;
-        if !verdict.is_empty() || i + 1 == images.len() {
-            let kinds = verdict
-                .found
-                .iter()
-                .map(|&(l, score)| (kind_of(l), score))
-                .collect();
-            return Ok(Outcome::Found(kinds));
-        }
-    }
-    Ok(Outcome::Found(Vec::new()))
-}
-
-fn verdict_of(
-    images: &[Image],
-    found: &[Vec<Detection>],
-    params: &Params,
-) -> Result<detect::moving::Verdict, String> {
-    let frames = images
+/// Runs the shared check over the job's frames and takes a picture of the frame that best
+/// represents it. A failed job (too few frames, late, detector error) is an `Err`.
+fn run_job(engine: &dyn detect::Engine, job: &Job) -> Result<Outcome, String> {
+    let frames: Vec<CheckFrame> = job
+        .frames
         .iter()
-        .zip(found)
-        .map(|(image, detections)| {
-            Ok(FrameDetections {
-                luma: image.luma().map_err(|e| e.to_string())?,
-                detections,
-            })
+        .enumerate()
+        .map(|(i, f)| CheckFrame {
+            image: image_of(f),
+            t_ms: i as i64 * STEP.as_millis() as i64,
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(detect::verdict(&frames, params))
+        .collect();
+    let interrupt = || {
+        if job.cancel.load(Ordering::Relaxed) {
+            Some(Interrupt::Cancelled)
+        } else if Instant::now() > job.deadline {
+            Some(Interrupt::Late)
+        } else {
+            None
+        }
+    };
+    match detect::run(engine, &frames, &job.cfg, &interrupt) {
+        Ok(report) => {
+            let picture = job
+                .frames
+                .get(report.best_frame)
+                .map(|f| picture_of(f, PICTURE_MAX_W));
+            Ok(Outcome::Done(report, picture))
+        }
+        Err(CheckError::Interrupted(Interrupt::Cancelled)) => Ok(Outcome::Cancelled),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The detector thread's body: load, then judge jobs until the queue closes.
 fn worker_main(
     epoch: u64,
     shared: &Shared,
-    load: impl FnOnce() -> Result<Box<dyn Engine>, String>,
+    load: impl FnOnce() -> Result<Box<dyn detect::Engine>, String>,
     tx: &Sender<Msg>,
     repaint: &Repaint,
 ) {
@@ -312,7 +288,7 @@ fn worker_main(
         };
         let result = match result {
             Ok(Ok(Outcome::Cancelled)) => continue,
-            Ok(Ok(Outcome::Found(kinds))) => Ok(kinds),
+            Ok(Ok(Outcome::Done(report, picture))) => Ok((report, picture)),
             Ok(Err(why)) => Err(why),
             Err(_) => {
                 panics += 1;
@@ -555,7 +531,7 @@ impl Labeler {
         let epoch = self.next_epoch;
         let shared = Shared::new();
         let (tx, repaint, s) = (self.tx.clone(), self.repaint.clone(), shared.clone());
-        let load = move || -> Result<Box<dyn Engine>, String> {
+        let load = move || -> Result<Box<dyn detect::Engine>, String> {
             detect::verify(&path, spec).map_err(|e| e.to_string())?;
             let d = Detector::load(&path, spec).map_err(|e| e.to_string())?;
             Ok(Box::new(d))
@@ -684,12 +660,17 @@ impl Labeler {
         &mut self,
         key: &str,
         event: u64,
-        result: &Result<Vec<(Kind, f32)>, String>,
+        result: &Result<(CheckReport, Option<Picture>), String>,
         ms: u32,
         via: &str,
     ) -> Verdict {
         match result {
-            Ok(kinds) => {
+            Ok((report, _picture)) => {
+                let kinds: Vec<(Kind, f32)> = report
+                    .found
+                    .iter()
+                    .map(|&(l, score)| (kind_of(l), score))
+                    .collect();
                 if let RunState::Ready { ms_per_frame } = &mut self.state {
                     // Per job, not per frame: a coarse average is all Settings shows.
                     *ms_per_frame = Some(ms_per_frame.map_or(ms, |old| (old * 3 + ms) / 4));
@@ -719,7 +700,7 @@ impl Labeler {
             key,
             event,
             source,
-            params,
+            cfg,
         } = burst;
         if let Some(old) = self.inflight.remove(&key) {
             old.cancel.store(true, Ordering::Relaxed);
@@ -801,7 +782,7 @@ impl Labeler {
                 key,
                 event,
                 frames,
-                params,
+                cfg,
                 cancel,
                 deadline: Instant::now() + JOB_DEADLINE,
                 via,
@@ -822,14 +803,24 @@ impl Labeler {
     }
 }
 
-/// The detector's limits for a sensitivity setting.
-pub fn params_for(s: crate::settings::Sensitivity) -> Params {
-    use crate::settings::Sensitivity;
-    match s {
-        Sensitivity::Low => Params::LOW,
-        Sensitivity::Normal => Params::NORMAL,
-        Sensitivity::High => Params::HIGH,
+/// The check settings for camera `key`: its sensitivity preset, with the classes the
+/// camera's alert kinds switch off.
+pub fn config_for(labels: &Labels, alerts: &Alerts, key: &str) -> CheckConfig {
+    let preset = match labels.sensitivity_for(key) {
+        Sensitivity::Low => Preset::Low,
+        Sensitivity::Normal => Preset::Normal,
+        Sensitivity::High => Preset::High,
+    };
+    let mut cfg = CheckConfig::preset(preset);
+    let kinds = alerts.kinds_for(key);
+    for label in [
+        detect::Label::Person,
+        detect::Label::Vehicle,
+        detect::Label::Animal,
+    ] {
+        cfg.rules[label as usize].enabled = kinds[kind_of(label).index()];
     }
+    cfg
 }
 
 /// The preview handle of a headless fetch of `channel`.
@@ -870,7 +861,7 @@ mod tests {
             key: key.to_owned(),
             event,
             frames: vec![frame(10), frame(200)],
-            params: Params::NORMAL,
+            cfg: CheckConfig::preset(Preset::Normal),
             cancel: Arc::new(AtomicBool::new(cancel)),
             deadline: Instant::now() + JOB_DEADLINE,
             via: "test",
@@ -882,10 +873,14 @@ mod tests {
         panic: bool,
     }
 
-    impl Engine for Fake {
-        fn detect(&self, _: &Image) -> Result<Vec<Detection>, String> {
+    impl detect::Engine for Fake {
+        fn input(&self) -> u32 {
+            640
+        }
+
+        fn detect(&self, _: &Image) -> Result<Vec<detect::Detection>, detect::DetectError> {
             assert!(!self.panic, "test panic");
-            Ok(vec![Detection {
+            Ok(vec![detect::Detection {
                 label: detect::Label::Person,
                 class: 0,
                 score: 0.9,
@@ -904,7 +899,7 @@ mod tests {
             worker_main(
                 1,
                 &s,
-                || Ok(Box::new(engine) as Box<dyn Engine>),
+                || Ok(Box::new(engine) as Box<dyn detect::Engine>),
                 &tx,
                 &repaint,
             );
@@ -945,7 +940,7 @@ mod tests {
         match next(&rx) {
             Msg::Done { event, result, .. } => {
                 assert_eq!(event, 2);
-                assert_eq!(result.unwrap()[0].0, Kind::Person);
+                assert_eq!(result.unwrap().0.found[0].0, detect::Label::Person);
             }
             _ => panic!("expected a verdict"),
         }
@@ -1101,7 +1096,7 @@ mod tests {
             key: "a/ch0".into(),
             event,
             source: None,
-            params: Params::NORMAL,
+            cfg: CheckConfig::preset(Preset::Normal),
         });
         assert!(passes_person_as_camera(&l.poll()));
         assert!(l.inflight.is_empty(), "no ghost entry");
