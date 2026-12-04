@@ -3893,10 +3893,32 @@ impl App {
             })
             .flatten();
         self.labeler.sync_model(want);
+        self.sync_preroll();
         // Re-checks and event closes come from the merger's clock: wake up once a second
         // while it may matter, also when the detector stopped (held kinds still must pass).
         if self.labeler.ready() || self.labeler.has_events() {
             ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Keeps the pre-event ring on exactly for the live tiles of cameras that use nvrlink's
+    /// labels (their events show frames from just before the alert).
+    fn sync_preroll(&self) {
+        for (rkey, r) in &self.running {
+            let on = !rkey.contains('@') && {
+                let key = rkey.split('#').next().unwrap_or("");
+                self.channels
+                    .iter()
+                    .find(|c| c.key == key)
+                    .and_then(|c| match &c.source {
+                        Source::Live(o) => key.rsplit_once("ch").map(|(prefix, _)| {
+                            self.label_mode(prefix, key, o.channel) != crate::settings::Mode::Camera
+                        }),
+                        _ => None,
+                    })
+                    .unwrap_or(false)
+            };
+            r.tile.set_preroll(on);
         }
     }
 
