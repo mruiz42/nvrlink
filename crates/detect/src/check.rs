@@ -123,8 +123,8 @@ impl CheckConfig {
         }
     }
 
-    /// The defaults for new installs: [`CheckConfig::v060`]'s rules, with boxes tracked across
-    /// frames instead of the luma test. The accuracy slices change the rules further.
+    /// The defaults for new installs: per-class rules (see [`class_rules`]) and boxes tracked
+    /// across frames instead of the luma test.
     pub fn preset(p: Preset) -> Self {
         let track = match p {
             Preset::Low => TrackParams::LOW,
@@ -132,10 +132,32 @@ impl CheckConfig {
             Preset::High => TrackParams::HIGH,
         };
         Self {
+            rules: class_rules(p),
             movement: Movement::Track(track),
             ..Self::v060(p)
         }
     }
+}
+
+/// Score and minimum height (fraction of the picture) per class at Normal sensitivity, in
+/// `Label` order. COCO confuses people most with posts and bins at night, and animals with
+/// shadows and cars, so animals need the surest score, while a small car or a far person is
+/// still worth a label. Few numbers on purpose: the evaluation can't tune more honestly.
+const NORMAL_RULES: [(f32, f32); 3] = [(0.45, 0.040), (0.50, 0.040), (0.55, 0.030)];
+
+/// Low asks for a surer score and a bigger box, High the opposite. Scores never go below
+/// what the detector returns ([`crate::MIN_SCORE`]).
+fn class_rules(p: Preset) -> [ClassRule; 3] {
+    let (shift, size) = match p {
+        Preset::Low => (0.12, 1.5),
+        Preset::Normal => (0.0, 1.0),
+        Preset::High => (-0.12, 0.6),
+    };
+    NORMAL_RULES.map(|(score, min_size)| ClassRule {
+        enabled: true,
+        score: (score + shift).max(crate::MIN_SCORE),
+        min_size: min_size * size,
+    })
 }
 
 /// One frame of a check.
@@ -765,16 +787,36 @@ mod tests {
     }
 
     #[test]
-    fn preset_tracks_and_keeps_the_v060_rules_for_now() {
+    fn preset_tracks_with_the_matching_parameters() {
         for (p, track) in [
             (Preset::Low, TrackParams::LOW),
             (Preset::Normal, TrackParams::NORMAL),
             (Preset::High, TrackParams::HIGH),
         ] {
-            let (new, old) = (CheckConfig::preset(p), CheckConfig::v060(p));
-            assert_eq!(new.movement, Movement::Track(track));
-            assert_eq!((new.rules, new.crops), (old.rules, old.crops));
+            assert_eq!(CheckConfig::preset(p).movement, Movement::Track(track));
         }
+    }
+
+    #[test]
+    fn preset_rules_are_monotonic_and_above_the_detector_floor() {
+        let rules = |p| CheckConfig::preset(p).rules;
+        let (low, normal, high) = (
+            rules(Preset::Low),
+            rules(Preset::Normal),
+            rules(Preset::High),
+        );
+        for i in 0..3 {
+            assert!(low[i].score >= normal[i].score && normal[i].score >= high[i].score);
+            assert!(low[i].min_size >= normal[i].min_size);
+            assert!(normal[i].min_size >= high[i].min_size);
+            assert!(high[i].score >= crate::MIN_SCORE);
+            assert!([low[i], normal[i], high[i]].iter().all(|r| r.enabled));
+        }
+        // Normal: person 0.45 / 4 %, vehicle 0.50 / 4 %, animal 0.55 / 3 %.
+        assert_eq!(
+            normal.map(|r| (r.score, r.min_size)),
+            [(0.45, 0.04), (0.50, 0.04), (0.55, 0.03)]
+        );
     }
 
     fn tracked() -> CheckConfig {
