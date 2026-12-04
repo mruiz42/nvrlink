@@ -1161,7 +1161,9 @@ mod tests {
             key: key.to_owned(),
             event,
             frames: vec![shot(0, 10), shot(500, 200)],
-            cfg: CheckConfig::preset(Preset::Normal),
+            // The worker-mechanics tests use the 0.6.0 luma check: the fake engine's
+            // box never moves, which the tracker (rightly) treats as still.
+            cfg: CheckConfig::v060(Preset::Normal),
             cancel: Arc::new(AtomicBool::new(cancel)),
             deadline: Instant::now() + JOB_DEADLINE,
             via: "test",

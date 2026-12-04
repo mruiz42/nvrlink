@@ -8,9 +8,15 @@ rust-version.workspace = true
 [dependencies]
 # Pure-Rust ONNX runtime (MIT OR Apache-2.0). Used by `Detector` from slice 2 on.
 tract-onnx = "=0.23.10"
+# tract's matrix kernels: here only to switch on their rayon-parallel mode (`multithread-mm`)
+# and to name `Executor` in `with_threads`. Same version tract-onnx pulls in; rayon is already
+# in the tree (MIT OR Apache-2.0).
+tract-linalg = { version = "=0.23.10", features = ["multithread-mm"] }
 # Streaming SHA-256 for the model checksum (MIT OR Apache-2.0).
 sha2 = "=0.11.1"
 
 [dev-dependencies]
 # Decodes the PNG fixtures in tests/fixtures (already in the tree through the app crate).
 png = "=0.18.1"
+# Reads the optional local evaluation manifest (tests/eval.rs); already in the tree via the app.
+serde_json = "=1.0.154"

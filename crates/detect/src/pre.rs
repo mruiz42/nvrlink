@@ -100,6 +100,55 @@ impl<'a> Image<'a> {
         }
     }
 
+    /// Packed RGB of the region `[x0, y0, x1, y1]` (right and bottom edges exclusive) at native
+    /// resolution, with its width and height. Only the region is converted, so cropping a
+    /// 4K frame is cheap. Works for odd offsets in NV12: the chroma sample of a pixel is the
+    /// one covering it in the whole frame.
+    ///
+    /// # Errors
+    /// [`DetectError::BadImage`] if the buffers don't match the declared size, or the region
+    /// is empty or reaches outside the image.
+    pub fn crop_rgb(&self, region: [u32; 4]) -> Result<(Vec<u8>, u32, u32), DetectError> {
+        self.validate()?;
+        let [x0, y0, x1, y1] = region;
+        if x1 <= x0 || y1 <= y0 || x1 > self.width() || y1 > self.height() {
+            return Err(DetectError::BadImage(format!(
+                "crop {region:?} is empty or outside the {}x{} image",
+                self.width(),
+                self.height()
+            )));
+        }
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let mut out = Vec::with_capacity(w * h * 3);
+        match *self {
+            Self::Rgb { width, data, .. } => {
+                for row in y0 as usize..y1 as usize {
+                    let start = (row * width as usize + x0 as usize) * 3;
+                    out.extend_from_slice(&data[start..start + w * 3]);
+                }
+            }
+            Self::Nv12 {
+                y,
+                y_stride,
+                uv,
+                uv_stride,
+                ..
+            } => {
+                for row in y0 as usize..y1 as usize {
+                    for col in x0 as usize..x1 as usize {
+                        let c = (row / 2) * uv_stride + (col / 2) * 2;
+                        out.extend_from_slice(&yuv_to_rgb(
+                            y[row * y_stride + col],
+                            uv[c],
+                            uv[c + 1],
+                        ));
+                    }
+                }
+            }
+        }
+        Ok((out, w as u32, h as u32))
+    }
+
     /// Packed RGB at native size (borrowed when already RGB).
     fn to_rgb(self) -> Cow<'a, [u8]> {
         match self {
@@ -280,6 +329,65 @@ mod tests {
         }
         // Canvas corner (4, 2) is frame corner (2, 1).
         assert_eq!([4.0 / lb.scale, 2.0 / lb.scale], [2.0, 1.0]);
+    }
+
+    /// A 6x4 NV12 picture with a different Y per pixel and different chroma per 2x2 block.
+    fn gradient_nv12() -> (Vec<u8>, Vec<u8>) {
+        let y: Vec<u8> = (0..24).map(|i| 40 + i as u8 * 8).collect();
+        let uv: Vec<u8> = (0..6)
+            .flat_map(|b| [60 + b as u8 * 20, 200 - b as u8 * 20])
+            .collect();
+        (y, uv)
+    }
+
+    #[test]
+    fn rgb_crop_copies_the_region() {
+        // 3x2 picture, pixel value = its index.
+        let data: Vec<u8> = (0..18).collect();
+        let img = Image::Rgb {
+            width: 3,
+            height: 2,
+            data: &data,
+        };
+        let (rgb, w, h) = img.crop_rgb([1, 0, 3, 2]).unwrap();
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgb, [3, 4, 5, 6, 7, 8, 12, 13, 14, 15, 16, 17]);
+    }
+
+    #[test]
+    fn nv12_crop_matches_the_same_region_of_the_whole_picture() {
+        let (y, uv) = gradient_nv12();
+        let img = Image::Nv12 {
+            width: 6,
+            height: 4,
+            y: &y,
+            y_stride: 6,
+            uv: &uv,
+            uv_stride: 6,
+        };
+        let full = img.to_rgb();
+        // Odd offsets cut through chroma blocks; the whole frame's chroma must still apply.
+        for region in [[1, 1, 5, 3], [0, 0, 6, 4], [5, 3, 6, 4], [3, 0, 4, 4]] {
+            let (rgb, w, h) = img.crop_rgb(region).unwrap();
+            let mut want = Vec::new();
+            for row in region[1]..region[3] {
+                let start = (row * 6 + region[0]) as usize * 3;
+                want.extend_from_slice(&full[start..start + (region[2] - region[0]) as usize * 3]);
+            }
+            assert_eq!((w, h), (region[2] - region[0], region[3] - region[1]));
+            assert_eq!(rgb, want, "{region:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_crop_is_an_error() {
+        let img = red_nv12();
+        for region in [[1, 1, 1, 2], [0, 0, 3, 2], [2, 0, 1, 2], [0, 0, 2, 5]] {
+            assert!(
+                matches!(img.crop_rgb(region), Err(DetectError::BadImage(_))),
+                "{region:?}"
+            );
+        }
     }
 
     #[test]
