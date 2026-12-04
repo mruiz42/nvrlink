@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align2, Color32, ColorImage, Context, FontId, Rect, Stroke, StrokeKind, TextureHandle,
+    self, Color32, ColorImage, Context, FontId, Rect, Stroke, StrokeKind, TextureHandle,
     TextureOptions, Ui, pos2, vec2,
 };
 
@@ -61,7 +61,9 @@ pub fn label_name(l: detect::Label) -> &'static str {
 
 /// Paints the boxes of `ev`'s best frame on the video rectangle `video` under zoom `view`:
 /// kept ones solid in their kind's colour, rejected ones grey and dashed. `alpha` (0..=1)
-/// fades them; `labels` writes each box's text above it.
+/// fades them; `labels` writes each box's text above it (below its top edge when there is
+/// no room above), always inside `video`. A label that would overlap one already placed is
+/// left out: kept boxes are labelled first, then the rest, and the box list has them all.
 pub fn paint_boxes(
     painter: &egui::Painter,
     ev: &Evidence,
@@ -71,7 +73,15 @@ pub fn paint_boxes(
     labels: bool,
 ) {
     let best = ev.report.best_frame;
-    for b in ev.report.boxes.iter().filter(|b| b.frame == best) {
+    let mut boxes: Vec<&detect::BoxEvidence> =
+        ev.report.boxes.iter().filter(|b| b.frame == best).collect();
+    // Kept first (so their labels win), the surest first.
+    boxes.sort_by(|a, b| {
+        let kept = |x: &detect::BoxEvidence| x.reason != detect::Reason::Kept;
+        kept(a).cmp(&kept(b)).then(b.score.total_cmp(&a.score))
+    });
+    let mut placed: Vec<Rect> = Vec::new();
+    for b in boxes {
         let Some(r) = to_screen(b.bbox, video, view) else {
             continue;
         };
@@ -100,15 +110,26 @@ pub fn paint_boxes(
             ));
         }
         if labels {
-            painter.text(
-                r.left_top() + vec2(2.0, -2.0),
-                Align2::LEFT_BOTTOM,
-                box_label(b),
-                FontId::proportional(12.0),
-                color,
-            );
+            let galley = painter.layout_no_wrap(box_label(b), FontId::proportional(12.0), color);
+            if let Some(at) = label_spot(r, galley.size(), video, &placed) {
+                placed.push(Rect::from_min_size(at, galley.size()));
+                painter.galley(at, galley, color);
+            }
         }
     }
+}
+
+/// Where a label of `size` goes for the box `r`: above its top-left corner, else just inside
+/// it, within `video` and clear of the `placed` labels; `None` when neither spot is free.
+fn label_spot(r: Rect, size: egui::Vec2, video: Rect, placed: &[Rect]) -> Option<egui::Pos2> {
+    let candidates = [
+        pos2(r.min.x, r.min.y - size.y - 1.0),
+        pos2(r.min.x + 2.0, r.min.y + 2.0),
+    ];
+    candidates.into_iter().find(|&at| {
+        let rect = Rect::from_min_size(at, size);
+        video.contains_rect(rect) && !placed.iter().any(|p| p.expand(2.0).intersects(rect))
+    })
 }
 
 /// An alert's thumbnail: the picture with its kept boxes, inside `rect`.
@@ -268,5 +289,40 @@ impl Detail {
                 });
             });
         open
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn video() -> Rect {
+        Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 100.0))
+    }
+
+    #[test]
+    fn a_label_goes_above_its_box_or_inside_when_there_is_no_room() {
+        let size = vec2(50.0, 12.0);
+        let low = Rect::from_min_size(pos2(40.0, 40.0), vec2(30.0, 30.0));
+        assert_eq!(label_spot(low, size, video(), &[]), Some(pos2(40.0, 27.0)));
+        let top = Rect::from_min_size(pos2(40.0, 3.0), vec2(30.0, 30.0));
+        assert_eq!(label_spot(top, size, video(), &[]), Some(pos2(42.0, 5.0)));
+    }
+
+    #[test]
+    fn a_label_never_leaves_the_picture_or_overlaps_another() {
+        let size = vec2(50.0, 12.0);
+        // Too far right to fit anywhere inside.
+        let edge = Rect::from_min_size(pos2(190.0, 40.0), vec2(8.0, 8.0));
+        assert_eq!(label_spot(edge, size, video(), &[]), None);
+        // The first spot is taken: the second is used; both taken: none.
+        let r = Rect::from_min_size(pos2(40.0, 40.0), vec2(60.0, 40.0));
+        let first = Rect::from_min_size(pos2(40.0, 27.0), size);
+        assert_eq!(
+            label_spot(r, size, video(), &[first]),
+            Some(pos2(42.0, 42.0))
+        );
+        let second = Rect::from_min_size(pos2(42.0, 42.0), size);
+        assert_eq!(label_spot(r, size, video(), &[first, second]), None);
     }
 }

@@ -210,12 +210,17 @@ fn custom_sliders(ui: &mut Ui, t: &mut Tuning) -> bool {
     ] {
         ui.label(RichText::new(label).size(12.5));
         changed |= ui
-            .add(egui::Slider::new(&mut c.score, SCORE_RANGE).text("score"))
+            .add(
+                egui::Slider::new(&mut c.score, SCORE_RANGE)
+                    .fixed_decimals(2)
+                    .text("score"),
+            )
             .on_hover_text("Least detection score: higher means fewer, surer finds")
             .changed();
         changed |= ui
             .add(
                 egui::Slider::new(&mut c.min_size_pct, SIZE_RANGE)
+                    .fixed_decimals(1)
                     .logarithmic(true)
                     .suffix(" %")
                     .text("size"),
@@ -224,7 +229,11 @@ fn custom_sliders(ui: &mut Ui, t: &mut Tuning) -> bool {
             .changed();
     }
     changed |= ui
-        .add(egui::Slider::new(&mut t.movement, MOVEMENT_RANGE).text("movement"))
+        .add(
+            egui::Slider::new(&mut t.movement, MOVEMENT_RANGE)
+                .fixed_decimals(2)
+                .text("movement"),
+        )
         .on_hover_text("How far an object must move to count as moving, in box heights")
         .changed();
     changed

@@ -4167,7 +4167,12 @@ impl App {
     /// while hidden for a few seconds), else a headless sub-stream fetch for a live camera.
     fn burst_for(&self, key: ChannelKey, event: u64) -> Burst {
         let source = self.frame_source(&key);
-        let cfg = labeler::config_for(&self.settings.labels, &self.settings.alerts, &key);
+        let mut cfg = labeler::config_for(&self.settings.labels, &self.settings.alerts, &key);
+        if self.fake_labels.is_some() {
+            // The offline clip barely sways: its still cars must count as moving, or the
+            // screenshot runs would never get an alert. Fake runs only.
+            cfg.movement = detect::CheckConfig::v060(detect::Preset::Normal).movement;
+        }
         Burst {
             key,
             event,
