@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.2 (2026-12-04)
 
 ### Sidebar
 - **Click a camera** in the sidebar to select it, as on its tile: the grid turns to its
