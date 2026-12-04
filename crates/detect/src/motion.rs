@@ -1,4 +1,4 @@
-//! Frame differencing for the check pipeline: where in the picture did something change?
+//! Frame differencing: where in the picture did something change (checks, always watch)?
 //!
 //! Frames are reduced to a coarse brightness [`Grid`] first, which averages sensor noise away
 //! and makes the cost independent of the frame size. Changes that affect the whole picture
@@ -234,6 +234,113 @@ pub fn global_change(a: &Luma, b: &Luma) -> Option<f32> {
     Some(0.0)
 }
 
+// --- Always watch: a background model and a motion gate --------------------------------
+
+/// Grid size of the [`Background`] model.
+const BG_COLS: usize = 80;
+const BG_ROWS: usize = 45;
+/// How fast the model learns (per sample): a change that stays is absorbed in about 20 samples.
+const BG_RATE: f32 = 0.05;
+/// Standard deviations a cell must stray from its mean to count as changed ...
+const BG_SIGMAS: f32 = 4.0;
+/// ... and the least that is, in grey levels, however still the cell has been.
+const BG_MIN_DELTA: f32 = 10.0;
+
+/// A per-cell model of what the picture normally looks like: running mean and variance of
+/// each cell of an 80 x 45 brightness [`Grid`].
+///
+/// A cell counts as changed when it strays from its mean by more than 4 standard deviations
+/// (at least 10 grey levels). Swaying branches and flickering lights widen the variance of
+/// their cells until they stop counting; a frame-wide brightness change (infrared switching,
+/// auto-exposure) is removed first, as the median deviation of all cells.
+#[derive(Debug, Clone, Default)]
+pub struct Background {
+    size: (usize, usize),
+    mean: Vec<f32>,
+    var: Vec<f32>,
+}
+
+impl Background {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Compares `luma` with the model, then learns from it. Returns the fraction of cells
+    /// (0..1) that changed. The first picture, and the first after a size change, only
+    /// initialise the model and return 0.
+    pub fn update(&mut self, luma: &Luma) -> f32 {
+        let grid = Grid::of(luma, BG_COLS, BG_ROWS);
+        let size = (grid.cols, grid.rows);
+        if size != self.size {
+            self.size = size;
+            self.mean = grid.cells;
+            self.var = vec![0.0; self.mean.len()];
+            return 0.0;
+        }
+        let mut dev: Vec<f32> = grid
+            .cells
+            .iter()
+            .zip(&self.mean)
+            .map(|(x, m)| x - m)
+            .collect();
+        let wide = median(&mut dev.clone());
+        let mut changed = 0usize;
+        for (i, d) in dev.iter_mut().enumerate() {
+            let local = *d - wide;
+            if local.abs() > (BG_SIGMAS * self.var[i].sqrt()).max(BG_MIN_DELTA) {
+                changed += 1;
+            }
+            // Learn the cell's own deviation (not the frame-wide one, which would inflate
+            // every variance after a brightness step) and follow the raw level.
+            self.var[i] = (1.0 - BG_RATE) * (self.var[i] + BG_RATE * local * local);
+            self.mean[i] += BG_RATE * *d;
+        }
+        changed as f32 / self.mean.len() as f32
+    }
+}
+
+/// Share of changed cells that counts as movement (0.5 %).
+pub const GATE_FRACTION: f32 = 0.005;
+/// Samples in a row at or above [`GATE_FRACTION`] that start a motion.
+pub const GATE_START_SAMPLES: u32 = 2;
+/// Milliseconds without such a sample after which the motion ends.
+pub const GATE_END_MS: i64 = 3000;
+
+/// Turns [`Background::update`] results into motion start and end events.
+#[derive(Debug, Clone, Default)]
+pub struct MotionGate {
+    active: bool,
+    streak: u32,
+    last_hot_ms: i64,
+}
+
+impl MotionGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds one sample: the changed fraction at time `t_ms` (any steady clock, increasing).
+    /// `Some(true)` when a motion starts (two samples in a row at or above 0.5 %),
+    /// `Some(false)` when it ends (3 s since the last such sample), else `None`.
+    pub fn feed(&mut self, changed: f32, t_ms: i64) -> Option<bool> {
+        if changed >= GATE_FRACTION {
+            self.streak += 1;
+            self.last_hot_ms = t_ms;
+            if !self.active && self.streak >= GATE_START_SAMPLES {
+                self.active = true;
+                return Some(true);
+            }
+        } else {
+            self.streak = 0;
+            if self.active && t_ms - self.last_hot_ms >= GATE_END_MS {
+                self.active = false;
+                return Some(false);
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +466,136 @@ mod tests {
         );
         let other = plane(64, 64, 50, |_, _| None);
         assert_eq!(global_change(&luma(w, h, &a), &luma(64, 64, &other)), None);
+    }
+
+    // --- Background and MotionGate ------------------------------------------------------
+
+    /// Tiny deterministic noise in -amp..=amp.
+    struct Noise(u32);
+
+    impl Noise {
+        fn next(&mut self, amp: i32) -> i32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            (self.0 % (2 * amp as u32 + 1)) as i32 - amp
+        }
+    }
+
+    const BW: u32 = 160;
+    const BH: u32 = 90;
+
+    /// A 160x90 picture: `base` plus noise, with `paint` overriding pixels.
+    fn scene(base: i32, noise: &mut Noise, paint: impl Fn(u32, u32) -> Option<i32>) -> Vec<u8> {
+        (0..BH)
+            .flat_map(|y| (0..BW).map(move |x| (x, y)))
+            .map(|(x, y)| (paint(x, y).unwrap_or(base) + noise.next(3)).clamp(0, 255) as u8)
+            .collect()
+    }
+
+    /// Feeds `frames` (5 per second from t = 0) through a model and a gate; returns the
+    /// changed fractions and the gate's events as (t_ms, started).
+    fn watch(frames: &[Vec<u8>]) -> (Vec<f32>, Vec<(i64, bool)>) {
+        let (mut bg, mut gate) = (Background::new(), MotionGate::new());
+        let (mut fractions, mut events) = (Vec::new(), Vec::new());
+        for (k, f) in frames.iter().enumerate() {
+            let t = k as i64 * 200;
+            let c = bg.update(&luma(BW, BH, f));
+            fractions.push(c);
+            if let Some(on) = gate.feed(c, t) {
+                events.push((t, on));
+            }
+        }
+        (fractions, events)
+    }
+
+    #[test]
+    fn noise_alone_never_starts_a_motion() {
+        let mut n = Noise(7);
+        let frames: Vec<_> = (0..150).map(|_| scene(90, &mut n, |_, _| None)).collect();
+        let (fractions, events) = watch(&frames);
+        assert!(events.is_empty(), "{events:?}");
+        assert!(fractions.iter().all(|&c| c < GATE_FRACTION));
+    }
+
+    #[test]
+    fn a_global_brightness_step_does_not_start_a_motion() {
+        let mut n = Noise(9);
+        let frames: Vec<_> = (0..120)
+            .map(|k| scene(if k < 60 { 80 } else { 130 }, &mut n, |_, _| None))
+            .collect();
+        let (fractions, events) = watch(&frames);
+        assert!(events.is_empty(), "{events:?} {:?}", &fractions[58..64]);
+    }
+
+    #[test]
+    fn a_moving_square_starts_and_ends_three_seconds_after_it_stops() {
+        let mut n = Noise(3);
+        // 60 still frames, then a 20x30 square walks 6 px per frame for 26 frames, then goes.
+        let frames: Vec<_> = (0..160)
+            .map(|k| {
+                scene(70, &mut n, move |x, y| {
+                    let x0 = 4 + 6 * (k - 60);
+                    ((60..86).contains(&k)
+                        && (x0..x0 + 20).contains(&(x as i32))
+                        && (30..60).contains(&y))
+                    .then_some(200)
+                })
+            })
+            .collect();
+        let (_, events) = watch(&frames);
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].1 && !events[1].1);
+        // Starts on the second moving sample (frame 61, t = 12.2 s) ...
+        assert_eq!(events[0].0, 61 * 200);
+        // ... and ends 3 s after the last changed sample (the square is last seen in frame 85, its cells being absorbed by then).
+        let last_hot = events[1].0 - GATE_END_MS;
+        assert!((83 * 200..=87 * 200).contains(&last_hot), "{events:?}");
+    }
+
+    #[test]
+    fn a_swaying_texture_is_learnt() {
+        let mut n = Noise(5);
+        // A 40x30 patch (about 8 % of the picture) flips between 70 and 130 every frame.
+        let frames: Vec<_> = (0..200)
+            .map(|k| {
+                scene(70, &mut n, move |x, y| {
+                    (x < 40 && y < 30 && k % 2 == 1).then_some(130)
+                })
+            })
+            .collect();
+        let (fractions, _) = watch(&frames);
+        assert!(
+            fractions[1..10].iter().any(|&c| c >= GATE_FRACTION),
+            "warm-up"
+        );
+        assert!(
+            fractions[100..].iter().all(|&c| c < GATE_FRACTION),
+            "{:?}",
+            &fractions[100..110]
+        );
+    }
+
+    #[test]
+    fn a_size_change_restarts_the_model() {
+        let mut bg = Background::new();
+        let small = vec![50u8; 40 * 20];
+        let big = vec![50u8; 160 * 90];
+        assert_eq!(bg.update(&luma(40, 20, &small)), 0.0);
+        assert_eq!(bg.update(&luma(160, 90, &big)), 0.0);
+        assert_eq!(bg.update(&luma(160, 90, &big)), 0.0);
+    }
+
+    #[test]
+    fn the_gate_needs_two_hot_samples_and_three_quiet_seconds() {
+        let mut g = MotionGate::new();
+        assert_eq!(g.feed(0.02, 0), None, "one hot sample is not enough");
+        assert_eq!(g.feed(0.0, 200), None);
+        assert_eq!(g.feed(0.02, 400), None, "the streak was broken");
+        assert_eq!(g.feed(0.02, 600), Some(true));
+        assert_eq!(g.feed(0.02, 800), None, "already active");
+        assert_eq!(g.feed(0.0, 2_799), None);
+        assert_eq!(g.feed(0.0, 3_800), Some(false));
+        assert_eq!(g.feed(0.0, 4_000), None);
     }
 }
