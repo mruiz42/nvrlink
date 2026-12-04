@@ -2,10 +2,6 @@
 //! report that explains them, and small bounded stores to find them again (the latest per
 //! camera for the tile's boxes, one per alert for its thumbnail).
 
-// The drawing helpers and readers are used by the tile boxes and the alert thumbnails, which
-// come in the next slices.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::sync::Arc;
@@ -133,6 +129,7 @@ impl<K: Hash + Eq + Clone, V> Lru<K, V> {
         self.map.get(k)
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -190,6 +187,47 @@ impl EvidenceStore {
     fn len(&self) -> usize {
         self.latest.len() + self.by_alert.len()
     }
+}
+
+/// `p` shrunk to at most `max_w` wide, each new pixel the average of the source pixels it
+/// covers (a thumbnail of an 800 px picture would alias badly with nearest-pixel picking).
+/// A picture already narrow enough is copied.
+pub fn shrink(p: &Picture, max_w: u32) -> Picture {
+    if p.width <= max_w || p.width == 0 || p.height == 0 {
+        return p.clone();
+    }
+    let w = max_w.max(1);
+    let h = ((u64::from(p.height) * u64::from(w)) / u64::from(p.width)).max(1) as u32;
+    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+    for y in 0..h {
+        let (sy0, sy1) = span(y, h, p.height);
+        for x in 0..w {
+            let (sx0, sx1) = span(x, w, p.width);
+            let mut sum = [0u32; 3];
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let at = (sy as usize * p.width as usize + sx as usize) * 3;
+                    for (c, s) in sum.iter_mut().enumerate() {
+                        *s += u32::from(p.rgb[at + c]);
+                    }
+                }
+            }
+            let n = (sy1 - sy0) * (sx1 - sx0);
+            rgb.extend(sum.iter().map(|s| (s / n) as u8));
+        }
+    }
+    Picture {
+        width: w,
+        height: h,
+        rgb,
+    }
+}
+
+/// The source pixels `[from, to)` (at least one) that output pixel `i` of `out` covers.
+fn span(i: u32, out: u32, src: u32) -> (u32, u32) {
+    let from = (u64::from(i) * u64::from(src) / u64::from(out)) as u32;
+    let to = (u64::from(i + 1) * u64::from(src) / u64::from(out)) as u32;
+    (from.min(src - 1), to.max(from + 1).min(src))
 }
 
 /// The colour a kept box of `label` is drawn in (the alert kind's colour).
@@ -309,6 +347,26 @@ mod tests {
         assert_eq!(p.rgb.len(), 800 * 450 * 3);
         // Top-left pixel is the source's top-left pixel.
         assert_eq!(p.rgb[..3], to_rgb(&f)[..3]);
+    }
+
+    #[test]
+    fn shrink_averages_and_keeps_the_aspect() {
+        // Left half black, right half white, 8x4 -> 2x1: one black pixel, one white.
+        let mut rgb = Vec::new();
+        for _ in 0..4 {
+            for x in 0..8 {
+                rgb.extend([if x < 4 { 0 } else { 255 }; 3]);
+            }
+        }
+        let p = Picture {
+            width: 8,
+            height: 4,
+            rgb,
+        };
+        let s = shrink(&p, 2);
+        assert_eq!((s.width, s.height), (2, 1));
+        assert_eq!(s.rgb, [0, 0, 0, 255, 255, 255]);
+        assert_eq!(shrink(&p, 8), p, "never enlarged");
     }
 
     #[test]

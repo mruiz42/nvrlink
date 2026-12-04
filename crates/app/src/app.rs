@@ -64,6 +64,14 @@ struct SnapshotNotice {
     shown_until: Instant,
 }
 
+/// Thumbnail textures kept for the alert list.
+const THUMBS_MAX: usize = 64;
+/// Height of an alert row without and with a thumbnail.
+const ALERT_ROW_H: f32 = 36.0;
+const ALERT_ROW_PIC_H: f32 = 56.0;
+/// Space left of an alert's thumbnail (after the kind's colour bar).
+const THUMB_PAD: f32 = 6.0;
+
 struct Running {
     tile: Arc<Tile>,
     hidden_since: Option<Instant>,
@@ -458,6 +466,10 @@ pub struct App {
     /// The checks judged in this frame's `process_alerts`, so the alert they open can pick
     /// its evidence up in `apply_edge`.
     just_judged: HashMap<ChannelKey, Arc<crate::evidence::Evidence>>,
+    /// Textures of the alert list's thumbnails, by alert id.
+    thumbs: crate::evidence::Lru<u64, egui::TextureHandle>,
+    /// The enlarged detection window, when open.
+    detail: Option<crate::evidence_ui::Detail>,
     /// `NVRLINK_FAKE_LABELS` (test clips only).
     fake_labels: Option<FakeLabels>,
 }
@@ -467,6 +479,8 @@ pub struct App {
 struct FakeLabels {
     /// When to inject the motion (once).
     inject_at: Option<Instant>,
+    /// `NVRLINK_FAKE_ENLARGE=1`: open the first alert picture's detail window once.
+    enlarge: bool,
 }
 
 /// Incoming stream bandwidth, measured once a second from the pipelines' byte counters.
@@ -639,6 +653,8 @@ impl App {
             label_tick: Instant::now(),
             evidence: Default::default(),
             just_judged: HashMap::new(),
+            thumbs: crate::evidence::Lru::new(THUMBS_MAX),
+            detail: None,
             fake_labels: None,
             channels: init.channels,
             running: HashMap::new(),
@@ -1581,15 +1597,39 @@ impl App {
         }
         ui.weak("Click an alert to watch it.");
         ui.separator();
-        let row_h = 36.0;
         let mut open = None;
+        let mut enlarge = None;
         let items: Vec<alerts::Alert> = self.alerts.list().to_vec();
+        let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, items.len(), |ui, range| {
-                for a in &items[range] {
+            .show_viewport(ui, |ui, view| {
+                // Rows differ in height (a picture makes a row taller), so only the rows
+                // in view are drawn and the others just take their space.
+                let mut y = 0.0;
+                for a in &items {
+                    let evidence = self
+                        .evidence
+                        .for_alert(a.id)
+                        .filter(|e| e.picture.is_some());
+                    let row_h = if evidence.is_some() {
+                        ALERT_ROW_PIC_H
+                    } else {
+                        ALERT_ROW_H
+                    };
+                    if y + row_h < view.min.y || y > view.max.y {
+                        ui.add_space(row_h + ui.spacing().item_spacing.y);
+                        y += row_h + ui.spacing().item_spacing.y;
+                        continue;
+                    }
+                    y += row_h + ui.spacing().item_spacing.y;
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                    let left = if evidence.is_some() {
+                        THUMB_PAD + crate::evidence_ui::THUMB_W + 8.0
+                    } else {
+                        16.0
+                    };
                     let p = ui.painter();
                     if resp.hovered() {
                         p.rect_filled(rect, 4.0, Color32::from_white_alpha(12));
@@ -1602,7 +1642,7 @@ impl App {
                         a.kind.color(),
                     );
                     p.text(
-                        rect.min + vec2(16.0, 4.0),
+                        rect.min + vec2(left, 4.0),
                         Align2::LEFT_TOP,
                         format!("{}  {}", crate::clock::hms(a.start), a.kind.label()),
                         FontId::proportional(13.0),
@@ -1613,20 +1653,61 @@ impl App {
                         Some(e) => format!("{} s", (e - a.start).max(1)),
                     };
                     p.text(
-                        rect.min + vec2(16.0, 20.0),
+                        rect.min + vec2(left, 20.0),
                         Align2::LEFT_TOP,
                         format!("{} · {how_long}", a.camera),
                         FontId::proportional(11.5),
                         Color32::from_gray(150),
                     );
                     if a.origin != alerts::Origin::Camera {
-                        nvrlink_tag(ui, rect, a.origin);
+                        // With a picture the row has room for the tag on its own line.
+                        let tag_row = if evidence.is_some() {
+                            rect.translate(vec2(0.0, row_h - 22.0))
+                        } else {
+                            rect
+                        };
+                        nvrlink_tag(ui, tag_row, a.origin);
                     }
-                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    let mut thumb_clicked = false;
+                    if let Some(ev) = evidence
+                        && let Some(pic) = &ev.picture
+                    {
+                        let thumb = Rect::from_min_size(
+                            rect.min
+                                + vec2(
+                                    THUMB_PAD + 6.0,
+                                    (row_h - crate::evidence_ui::THUMB_H) / 2.0,
+                                ),
+                            vec2(crate::evidence_ui::THUMB_W, crate::evidence_ui::THUMB_H),
+                        );
+                        if self.thumbs.get(&a.id).is_none() {
+                            let tex = crate::evidence_ui::thumbnail_of(&ctx, "thumb", pic);
+                            self.thumbs.insert(a.id, tex);
+                        }
+                        if let Some(tex) = self.thumbs.peek(&a.id) {
+                            crate::evidence_ui::paint_thumb(ui.painter(), tex, ev, thumb);
+                        }
+                        let t = ui
+                            .interact(
+                                thumb,
+                                ui.make_persistent_id(("thumb", a.id)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::ZoomIn)
+                            .on_hover_text("Enlarge");
+                        thumb_clicked = t.clicked();
+                        if thumb_clicked {
+                            enlarge = Some((a.camera.clone(), ev.clone()));
+                        }
+                    }
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !thumb_clicked {
                         open = Some(a.clone());
                     }
                 }
             });
+        if let Some((camera, ev)) = enlarge {
+            self.detail = crate::evidence_ui::Detail::new(&ctx, camera, ev);
+        }
         if let Some(a) = open {
             self.open_alert(&a);
         }
@@ -3746,10 +3827,9 @@ fn boxes_opacity(age: Duration) -> f32 {
     (left.as_secs_f32() / BOXES_FADE.as_secs_f32()).min(1.0)
 }
 
-/// Draws the boxes of `ev`'s best frame on the video rectangle `video` (under zoom `view`):
-/// kept ones solid in their kind's colour with label and score, rejected ones grey and
-/// dashed with the reason, and a "2 s ago" tag. Returns whether anything is shown (the
-/// caller keeps repainting while it fades).
+/// Draws `ev`'s boxes on the video rectangle `video` (under zoom `view`) with a "2 s ago"
+/// tag, fading out. Returns whether anything is shown (the caller keeps repainting while it
+/// fades).
 fn draw_evidence(
     painter: &egui::Painter,
     ev: &crate::evidence::Evidence,
@@ -3761,73 +3841,16 @@ fn draw_evidence(
     if alpha <= 0.0 {
         return false;
     }
-    for b in ev
-        .report
-        .boxes
-        .iter()
-        .filter(|b| b.frame == ev.report.best_frame)
-    {
-        let Some(r) = crate::evidence::to_screen(b.bbox, video, view) else {
-            continue;
-        };
-        let kept = b.reason == detect::Reason::Kept;
-        let (color, text) = if kept {
-            (
-                crate::evidence::label_color(b.label),
-                format!("{} {:.2}", kind_name(b.label), b.score),
-            )
-        } else {
-            (
-                Color32::from_gray(170),
-                format!("{} {:.2}", detect::report::reason_text(b.reason), b.score),
-            )
-        };
-        let color = color.gamma_multiply(alpha);
-        if kept {
-            painter.rect_stroke(r, 0.0, Stroke::new(2.0, color), StrokeKind::Outside);
-        } else {
-            let corners = [
-                r.left_top(),
-                r.right_top(),
-                r.right_bottom(),
-                r.left_bottom(),
-                r.left_top(),
-            ];
-            painter.extend(egui::Shape::dashed_line(
-                &corners,
-                Stroke::new(1.0, color),
-                5.0,
-                4.0,
-            ));
-        }
-        overlay_text(
-            painter,
-            r.left_top() + vec2(2.0, -1.0),
-            Align2::LEFT_BOTTOM,
-            &text,
-            12.0,
-            color,
-        );
-    }
-    let ago = format!("{} s ago", age.as_secs());
+    crate::evidence_ui::paint_boxes(painter, ev, video, view, alpha, true);
     overlay_text(
         painter,
         video.left_top() + vec2(8.0, 26.0),
         Align2::LEFT_TOP,
-        &ago,
+        &format!("{} s ago", age.as_secs()),
         11.0,
         Color32::from_gray(210).gamma_multiply(alpha),
     );
     true
-}
-
-/// The kind a detector label counts as, in words.
-fn kind_name(l: detect::Label) -> &'static str {
-    match l {
-        detect::Label::Person => "Person",
-        detect::Label::Vehicle => "Vehicle",
-        detect::Label::Animal => "Animal",
-    }
 }
 
 fn overlay_text(
@@ -3971,7 +3994,9 @@ impl App {
         }
         self.fake_labels = Some(FakeLabels {
             inject_at: Some(Instant::now() + Duration::from_secs(3)),
+            enlarge: fake::enlarge_requested(),
         });
+        self.panel_open = true;
         self.settings.labels.enabled = true;
         self.settings.labels.show_boxes = true;
         // Nothing real happens in a screenshot run: no desktop notification, no chime.
@@ -3981,6 +4006,21 @@ impl App {
         self.settings
             .alerts
             .set_camera(&fake::no_ai_key(self.channels.len()), true);
+    }
+
+    /// `NVRLINK_FAKE_ENLARGE` (with fake labels): once an alert has a picture, open it.
+    fn fake_enlarge(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.fake_labels.as_mut().filter(|f| f.enlarge) else {
+            return;
+        };
+        let Some((camera, ev)) = self.alerts.list().iter().find_map(|a| {
+            let ev = self.evidence.for_alert(a.id)?;
+            ev.picture.is_some().then(|| (a.camera.clone(), ev.clone()))
+        }) else {
+            return;
+        };
+        f.enlarge = false;
+        self.detail = crate::evidence_ui::Detail::new(ctx, camera, ev);
     }
 
     /// The fake motion start of `NVRLINK_FAKE_LABELS`, once.
@@ -4296,6 +4336,12 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))
             .show(ui, |ui| self.grid(ui, &mut actions));
         self.drag_ghost(&ctx);
+        self.fake_enlarge(&ctx);
+        if let Some(d) = &mut self.detail
+            && !d.show(&ctx)
+        {
+            self.detail = None;
+        }
 
         for a in actions {
             match a {

@@ -62,6 +62,12 @@ pub fn labels_requested() -> bool {
     }
 }
 
+/// `NVRLINK_FAKE_ENLARGE=1` (only meaningful with fake labels, which gate its use): open the
+/// first alert picture enlarged, for the screenshot of that window.
+pub fn enlarge_requested() -> bool {
+    std::env::var("NVRLINK_FAKE_ENLARGE").is_ok_and(|v| v == "1")
+}
+
 /// The camera that gets the injected motion and counts as having no AI: the first clip.
 pub fn no_ai_key(clips: usize) -> String {
     clip_key(0, clips)

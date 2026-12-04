@@ -8,6 +8,7 @@ mod clock;
 mod creds;
 mod discover;
 mod evidence;
+mod evidence_ui;
 mod fake;
 mod fetch;
 mod groups;
