@@ -80,6 +80,40 @@ impl fmt::Display for DetectError {
 
 impl std::error::Error for DetectError {}
 
+/// How many inference threads "Auto" means: half the cores, at least 1 and at most 4.
+///
+/// Half, because the app decodes video and draws at the same time; at most 4, because tract's
+/// speed-up flattens there (measured: Standard 120 ms on 1 thread, 55 ms on 4, 46 ms on 6).
+pub fn auto_threads() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    (cores / 2).clamp(1, 4)
+}
+
+/// Runs `f` with tract's matrix kernels spread over `n` threads, for this thread only.
+///
+/// The setting is a thread-local override, not tract's process-wide default, so other threads
+/// (and other detectors) stay single-threaded and nothing needs resetting afterwards. Call
+/// [`Detector::detect`] (or [`check::run`]) from inside `f`. A private pool of `n` threads
+/// lives for the duration of the call, so wrap a whole job loop, not every frame.
+///
+/// `n <= 1` runs `f` directly. If the pool's threads can't be started (out of resources) the
+/// work runs single-threaded rather than failing: slower, same result.
+pub fn with_threads<R>(n: usize, f: impl FnOnce() -> R) -> R {
+    if n <= 1 {
+        return f();
+    }
+    // `multithread_with_name` panics (after printing why) when the pool can't be built; the
+    // panic is caught only so the caller keeps working, with one thread. This crate has no
+    // logger, so the panic message on stderr is the trace.
+    let pool = std::panic::catch_unwind(|| {
+        tract_linalg::multithread::Executor::multithread_with_name(n, "detector")
+    });
+    match pool {
+        Ok(executor) => tract_linalg::multithread::multithread_tract_scope(executor, f),
+        Err(_) => f(),
+    }
+}
+
 /// Runs `engine` on the part `region` (`[x0, y0, x1, y1]`, pixels) of `image`, at the image's
 /// native resolution, and returns the boxes in whole-image pixels.
 ///
@@ -220,6 +254,24 @@ mod tests {
                 scale: 1.0,
             }])
         }
+    }
+
+    #[test]
+    fn auto_threads_is_between_one_and_four() {
+        assert!((1..=4).contains(&auto_threads()));
+    }
+
+    #[test]
+    fn with_threads_returns_the_closures_value_on_this_thread() {
+        let here = std::thread::current().id();
+        for n in [0, 1, 2, 4] {
+            assert_eq!(
+                with_threads(n, || (n, std::thread::current().id())),
+                (n, here)
+            );
+        }
+        // The override is gone afterwards: a nested call with 1 still works.
+        assert_eq!(with_threads(2, || with_threads(1, || 7)), 7);
     }
 
     #[test]

@@ -463,3 +463,48 @@ fn a_crop_finds_a_distant_person_the_whole_frame_pass_loses() {
         );
     });
 }
+
+/// Mean milliseconds per `detect` over 5 runs after one warm-up, run with `n` threads.
+fn ms_per_frame(d: &Detector, fx: &Fixture, n: usize) -> f64 {
+    detect::with_threads(n, || {
+        d.detect(&fx.image()).expect("warm-up");
+        let began = std::time::Instant::now();
+        for _ in 0..5 {
+            d.detect(&fx.image()).expect("detect");
+        }
+        began.elapsed().as_secs_f64() * 1000.0 / 5.0
+    })
+}
+
+#[test]
+fn threads_change_the_speed_not_the_detections() {
+    let fx = Fixture::load("carpark.png");
+    for_each_model(|name, d| {
+        let one = detect::with_threads(1, || d.detect(&fx.image()).unwrap());
+        let four = detect::with_threads(4, || d.detect(&fx.image()).unwrap());
+        assert_eq!(
+            one.len(),
+            four.len(),
+            "{name}: [{}] vs [{}]",
+            summary(&one),
+            summary(&four)
+        );
+        for (a, b) in one.iter().zip(&four) {
+            assert_eq!((a.label, a.class), (b.label, b.class), "{name}");
+            assert!(
+                (a.score - b.score).abs() < 1e-3,
+                "{name}: {} vs {}",
+                a.score,
+                b.score
+            );
+        }
+        // Timings only mean something in a release build (debug tract is 10x slower).
+        if !cfg!(debug_assertions) {
+            eprintln!(
+                "{name}: {:.0} ms/frame on 1 thread, {:.0} ms on 4",
+                ms_per_frame(d, &fx, 1),
+                ms_per_frame(d, &fx, 4)
+            );
+        }
+    });
+}
