@@ -93,19 +93,35 @@ jobs:
               cygpath -w "$PWD/ffmpeg-dist/bin" >> "$GITHUB_PATH" ;;
           esac
 
+      # Detector models for the detect crate's fixture tests (Linux only, where a missing
+      # model fails the tests; elsewhere they skip). Checked against ci/models.sha256.
+      - name: Cache detector models
+        if: runner.os == 'Linux'
+        id: modelcache
+        uses: actions/cache@v4
+        with:
+          path: target/models
+          key: models-${{ hashFiles('ci/models.sha256') }}
+
+      - name: Fetch detector models
+        if: runner.os == 'Linux'
+        run: |
+          ci/fetch-models.sh target/models
+          echo "NVRLINK_REQUIRE_MODEL=1" >> "$GITHUB_ENV"
+
       - name: Format
         if: runner.os == 'Linux'
-        run: cargo fmt -p nvrlink -p video -p nvrlink-probe --check
+        run: cargo fmt -p nvrlink -p video -p nvrlink-probe -p detect --check
 
       - name: Clippy
-        run: cargo clippy --locked -p nvrlink -p video -p nvrlink-probe --no-deps --all-targets -- -D warnings
+        run: cargo clippy --locked -p nvrlink -p video -p nvrlink-probe -p detect --no-deps --all-targets -- -D warnings
 
       - name: Test
         # Linux has the ffmpeg CLI (installed above) and the mp4 muxer and mov demuxer
         # (built above), so a test that would skip for want of them fails there instead.
         env:
           NVRLINK_REQUIRE_FFMPEG: ${{ runner.os == 'Linux' && '1' || '' }}
-        run: cargo test --locked -p nvrlink -p video -p nvrlink-probe
+        run: cargo test --locked -p nvrlink -p video -p nvrlink-probe -p detect
 
       - name: Test vendored protocol crate
         if: runner.os == 'Linux'

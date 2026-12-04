@@ -12,7 +12,7 @@ little CPU.
 > by Reolink. "Reolink" is a trademark of its owner and is used only to describe
 > compatibility.
 
-## Features (v0.5.0)
+## Features (v0.6.0)
 
 - **Sign in from the window.** Optionally remember the password in your system keychain.
 - **Several devices at once:** an NVR and stand-alone cameras side by side, each with its
@@ -37,6 +37,8 @@ little CPU.
 - **Pan and tilt** for cameras that move: a pad on the picture, arrow keys, speed and
   presets.
 - **Two-way talk:** hold to speak through a camera's speaker.
+- The pan/tilt pad and talk button appear only on cameras that report them; override per
+  camera in **⚙ Settings → Devices → Controls** (Auto / Always show / Never show).
 - **Finds devices** on the network (or a subnet you type) when adding one.
 - **Save clips** as MP4: a marked range or an event in playback, or the last 30 s to
   5 min from live. Downloaded in HD from the recorder, many times faster than real time.
@@ -55,7 +57,14 @@ little CPU.
 - **Encrypted connections only** by default; each device's encryption is listed in
   **⚙ Settings → Devices**, and a tile whose video isn't encrypted says so.
 
-Not there yet: labelling motion on cameras without AI detection. See [Roadmap](#roadmap).
+- **AI labels on your computer (optional):** cameras without built-in AI report only
+  plain motion. nvrlink can check those motion events with a local object detector and
+  label them Person, Vehicle or Animal, so the alert filters work for them too and wind,
+  shadows and rain stop alerting. Per camera you choose where labels come from (the
+  camera, nvrlink, both, or the camera's checked by nvrlink), with a sensitivity setting.
+  Off until you add a model in **⚙ Settings → AI labels**: **Download** (Standard, about
+  36 MB, or Accurate, about 101 MB) or **Load model file…**. Frames never leave your
+  computer.
 
 ## Install
 
@@ -226,8 +235,13 @@ prompt.
   LAN or a VPN.
 - **Saved settings:** nvrlink keeps each device's address, user name and channel list,
   the layouts and settings in your OS's app-data folder.
-- **No telemetry:** nvrlink connects only to the address you give it and makes no
-  internet connections.
+- **No telemetry:** nvrlink connects only to the devices you add. Its one internet request
+  is when you click **Download** in **⚙ Settings → AI labels**: it fetches that model file
+  over HTTPS from this project's `models-v1` GitHub release (sending only
+  `nvrlink/<version>` as its user agent) and checks it against a SHA-256 built into the
+  app before using it. **Load model file…** needs no internet at all.
+- **AI labels run locally:** frames go only to the detector on your computer, never over
+  the network.
 - **Logs:**
   - nvrlink writes a log of each run (never your password) to `~/Library/Logs/nvrlink`
     (macOS), `%LOCALAPPDATA%\nvrlink\logs` (Windows) or `~/.local/state/nvrlink`
@@ -262,7 +276,8 @@ cargo run -p nvrlink -- --file probe-out/Camera_1.h264 --file probe-out/Camera_2
 
 ## Roadmap
 
-- **0.6.0:** label motion events on cameras without AI detection, locally (#11)
+- **0.6.1:** AI label extras: detection boxes on tiles, alert thumbnails, detection zones,
+  finer tuning
 
 ## License
 
