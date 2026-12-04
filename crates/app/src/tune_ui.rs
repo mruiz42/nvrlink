@@ -223,12 +223,10 @@ fn custom_sliders(ui: &mut Ui, t: &mut Tuning) -> bool {
             .on_hover_text("Least height of the object, in percent of the picture height")
             .changed();
     }
-    // The tracker's movement test isn't in the check yet (0.6.0's luma test has no such
-    // knob), so the slider shows the value and stays off.
-    ui.add_enabled_ui(false, |ui| {
-        ui.add(egui::Slider::new(&mut t.movement, MOVEMENT_RANGE).text("movement"))
-            .on_disabled_hover_text("Box heights an object must move; used by the next check");
-    });
+    changed |= ui
+        .add(egui::Slider::new(&mut t.movement, MOVEMENT_RANGE).text("movement"))
+        .on_hover_text("How far an object must move to count as moving, in box heights")
+        .changed();
     changed
 }
 

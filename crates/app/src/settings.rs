@@ -201,11 +201,10 @@ impl Tuning {
             person: class(detect::Label::Person),
             vehicle: class(detect::Label::Vehicle),
             animal: class(detect::Label::Animal),
-            // Q1's per-preset movement test; applied once the check has the tracker.
-            movement: match p {
-                Sensitivity::Low => 0.5,
-                Sensitivity::Normal => 0.3,
-                Sensitivity::High => 0.15,
+            movement: match cfg.movement {
+                detect::Movement::Track(t) => t.min_shift,
+                // Not the preset's way of judging movement: the box-height shift Normal uses.
+                detect::Movement::Luma { .. } => 0.3,
             },
         }
     }

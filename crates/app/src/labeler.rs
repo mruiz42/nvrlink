@@ -1092,8 +1092,9 @@ pub fn config_for(labels: &Labels, alerts: &Alerts, key: &str) -> CheckConfig {
             // Percent of the picture height here, a fraction in the check.
             rule.min_size = c.min_size_pct / 100.0;
         }
-        // TODO(tracker): `t.movement` (box heights) takes effect once the check has the
-        // tracker's movement test; the luma test of 0.6.0 has no such knob.
+        if let detect::Movement::Track(p) = &mut cfg.movement {
+            p.min_shift = t.movement;
+        }
     }
     cfg.crops.enabled = labels.hd_crops;
     let kinds = alerts.kinds_for(key);
@@ -1452,7 +1453,14 @@ mod tests {
     #[test]
     fn custom_limits_and_hd_crops_reach_the_check() {
         let mut labels = Labels::default();
+        assert!(
+            config_for(&labels, &Alerts::default(), "a/ch0")
+                .crops
+                .enabled,
+            "crops are on by default and the preset has room for them"
+        );
         let mut t = crate::settings::Tuning::from_preset(Sensitivity::Normal);
+        t.movement = 0.8;
         t.vehicle.score = 0.9;
         t.vehicle.min_size_pct = 20.0;
         labels.set_custom("a/ch0", Some(t));
@@ -1461,6 +1469,10 @@ mod tests {
         let v = cfg.rules[detect::Label::Vehicle as usize];
         assert!((v.score - 0.9).abs() < 1e-6 && (v.min_size - 0.2).abs() < 1e-6);
         assert!(!cfg.crops.enabled);
+        let detect::Movement::Track(p) = cfg.movement else {
+            panic!("the preset tracks movement");
+        };
+        assert_eq!(p.min_shift, 0.8);
         // Another camera keeps the preset.
         let other = config_for(&labels, &Alerts::default(), "a/ch1");
         assert!(other.rules[detect::Label::Vehicle as usize].score < 0.9);
