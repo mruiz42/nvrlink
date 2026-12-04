@@ -1,0 +1,363 @@
+//! Frame differencing for the check pipeline: where in the picture did something change?
+//!
+//! Frames are reduced to a coarse brightness [`Grid`] first, which averages sensor noise away
+//! and makes the cost independent of the frame size. Changes that affect the whole picture
+//! (infrared switching, auto-exposure, flicker) are cancelled by subtracting the median
+//! change, so only local changes remain. Pure: no I/O, no clocks.
+
+use crate::moving::Luma;
+
+/// Mean brightness per cell of a `cols` x `rows` grid laid over a frame.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Grid {
+    cols: usize,
+    rows: usize,
+    cells: Vec<f32>,
+}
+
+impl Grid {
+    /// Averages `luma` into `cols` x `rows` cells. Every cell covers at least one pixel, so
+    /// the grid must not be larger than the frame; if it is, the frame's size is used.
+    pub fn of(luma: &Luma, cols: usize, rows: usize) -> Self {
+        let (w, h) = (luma.width() as usize, luma.height() as usize);
+        let (cols, rows) = (cols.clamp(1, w.max(1)), rows.clamp(1, h.max(1)));
+        let mut cells = Vec::with_capacity(cols * rows);
+        for r in 0..rows {
+            let (y0, y1) = (r * h / rows, ((r + 1) * h / rows).max(r * h / rows + 1));
+            for c in 0..cols {
+                let (x0, x1) = (c * w / cols, ((c + 1) * w / cols).max(c * w / cols + 1));
+                let mut sum = 0u64;
+                for y in y0..y1.min(h) {
+                    let row = &luma.row(y as u32)[x0..x1.min(w)];
+                    sum += row.iter().map(|&v| u64::from(v)).sum::<u64>();
+                }
+                let n = (y1.min(h) - y0) * (x1.min(w) - x0);
+                cells.push(sum as f32 / n.max(1) as f32);
+            }
+        }
+        Self { cols, rows, cells }
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Brightness of the cell at column `c`, row `r`.
+    ///
+    /// # Panics
+    /// If the cell is outside the grid.
+    pub fn cell(&self, c: usize, r: usize) -> f32 {
+        self.cells[r * self.cols + c]
+    }
+}
+
+/// How [`regions`] decides what changed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RegionParams {
+    pub cols: usize,
+    pub rows: usize,
+    /// Cell brightness change (0..255), after the picture-wide change is removed, that counts.
+    pub threshold: f32,
+    /// Smallest changed area, in cells, that is reported.
+    pub min_cells: usize,
+}
+
+impl RegionParams {
+    /// 64 x 36 cells (10 px cells on a sub stream), 12 grey levels, 2 cells.
+    pub const DEFAULT: Self = Self {
+        cols: 64,
+        rows: 36,
+        threshold: 12.0,
+        min_cells: 2,
+    };
+}
+
+/// The median of `values` (the upper one for an even count). 0 for none.
+fn median(values: &mut [f32]) -> f32 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mid = values.len() / 2;
+    *values.select_nth_unstable_by(mid, f32::total_cmp).1
+}
+
+/// Cells that changed between two grids beyond the picture-wide change, as a mask.
+fn changed(a: &Grid, b: &Grid, threshold: f32) -> Vec<bool> {
+    let mut diff: Vec<f32> = a
+        .cells
+        .iter()
+        .zip(&b.cells)
+        .map(|(p, q)| (p - q).abs())
+        .collect();
+    let global = median(&mut diff.clone());
+    // The median of the absolute change is the typical change; a moving object covers few
+    // cells, so it stays above it, while a global step or flicker moves every cell alike.
+    diff.iter_mut().for_each(|d| *d = (*d - global).max(0.0));
+    diff.into_iter().map(|d| d >= threshold).collect()
+}
+
+/// The areas that changed between neighbouring `grids`, biggest first.
+///
+/// For every neighbouring pair the change of each cell minus the median change (which
+/// removes frame-wide brightness changes) is thresholded; changed cells of all pairs are
+/// merged, grouped into 4-connected areas (areas at most one cell apart are joined), and
+/// those of at least `p.min_cells` cells are returned as normalised `[x0, y0, x1, y1]` boxes (0..1). Ties go to the topmost, then
+/// leftmost. Grids of different sizes are skipped.
+pub fn regions(grids: &[Grid], p: &RegionParams) -> Vec<[f32; 4]> {
+    let Some(first) = grids.first() else {
+        return Vec::new();
+    };
+    let (cols, rows) = (first.cols, first.rows);
+    let mut mask = vec![false; cols * rows];
+    for pair in grids.windows(2) {
+        if (pair[0].cols, pair[0].rows) != (cols, rows)
+            || (pair[1].cols, pair[1].rows) != (cols, rows)
+        {
+            continue;
+        }
+        for (m, c) in mask
+            .iter_mut()
+            .zip(changed(&pair[0], &pair[1], p.threshold))
+        {
+            *m |= c;
+        }
+    }
+    let mut found: Vec<(usize, [usize; 4])> = Vec::new(); // (cells, bounds in cells)
+    let mut seen = vec![false; mask.len()];
+    for start in 0..mask.len() {
+        if !mask[start] || seen[start] {
+            continue;
+        }
+        let (mut cells, mut b) = (0usize, [cols, rows, 0, 0]);
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(i) = stack.pop() {
+            let (c, r) = (i % cols, i / cols);
+            cells += 1;
+            b = [b[0].min(c), b[1].min(r), b[2].max(c + 1), b[3].max(r + 1)];
+            let mut visit = |j: usize| {
+                if mask[j] && !seen[j] {
+                    seen[j] = true;
+                    stack.push(j);
+                }
+            };
+            if c > 0 {
+                visit(i - 1);
+            }
+            if c + 1 < cols {
+                visit(i + 1);
+            }
+            if r > 0 {
+                visit(i - cols);
+            }
+            if r + 1 < rows {
+                visit(i + cols);
+            }
+        }
+        found.push((cells, b));
+    }
+    merge_near(&mut found);
+    found.retain(|&(cells, _)| cells >= p.min_cells);
+    found.sort_by_key(|&(cells, b)| (std::cmp::Reverse(cells), b[1], b[0]));
+    found
+        .into_iter()
+        .map(|(_, b)| {
+            [
+                b[0] as f32 / cols as f32,
+                b[1] as f32 / rows as f32,
+                b[2] as f32 / cols as f32,
+                b[3] as f32 / rows as f32,
+            ]
+        })
+        .collect()
+}
+
+/// Merges areas whose bounds are at most one cell apart. A moving object leaves a strip where
+/// it was and a strip where it is, with its overlap unchanged in between; one region around
+/// both is what a crop wants.
+fn merge_near(found: &mut Vec<(usize, [usize; 4])>) {
+    let near = |a: &[usize; 4], b: &[usize; 4]| {
+        a[0] <= b[2] + 1 && b[0] <= a[2] + 1 && a[1] <= b[3] + 1 && b[1] <= a[3] + 1
+    };
+    'again: loop {
+        for i in 0..found.len() {
+            for j in i + 1..found.len() {
+                if near(&found[i].1, &found[j].1) {
+                    let (cells, b) = found.remove(j);
+                    let keep = &mut found[i];
+                    keep.0 += cells;
+                    keep.1 = [
+                        keep.1[0].min(b[0]),
+                        keep.1[1].min(b[1]),
+                        keep.1[2].max(b[2]),
+                        keep.1[3].max(b[3]),
+                    ];
+                    continue 'again;
+                }
+            }
+        }
+        return;
+    }
+}
+
+/// The typical (median) absolute luma change between two equally sized frames, sampled on a
+/// sparse pixel lattice. This is the picture-wide change: a brightness step or flicker gives
+/// its size, a local movement hardly shifts it. `None` when the sizes differ.
+pub fn global_change(a: &Luma, b: &Luma) -> Option<f32> {
+    if (a.width(), a.height()) != (b.width(), b.height()) {
+        return None;
+    }
+    // A 256-bin histogram of absolute differences over about 64 x 64 samples: exact enough
+    // for a median of whole levels and independent of the frame size.
+    let step_x = (a.width() as usize / 64).max(1);
+    let step_y = (a.height() as usize / 64).max(1);
+    let mut hist = [0u32; 256];
+    let mut n = 0u32;
+    for y in (0..a.height() as usize).step_by(step_y) {
+        let (ra, rb) = (a.row(y as u32), b.row(y as u32));
+        for x in (0..a.width() as usize).step_by(step_x) {
+            hist[usize::from(ra[x].abs_diff(rb[x]))] += 1;
+            n += 1;
+        }
+    }
+    let mut seen = 0;
+    for (level, count) in hist.iter().enumerate() {
+        seen += count;
+        if seen * 2 > n {
+            return Some(level as f32);
+        }
+    }
+    Some(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    /// A `w` x `h` plane of `base`, with `paint` applied to each pixel position.
+    fn plane(w: u32, h: u32, base: u8, paint: impl Fn(u32, u32) -> Option<u8>) -> Vec<u8> {
+        (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| paint(x, y).unwrap_or(base))
+            .collect()
+    }
+
+    fn luma(w: u32, h: u32, data: &[u8]) -> Luma<'_> {
+        Luma::new(w, h, w as usize, Cow::Borrowed(data))
+    }
+
+    const P: RegionParams = RegionParams {
+        cols: 16,
+        rows: 9,
+        threshold: 12.0,
+        min_cells: 2,
+    };
+
+    fn grid(w: u32, h: u32, data: &[u8]) -> Grid {
+        Grid::of(&luma(w, h, data), P.cols, P.rows)
+    }
+
+    #[test]
+    fn grid_averages_cells() {
+        // 4x2 frame, 2x1 cells: left half 10, right half 30.
+        let d = plane(4, 2, 10, |x, _| (x >= 2).then_some(30));
+        let g = Grid::of(&luma(4, 2, &d), 2, 1);
+        assert_eq!((g.cols(), g.rows()), (2, 1));
+        assert_eq!((g.cell(0, 0), g.cell(1, 0)), (10.0, 30.0));
+    }
+
+    #[test]
+    fn a_grid_larger_than_the_frame_shrinks_to_it() {
+        let d = plane(3, 3, 7, |_, _| None);
+        let g = Grid::of(&luma(3, 3, &d), 64, 36);
+        assert_eq!((g.cols(), g.rows()), (3, 3));
+    }
+
+    #[test]
+    fn a_global_step_gives_no_region() {
+        let (w, h) = (160, 90);
+        let a = grid(w, h, &plane(w, h, 60, |_, _| None));
+        let b = grid(w, h, &plane(w, h, 120, |_, _| None));
+        assert!(regions(&[a, b], &P).is_empty());
+    }
+
+    #[test]
+    fn a_moving_square_gives_one_region_around_it() {
+        let (w, h) = (160, 90);
+        // A 30x30 bright square moves 20 px right (cells are 10x10): it leaves a strip behind and
+        // covers a new one, with an unchanged column between them.
+        let sq = |x0: u32| {
+            move |x: u32, y: u32| {
+                ((x0..x0 + 30).contains(&x) && (30..60).contains(&y)).then_some(200)
+            }
+        };
+        let a = grid(w, h, &plane(w, h, 50, sq(20)));
+        let b = grid(w, h, &plane(w, h, 50, sq(40)));
+        let r = regions(&[a, b], &P);
+        assert_eq!(r.len(), 1, "{r:?}");
+        let (x0, y0, x1, y1) = (
+            r[0][0] * 160.0,
+            r[0][1] * 90.0,
+            r[0][2] * 160.0,
+            r[0][3] * 90.0,
+        );
+        assert_eq!((x0, y0, x1, y1), (20.0, 30.0, 70.0, 60.0));
+    }
+
+    #[test]
+    fn a_square_over_a_global_step_is_still_found() {
+        let (w, h) = (160, 90);
+        let sq = |x: u32, y: u32| ((20..50).contains(&x) && (30..60).contains(&y)).then_some(250);
+        let a = grid(w, h, &plane(w, h, 50, |_, _| None));
+        let b = grid(w, h, &plane(w, h, 90, sq));
+        let r = regions(&[a, b], &P);
+        assert_eq!(r.len(), 1, "{r:?}");
+    }
+
+    #[test]
+    fn regions_are_sorted_biggest_first_and_small_ones_dropped() {
+        let (w, h) = (160, 90);
+        let blobs = |x: u32, y: u32| {
+            let big = (0..40).contains(&x) && (0..40).contains(&y); // 16 cells
+            let small = (100..120).contains(&x) && (60..70).contains(&y); // 2 cells
+            let dot = (150..160).contains(&x) && (80..90).contains(&y); // 1 cell: dropped
+            (big || small || dot).then_some(220)
+        };
+        let a = grid(w, h, &plane(w, h, 40, |_, _| None));
+        let b = grid(w, h, &plane(w, h, 40, blobs));
+        let r = regions(&[a, b], &P);
+        assert_eq!(r.len(), 2, "{r:?}");
+        assert!(r[0][2] - r[0][0] > r[1][2] - r[1][0], "biggest first");
+    }
+
+    #[test]
+    fn regions_of_nothing_or_one_grid_are_empty() {
+        assert!(regions(&[], &P).is_empty());
+        let (w, h) = (160, 90);
+        assert!(regions(&[grid(w, h, &plane(w, h, 9, |_, _| None))], &P).is_empty());
+    }
+
+    #[test]
+    fn global_change_is_the_median_and_ignores_a_local_one() {
+        let (w, h) = (128, 128);
+        let a = plane(w, h, 50, |_, _| None);
+        let step = plane(w, h, 85, |_, _| None);
+        assert_eq!(
+            global_change(&luma(w, h, &a), &luma(w, h, &step)),
+            Some(35.0)
+        );
+        // A bright 20x20 blob moves; the typical change stays 0.
+        let blob = plane(w, h, 50, |x, y| (x < 20 && y < 20).then_some(255));
+        assert_eq!(
+            global_change(&luma(w, h, &a), &luma(w, h, &blob)),
+            Some(0.0)
+        );
+        let other = plane(64, 64, 50, |_, _| None);
+        assert_eq!(global_change(&luma(w, h, &a), &luma(64, 64, &other)), None);
+    }
+}

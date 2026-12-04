@@ -11,6 +11,7 @@
 
 pub mod catalog;
 pub mod check;
+pub mod motion;
 pub mod moving;
 pub mod post;
 pub mod pre;
