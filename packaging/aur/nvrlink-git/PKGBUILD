@@ -22,6 +22,7 @@ optdepends=(
   'intel-media-driver: hardware decoding on Intel'
   'libva-nvidia-driver: hardware decoding on NVIDIA'
   'gnome-keyring: remember the password (any Secret Service provider works, e.g. KWallet)'
+  'xdg-desktop-portal: the "Load model file…" dialog for AI labels (plus a backend, e.g. xdg-desktop-portal-gtk or -kde)'
 )
 provides=("$_pkgname")
 conflicts=("$_pkgname")

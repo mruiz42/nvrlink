@@ -76,6 +76,11 @@ struct Shared {
     current: u64,
     /// The microphone gave only silence so far (no permission, or muted).
     quiet_mic: bool,
+    /// The button was pressed but the camera offered no usable two-way audio (only
+    /// reachable when the control is forced on in Settings).
+    not_offered: bool,
+    /// The button was pressed (forced on in Settings) before the camera answered.
+    still_asking: bool,
 }
 
 impl Shared {
@@ -106,6 +111,10 @@ impl Drop for Session {
 /// Talk to one camera.
 pub struct Talk {
     pub key: ChannelKey,
+    /// The rules it was asked with (recorder or single camera): asked again if that changes.
+    pub recorder: bool,
+    /// Asked with the button forced on ("Always show"): asked again if that changes.
+    pub forced: bool,
     repaint: Repaint,
     shared: Arc<Mutex<Shared>>,
     hold: Hold,
@@ -147,12 +156,18 @@ pub fn fake_mode() -> Option<bool> {
 }
 
 impl Talk {
-    /// Ask the camera behind `opts` whether it talks, and in which format.
+    /// Ask the camera behind `opts` whether it talks, and in which format. `recorder`: the
+    /// device is an NVR (several channels), where only an ability entry naming the channel
+    /// counts. An unlisted recorder channel is never offered under Auto; it is asked for its
+    /// format only when `forced` (the user chose "Always show"), and a "no" or a silent
+    /// reply settles it (connection errors are retried, as for any camera).
     pub fn start(
         rt: &tokio::runtime::Handle,
         repaint: Repaint,
         key: ChannelKey,
         opts: LiveOpts,
+        recorder: bool,
+        forced: bool,
     ) -> Self {
         let shared: Arc<Mutex<Shared>> = Arc::default();
         let st = shared.clone();
@@ -163,18 +178,20 @@ impl Talk {
         let asking = rt.spawn(async move {
             let mut wait = ASK_RETRY_FIRST;
             let config = loop {
-                match ask(&o).await {
-                    Ok(c) => {
+                match ask(&o, recorder, forced).await {
+                    Ok(a) => {
                         log::info!(
                             "talk on channel {}: {}",
                             o.channel,
-                            if c.is_some() {
+                            if a.offered {
                                 "offered"
+                            } else if a.config.is_some() {
+                                "not listed by the recorder; format kept for Always show"
                             } else {
                                 "not offered (the camera doesn't talk)"
                             }
                         );
-                        break c;
+                        break a;
                     }
                     Err(e) => log::info!(
                         "talk on channel {}: couldn't ask ({e:#}); asking again in {wait:?}",
@@ -185,13 +202,20 @@ impl Talk {
                 wait = (wait * 2).min(ASK_RETRY_MAX);
             };
             let mut s = st.lock().unwrap();
-            s.available = Some(config.is_some());
-            s.config = config;
+            s.available = Some(config.offered);
+            s.config = config.config;
+            // A press while asking showed "still checking": now say what was found.
+            if s.still_asking {
+                s.still_asking = false;
+                s.not_offered = s.config.is_none();
+            }
             drop(s);
             rp();
         });
         Self {
             key,
+            recorder,
+            forced,
             repaint,
             shared,
             hold: Hold::default(),
@@ -215,6 +239,8 @@ impl Talk {
         };
         Self {
             key,
+            recorder: false,
+            forced: false,
             repaint,
             shared: Arc::new(Mutex::new(shared)),
             hold: Hold::default(),
@@ -226,7 +252,12 @@ impl Talk {
 
     /// The camera talks (false while still asking).
     pub fn available(&self) -> bool {
-        self.shared.lock().unwrap().available == Some(true)
+        self.detected() == Some(true)
+    }
+
+    /// What the camera said: None while still asking.
+    pub fn detected(&self) -> Option<bool> {
+        self.shared.lock().unwrap().available
     }
 
     /// Sound is going out (the control is held).
@@ -265,6 +296,18 @@ impl Talk {
         if let Some(e) = &s.error {
             ui.separator();
             ui.colored_label(crate::app::ERROR_TEXT, format!("Talk failed: {e}"));
+        } else if s.still_asking {
+            ui.separator();
+            ui.colored_label(
+                crate::app::ERROR_TEXT,
+                "Still checking whether this camera talks; try again in a moment",
+            );
+        } else if s.not_offered {
+            ui.separator();
+            ui.colored_label(
+                crate::app::ERROR_TEXT,
+                "This camera didn't offer two-way audio",
+            );
         } else if s.quiet_mic && self.on_air() {
             ui.separator();
             ui.colored_label(crate::app::ERROR_TEXT, "Microphone silent")
@@ -288,11 +331,19 @@ impl Talk {
             let mut s = self.shared.lock().unwrap();
             s.error = None;
             s.quiet_mic = false;
+            s.not_offered = false;
+            s.still_asking = false;
             s.current = id;
             s.config.clone()
         };
         let Some(config) = config else {
-            // Not ready yet: drawn only when available, so this is a race at most.
+            // Drawn only when available, unless forced on in Settings: then the camera
+            // may have said no, or not answered yet, which the user should hear about (no
+            // guessed format).
+            let mut s = self.shared.lock().unwrap();
+            s.not_offered = s.available == Some(false);
+            s.still_asking = s.available.is_none();
+            drop(s);
             self.hold.fail();
             return;
         };
@@ -383,17 +434,65 @@ async fn stream(
     Ok(())
 }
 
-/// Whether the camera behind `opts` talks: the talk config to use, or None.
-async fn ask(opts: &LiveOpts) -> anyhow::Result<Option<TalkConfig>> {
+/// What asking a camera about talk found.
+struct Answer {
+    /// Auto shows the talk button: the camera offers two-way audio by nvrlink's rules.
+    offered: bool,
+    /// The format to send in, when the camera gave one we can use. On a recorder channel
+    /// the recorder doesn't list, this can be set while `offered` is false: the recorder
+    /// answers the talk query for every channel, so it's asked (and kept) only for
+    /// "Always show".
+    config: Option<TalkConfig>,
+}
+
+/// Whether the camera behind `opts` talks, and the talk config to use.
+async fn ask(opts: &LiveOpts, recorder: bool, forced: bool) -> anyhow::Result<Answer> {
+    const NO: Answer = Answer {
+        offered: false,
+        config: None,
+    };
     let cam = pipeline::connect(opts).await?;
-    let listed = match talk_listing(&cam.get_abilityinfo().await?, opts.channel) {
+    let listed = match talk_listing(&cam.get_abilityinfo().await?, opts.channel, recorder) {
         Listing::ReadOnly => {
             log::info!("talk: this login may not talk (two_way_audio is read-only)");
-            return Ok(None);
+            return Ok(Answer {
+                offered: false,
+                config: None,
+            });
         }
         Listing::ReadWrite => true,
         Listing::Absent => false,
     };
+    // An NVR answers the talk query for fixed cameras too: on a recorder, unlisted means
+    // not offered, whatever the reply says (the reply is still kept for "Always show").
+    let trusted = listed || !recorder;
+    if !trusted {
+        log::info!("talk: the recorder lists no two-way audio for this channel");
+        if !forced {
+            // Decided at once: Auto never shows it, so there is nothing to ask.
+            return Ok(NO);
+        }
+        // "Always show": take the format if the recorder gives one, and settle on any
+        // failure (no retries for a channel the recorder doesn't list).
+        return Ok(
+            match tokio::time::timeout(ASK_TIMEOUT, cam.talk_ability()).await {
+                Ok(Ok(ability)) => Answer {
+                    offered: false,
+                    config: talk_config(&ability, opts.channel),
+                },
+                Ok(Err(e @ bc::bc_protocol::Error::MissingAbility { .. })) => {
+                    log::info!("talk: forced on, but the recorder said no: {e}");
+                    NO
+                }
+                // A connection problem says nothing about the camera: ask again.
+                Ok(Err(e)) => return Err(e.into()),
+                Err(_) => {
+                    log::info!("talk: forced on, but the talk query got no answer");
+                    NO
+                }
+            },
+        );
+    }
     let reply = match tokio::time::timeout(ASK_TIMEOUT, cam.talk_ability()).await {
         Ok(reply) => reply,
         // Silent, and the ability info doesn't say it talks: it doesn't.
@@ -402,26 +501,33 @@ async fn ask(opts: &LiveOpts) -> anyhow::Result<Option<TalkConfig>> {
                 "talk: no answer to the talk query in {} s; taken as no talk",
                 ASK_TIMEOUT.as_secs()
             );
-            return Ok(None);
+            return Ok(Answer {
+                offered: false,
+                config: None,
+            });
         }
         // It says it talks: a slow moment, ask again.
         Err(_) => anyhow::bail!("no answer to the talk query in {} s", ASK_TIMEOUT.as_secs()),
     };
-    match reply {
+    let config = match reply {
         Ok(ability) => {
             let config = talk_config(&ability, opts.channel);
             if config.is_none() {
                 log::info!("talk: the camera's talk format isn't one we can send: {ability:?}");
             }
-            Ok(config)
+            config
         }
         // The camera said no: it doesn't talk (not a failure to retry).
         Err(e @ bc::bc_protocol::Error::MissingAbility { .. }) => {
             log::info!("talk: {e}");
-            Ok(None)
+            None
         }
-        Err(e) => Err(e.into()),
-    }
+        Err(e) => return Err(e.into()),
+    };
+    Ok(Answer {
+        offered: trusted && config.is_some(),
+        config,
+    })
 }
 
 /// What the ability info says about two-way audio on a channel.
@@ -436,8 +542,9 @@ enum Listing {
     Absent,
 }
 
-/// Two-way audio for `channel` in the ability info.
-fn talk_listing(info: &AbilityInfo, channel: u8) -> Listing {
+/// Two-way audio for `channel` in the ability info. A single camera may send its entry
+/// without a channel; on a `recorder` only an entry naming the channel counts.
+fn talk_listing(info: &AbilityInfo, channel: u8, recorder: bool) -> Listing {
     let values: Vec<&str> = [
         &info.system,
         &info.network,
@@ -453,8 +560,7 @@ fn talk_listing(info: &AbilityInfo, channel: u8) -> Listing {
     .into_iter()
     .flatten()
     .flat_map(|t| &t.sub_module)
-    // An entry for that channel, or one without a channel as single cameras send.
-    .filter(|m| m.channel_id.is_none_or(|c| c == channel))
+    .filter(|m| m.channel_id == Some(channel) || (!recorder && m.channel_id.is_none()))
     .flat_map(|m| m.ability_value.split(','))
     .map(str::trim)
     .collect();
@@ -926,6 +1032,7 @@ mod tests {
             password: Arc::new(String::new()),
             channel: 0,
             stream: bc::bc_protocol::StreamKind::Sub,
+            handle: None,
             guard,
         };
         let (tx, rx) = mpsc::channel(QUEUED_BLOCKS);
@@ -1077,26 +1184,54 @@ mod tests {
             }],
         };
         let mut info = AbilityInfo::default();
-        assert_eq!(talk_listing(&info, 0), Listing::Absent, "the E1 Pro: ask");
-        info.video = Some(token(Some(1), "osd_rw, two_way_audio_rw"));
-        assert_eq!(talk_listing(&info, 1), Listing::ReadWrite);
         assert_eq!(
-            talk_listing(&info, 0),
+            talk_listing(&info, 0, false),
+            Listing::Absent,
+            "the E1 Pro: ask"
+        );
+        info.video = Some(token(Some(1), "osd_rw, two_way_audio_rw"));
+        assert_eq!(talk_listing(&info, 1, false), Listing::ReadWrite);
+        assert_eq!(
+            talk_listing(&info, 0, false),
             Listing::Absent,
             "another channel's entry says nothing about 0"
         );
         info.video = Some(token(Some(0), "two_way_audio_ro"));
         assert_eq!(
-            talk_listing(&info, 0),
+            talk_listing(&info, 0, false),
             Listing::ReadOnly,
             "read-only can't talk"
         );
-        assert_eq!(talk_listing(&info, 1), Listing::Absent);
+        assert_eq!(talk_listing(&info, 1, false), Listing::Absent);
         info.system = Some(token(None, "two_way_audio_rw"));
         assert_eq!(
-            talk_listing(&info, 0),
+            talk_listing(&info, 0, false),
             Listing::ReadWrite,
             "a single camera's entry has no channel"
         );
+    }
+
+    #[test]
+    fn a_recorder_channel_needs_its_own_two_way_audio_entry() {
+        let token = |channel: Option<u8>, value: &str| AbilityInfoToken {
+            sub_module: vec![AbilityInfoSubModule {
+                channel_id: channel,
+                ability_value: value.into(),
+            }],
+        };
+        let mut info = AbilityInfo {
+            system: Some(token(None, "two_way_audio_rw")),
+            ..Default::default()
+        };
+        assert_eq!(
+            talk_listing(&info, 2, true),
+            Listing::Absent,
+            "a channel-less entry isn't this channel's"
+        );
+        info.video = Some(token(Some(1), "two_way_audio_rw"));
+        assert_eq!(talk_listing(&info, 2, true), Listing::Absent);
+        assert_eq!(talk_listing(&info, 1, true), Listing::ReadWrite);
+        info.video = Some(token(Some(2), "two_way_audio_ro"));
+        assert_eq!(talk_listing(&info, 2, true), Listing::ReadOnly);
     }
 }

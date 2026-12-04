@@ -2261,6 +2261,20 @@ pub struct SupportItem {
 	pub thumbnail: Option<u32>,
 }
 
+/// `aitype` bits (as values) for the built-in detections nvrlink's own labels can stand in
+/// for: people (bit 1), vehicle (bit 2) and dog/cat (bit 4). Other bits (face, PIR, ...)
+/// don't count. Mapping per reolink_aio's msg 199 handling.
+pub const AI_TYPE_DETECTIONS: u32 = 2 | 4 | 16;
+
+impl SupportItem {
+	/// Whether the channel reports built-in people / vehicle / animal detection: `Some(false)`
+	/// when `aitype` is present with none of those bits, `None` when `aitype` is missing
+	/// (unknown, e.g. older firmware).
+	pub fn has_builtin_ai(&self) -> Option<bool> {
+		self.ai_type.map(|t| t & AI_TYPE_DETECTIONS != 0)
+	}
+}
+
 /// Instruct camera to play an audio alarm, usually this is the siren
 #[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
 pub struct AudioPlayInfo {

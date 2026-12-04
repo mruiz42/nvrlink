@@ -34,6 +34,19 @@ be replaced with your own build.
   Its license file is included as `FFMPEG-LICENSE.txt`, and its source is available from
   that project and from <https://git.ffmpeg.org/ffmpeg.git>.
 
+### YOLOX detector models (downloaded on request, not shipped)
+
+The optional AI labels use **YOLOX-S** and **YOLOX-M** by Megvii
+(<https://github.com/Megvii-BaseDetection/YOLOX>), licensed under the
+**Apache License 2.0**. The ONNX files are byte-identical to YOLOX release `0.1.1rc0`,
+re-hosted with that licence in nvrlink's `models-v1` release; nvrlink downloads one only
+when you click Download, and checks its SHA-256. The models were trained on the
+**COCO** dataset (<https://cocodataset.org>), whose annotations are licensed under
+**CC BY 4.0** (<https://creativecommons.org/licenses/by/4.0/>).
+
+The detector test images in `crates/detect/tests/fixtures` are listed with their sources
+and licences in `crates/detect/tests/fixtures/SOURCES.md`.
+
 ### Rust crates
 
 Other dependencies are Rust crates under their own licenses (mostly MIT / Apache-2.0),

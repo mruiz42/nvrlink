@@ -35,9 +35,47 @@ pub enum Mode {
 }
 
 /// The mode asked for, if any. `files_only`: every channel is a `--file` clip; otherwise
-/// the switch is ignored (with a warning).
+/// the switch is ignored (with a warning). `NVRLINK_FAKE_LABELS` needs the fake devices too,
+/// so it asks for them when `NVRLINK_FAKE_DEVICES` isn't set.
 pub fn mode(files_only: bool) -> Option<Mode> {
-    decide(std::env::var(ENV).ok().as_deref(), files_only)
+    let v = std::env::var(ENV).ok();
+    decide(
+        v.as_deref().or(labels_requested().then_some("1")),
+        files_only,
+    )
+}
+
+const LABELS_ENV: &str = "NVRLINK_FAKE_LABELS";
+
+/// `NVRLINK_FAKE_LABELS=1` (honoured only together with the fake devices, see [`mode`]):
+/// the first clip stands in for a camera without built-in AI and the second for one with,
+/// a motion start is injected for the first, and the real detector labels it from the clip's
+/// frames if a model file is at hand ([`model_path`]).
+pub fn labels_requested() -> bool {
+    match std::env::var(LABELS_ENV).ok().as_deref() {
+        None => false,
+        Some("1") => true,
+        Some(v) => {
+            log::warn!("{LABELS_ENV}={v} isn't 1; ignored");
+            false
+        }
+    }
+}
+
+/// The camera that gets the injected motion and counts as having no AI: the first clip.
+pub fn no_ai_key(clips: usize) -> String {
+    clip_key(0, clips)
+}
+
+/// A model file for the fake labels run, outside the store: `$NVRLINK_MODEL_DIR` or
+/// `target/models`. The detector checks its SHA-256 before loading it as always.
+pub fn model_path(spec: &detect::ModelSpec) -> Option<std::path::PathBuf> {
+    let dir = std::env::var_os("NVRLINK_MODEL_DIR").map_or_else(
+        || std::path::PathBuf::from("target/models"),
+        std::path::PathBuf::from,
+    );
+    let path = dir.join(spec.file);
+    path.is_file().then_some(path)
 }
 
 /// [`mode`] for the switch's value `v`.

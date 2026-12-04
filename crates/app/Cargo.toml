@@ -30,6 +30,14 @@ serde_json = "=1.0.154"
 get_if_addrs = "=0.5.3"
 env_logger = "=0.11.11"
 log = "0.4"
+# Model download (#11), the only HTTP client in the app. HTTPS through rustls with the ring
+# provider and the OS trust store (no bundled webpki-roots). `_ring` is ureq's own switch for
+# the ring provider, which `rustls-no-provider` leaves out.
+ureq = { version = "=3.5.1", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"] }
+# Native "Load model file..." dialog (Linux goes through xdg-desktop-portal, so no GTK link).
+rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"] }
+# Model file checks and the pinned catalog.
+detect = { path = "../detect" }
 
 [dev-dependencies]
 # The scripted connection (`MockConnection`) for pipeline tests without a device.

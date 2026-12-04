@@ -98,6 +98,13 @@ pub struct Tile {
     /// Playback fell too far behind the shared clock: the reader should start again at
     /// the clock's position.
     behind: AtomicBool,
+    /// The AI-label capture's copy of the newest frame (see [`Tile::tap`]). Kept apart from
+    /// `latest`, which the renderer empties.
+    tap: Mutex<Option<(u64, Arc<Frame>)>>,
+    /// How many captures want frames now; the decoder stores into `tap` only while above 0.
+    tap_wanted: AtomicUsize,
+    /// Frames stored into `tap` so far (numbers them).
+    tap_seq: AtomicU64,
 }
 
 impl Tile {
@@ -117,6 +124,9 @@ impl Tile {
             audio: Mutex::new(None),
             has_audio: AtomicBool::new(false),
             behind: AtomicBool::new(false),
+            tap: Mutex::new(None),
+            tap_wanted: AtomicUsize::new(0),
+            tap_seq: AtomicU64::new(0),
         })
     }
     /// Make this camera heard (`Some`) or not.
@@ -187,6 +197,28 @@ impl Tile {
     pub fn decoder_done(&self) -> bool {
         self.decoders.load(Ordering::Acquire) == 0
     }
+    /// Starts handing out this tile's decoded frames to a capture (the AI labels, #11). The
+    /// frame is the decoder's own `Arc`, so nothing is copied; while no tap exists the decoder
+    /// does no extra work. Dropping the [`Tap`] ends it.
+    pub fn tap(self: &Arc<Self>) -> Tap {
+        self.tap_wanted.fetch_add(1, Ordering::AcqRel);
+        // A frame the decoder stores after an earlier tap ended is older than this tap.
+        let floor = self.tap_seq.load(Ordering::Acquire);
+        Tap {
+            tile: self.clone(),
+            floor,
+        }
+    }
+    /// The decoder's side of [`Tile::tap`]: keeps `frame` for the captures, if any want it.
+    /// Numbered and stored under the lock that [`Tap`]'s drop clears with, so a frame can't
+    /// land after the clear unless a new tap exists.
+    fn offer_tap(&self, frame: &Arc<Frame>) {
+        let mut slot = lock(&self.tap);
+        if self.tap_wanted.load(Ordering::Acquire) > 0 {
+            let seq = self.tap_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            *slot = Some((seq, frame.clone()));
+        }
+    }
     /// The newest frame not yet handed to the renderer, if any.
     pub fn take_frame(&self) -> Option<Arc<Frame>> {
         lock(&self.latest).take()
@@ -221,6 +253,37 @@ impl Tile {
     }
 }
 
+/// A running capture's view of a tile's frames; see [`Tile::tap`].
+pub struct Tap {
+    tile: Arc<Tile>,
+    /// `tap_seq` when the tap began: frames numbered at or below it are not this tap's.
+    floor: u64,
+}
+
+impl Tap {
+    /// The newest frame decoded since the tap began, with a number that grows by one per frame
+    /// stored (so a caller can tell a new frame from the one it saw).
+    pub fn latest(&self) -> Option<(u64, Arc<Frame>)> {
+        lock(&self.tile.tap)
+            .clone()
+            .filter(|(seq, _)| *seq > self.floor)
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        if self.tile.tap_wanted.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *lock(&self.tile.tap) = None; // don't keep a 4K frame alive for nothing
+        }
+    }
+}
+
+/// First preview handle of the AI labels' own sub-stream fetches (plus the channel). Main
+/// uses 0+ch, Sub 256+ch and Extern 1024+ch (see `bc` `start_video_with_handle`), and an
+/// NVR treats a second preview with a used handle as replacing the first, so this range
+/// must stay clear of those.
+pub const HEADLESS_HANDLE_BASE: u32 = 1536;
+
 #[derive(Clone)]
 pub struct LiveOpts {
     pub host: IpAddr,
@@ -229,6 +292,9 @@ pub struct LiveOpts {
     pub password: Arc<String>,
     pub channel: u8,
     pub stream: StreamKind,
+    /// An explicit preview handle, or `None` for the stream's usual one (see
+    /// [`HEADLESS_HANDLE_BASE`]).
+    pub handle: Option<u32>,
     /// Shared by everything of one signed-in session (it holds the connection).
     pub guard: Arc<LoginGuard>,
 }
@@ -781,7 +847,9 @@ fn decode_loop(
                     if let Some(pos) = pos {
                         lock(&tile.status).pos = Some(pos.div_euclid(1000));
                     }
-                    *lock(&tile.latest) = Some(Arc::new(f));
+                    let f = Arc::new(f);
+                    tile.offer_tap(&f);
+                    *lock(&tile.latest) = Some(f);
                     repaint();
                 }
             }
@@ -1174,7 +1242,7 @@ async fn stream_live(
     tile.set_encryption(cam.encryption());
     tile.set_state("starting stream…");
     let mut stream = cam
-        .start_video(o.stream, 0, false)
+        .start_video_with_handle(o.stream, o.handle, 0, false)
         .await
         .context("start stream")?;
     tile.set_state("live");
@@ -1658,6 +1726,7 @@ mod tests {
             password: Arc::new("not-a-real-password".into()),
             channel: 0,
             stream: StreamKind::Sub,
+            handle: None,
             guard,
         }
     }
@@ -1770,6 +1839,34 @@ mod tests {
         .await
         .expect("live_loop must stop after a rejection");
         assert!(tile.status().error.unwrap().contains("rejected"));
+    }
+
+    #[test]
+    fn a_new_tap_ignores_a_frame_left_by_an_earlier_one() {
+        let f = Arc::new(Frame {
+            width: 2,
+            height: 2,
+            y: vec![0; 4],
+            uv: vec![128; 2],
+            color: video::ColorSpace::Bt709,
+            full_range: false,
+            pts_us: None,
+            hw: false,
+        });
+        let tile = Tile::new(1, "test".into());
+        let first = tile.tap();
+        tile.offer_tap(&f);
+        assert_eq!(first.latest().unwrap().0, 1);
+        drop(first);
+        // The decoder checked `tap_wanted` before the drop and stored after the clear.
+        *lock(&tile.tap) = Some((tile.tap_seq.fetch_add(1, Ordering::AcqRel) + 1, f.clone()));
+        let second = tile.tap();
+        assert!(second.latest().is_none(), "stale frame is not frame 0");
+        tile.offer_tap(&f);
+        assert_eq!(second.latest().unwrap().0, 3);
+        drop(second);
+        tile.offer_tap(&f);
+        assert!(lock(&tile.tap).is_none(), "nothing stored with no tap");
     }
 
     /// Decode threads that take frames and do nothing with them.

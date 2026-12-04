@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.6.0 (unreleased)
+
+### AI labels on your computer (#11)
+- Cameras without built-in AI detection report only plain motion. nvrlink can now check
+  those motion events with a local object detector (YOLOX, run by the pure-Rust `tract`
+  runtime) and label them **Person**, **Vehicle** or **Animal**. Labelled events go
+  through the normal alerts: filters, per-camera choices, tile flash, alert list,
+  notification ("by nvrlink") and chime. Nothing found leaves the event as plain Motion.
+- Only objects that move count, so a parked car or a garden statue doesn't turn wind into
+  a Vehicle or Person alert.
+- Works for cameras on screen (frames from the tile) and off screen (a short sub-stream
+  fetch in the background, at most two at once per device).
+- **⚙ Settings → AI labels:** off until you add a model. **Download** Standard (YOLOX-S,
+  about 36 MB) or Accurate (YOLOX-M, about 101 MB) from this project's `models-v1`
+  release, nvrlink's only internet request, checked against a built-in SHA-256; or
+  **Load model file…**. Sensitivity Low / Normal / High, globally or per camera.
+- **Labels from**, per camera (⚙ Settings → Alerts): Automatic, Camera, nvrlink,
+  Camera + nvrlink, or Camera, checked by nvrlink (the camera's AI alerts only when
+  nvrlink agrees; if the detector can't answer, the alert comes through anyway).
+  Automatic uses nvrlink for cameras that report no AI (msg 199 `aitype`).
+- Repeated motion is re-checked every 10 s, at most 6 times per event.
+
+### Pan/tilt and talk
+- On NVR channels, the pan/tilt pad and the talk button appear only when the recorder
+  lists them for that channel. Recorders list PTZ once for the whole device and answer
+  the talk query the same for every channel, which put both on fixed cameras. Single
+  cameras are unchanged.
+- **⚙ Settings → Devices → Controls:** per camera, Pan/tilt and Talk can be Auto,
+  Always show or Never show. Talk set to Always show on a camera that offered no
+  two-way audio says so when pressed.
+
+### Probe
+- `nvrlink-probe abilities` lists the PTZ and two-way-audio ability entries, the preset
+  count and the talk reply per channel; the default run prints each channel's `aitype`.
+
+### Packaging
+- AUR: `xdg-desktop-portal` is an optional dependency, for the "Load model file…" dialog.
+
 ## 0.5.2 (2026-12-04)
 
 ### Sidebar

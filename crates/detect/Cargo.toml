@@ -1,0 +1,16 @@
+[package]
+name = "detect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Pure-Rust ONNX runtime (MIT OR Apache-2.0). Used by `Detector` from slice 2 on.
+tract-onnx = "=0.23.10"
+# Streaming SHA-256 for the model checksum (MIT OR Apache-2.0).
+sha2 = "=0.11.1"
+
+[dev-dependencies]
+# Decodes the PNG fixtures in tests/fixtures (already in the tree through the app crate).
+png = "=0.18.1"

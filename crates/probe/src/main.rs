@@ -4,6 +4,7 @@
 //! capabilities, then records a few seconds of video (and audio, if present) per channel.
 //! The password is prompted for (or read from NVRLINK_PASSWORD) and is never written to disk.
 
+mod abilities;
 mod clips;
 mod conns;
 mod discover;
@@ -41,6 +42,10 @@ USAGE:
     nvrlink-probe talk --host <IP> [--channels N] [--seconds 3] [--nibbles both|low|high]
                        [--via stream|buffer]            talk ability, then a tone through the
                                                         camera's speaker (one channel)
+    nvrlink-probe abilities --host <IP> [--channels all|0-6]
+                                                        PTZ and two-way-audio ability entries,
+                                                        preset counts and talk replies per
+                                                        channel (nothing moves or plays)
     nvrlink-probe discover [--seconds 5] [--show-ip]    which devices answer a LAN search
                                                         (no sign-in; addresses masked)
 
@@ -95,7 +100,7 @@ fn parse_args() -> Result<Args> {
     let mut it = std::env::args().skip(1).filter(|a| {
         !matches!(
             a.as_str(),
-            "replay" | "connections" | "shared" | "clips" | "ptz" | "talk"
+            "replay" | "connections" | "shared" | "clips" | "ptz" | "talk" | "abilities"
         )
     });
     while let Some(arg) = it.next() {
@@ -361,6 +366,9 @@ async fn main() -> Result<()> {
     if mode.as_deref() == Some("ptz") {
         return ptz::run(&a, &password()?).await;
     }
+    if mode.as_deref() == Some("abilities") {
+        return abilities::run(&a, &password()?).await;
+    }
     if mode.as_deref() == Some("talk") {
         return talk::run(&a, &password()?).await;
     }
@@ -399,6 +407,19 @@ async fn main() -> Result<()> {
                 "  channels: {}",
                 s.channel_num.map_or("?".into(), |n| n.to_string())
             );
+            // What nvrlink's "no built-in AI" rule sees per channel (msg 199 `aitype`).
+            for item in &s.items {
+                println!(
+                    "  channel {}: aitype {}  built-in AI: {}",
+                    item.chn_id,
+                    item.ai_type.map_or("-".into(), |t| t.to_string()),
+                    match item.has_builtin_ai() {
+                        Some(true) => "yes",
+                        Some(false) => "no (motion only)",
+                        None => "unknown",
+                    }
+                );
+            }
             write_text(&a.out, "support.txt", &format!("{s:#?}"))?;
             report.insert("channel_num", json!(s.channel_num));
         }

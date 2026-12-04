@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bc::bc::xml::{Support, SupportItem};
 use bc::bc_protocol::{AlarmUpdate, BcCamera};
 
 use crate::clock::{self, Day, from_xml, to_xml};
@@ -23,6 +24,18 @@ use crate::pipeline::{self, LiveOpts, Repaint};
 use crate::playback::Kind;
 use crate::settings;
 
+/// Who labelled a detection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    /// The recorder / camera (pushes and event search).
+    #[default]
+    Camera,
+    /// nvrlink's own detector.
+    Nvrlink,
+    /// The camera's label, confirmed by nvrlink's detector.
+    Both,
+}
+
 /// A kind of detection starting or ending on a channel, at device-local seconds `at`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edge {
@@ -30,6 +43,45 @@ pub struct Edge {
     pub kind: Kind,
     pub active: bool,
     pub at: i64,
+    pub origin: Origin,
+}
+
+/// Whether a channel has the recorder's own people / vehicle / animal detection, from the
+/// recorder's per-channel support list (msg 199, `aitype`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiCaps {
+    /// `aitype` says none of the built-in detections: only plain motion will ever arrive.
+    NoAi,
+    /// At least one built-in detection (partial AI counts: "Camera + nvrlink" covers the rest).
+    HasAi,
+    /// No support item or no `aitype` (older firmware, or the query failed).
+    Unknown,
+}
+
+impl From<&SupportItem> for AiCaps {
+    fn from(item: &SupportItem) -> Self {
+        match item.has_builtin_ai() {
+            Some(true) => AiCaps::HasAi,
+            Some(false) => AiCaps::NoAi,
+            None => AiCaps::Unknown,
+        }
+    }
+}
+
+/// Capabilities of `channels` from a msg 199 reply. Channels without an item are left out
+/// (look them up with [`caps_of`]).
+fn caps_from_support(s: &Support, channels: &[u8]) -> HashMap<u8, AiCaps> {
+    s.items
+        .iter()
+        .filter_map(|i| u8::try_from(i.chn_id).ok().map(|ch| (ch, i)))
+        .filter(|(ch, _)| channels.contains(ch))
+        .map(|(ch, i)| (ch, AiCaps::from(i)))
+        .collect()
+}
+
+/// A channel's capability: [`AiCaps::Unknown`] when the map has no entry.
+pub fn caps_of(caps: &HashMap<u8, AiCaps>, channel: u8) -> AiCaps {
+    caps.get(&channel).copied().unwrap_or(AiCaps::Unknown)
 }
 
 /// The kinds active on a channel in a push.
@@ -61,6 +113,7 @@ impl Tracker {
                         kind: k,
                         active: is,
                         at,
+                        origin: Origin::Camera,
                     });
                     if is {
                         self.active.insert((u.channel, k));
@@ -94,6 +147,8 @@ pub struct Alert {
     /// `None` while still going on.
     pub end: Option<i64>,
     pub seen: bool,
+    /// Who labelled it (the alert list tags nvrlink's).
+    pub origin: Origin,
 }
 
 const MAX_ALERTS: usize = 500;
@@ -179,6 +234,7 @@ impl Alerts {
             start: e.at,
             end: None,
             seen: false,
+            origin: e.origin,
         };
         self.list.insert(0, alert.clone());
         self.list.truncate(MAX_ALERTS);
@@ -252,6 +308,8 @@ pub struct AlertService {
     stop: Arc<AtomicBool>,
     /// The device's UTC offset, once known.
     offset: Arc<std::sync::atomic::AtomicI64>,
+    /// Built-in AI per channel, read once per session (empty until then).
+    ai_caps: Arc<Mutex<HashMap<u8, AiCaps>>>,
 }
 
 impl Drop for AlertService {
@@ -272,7 +330,9 @@ impl AlertService {
         let source = Arc::new(Mutex::new(Source::Connecting));
         let stop = Arc::new(AtomicBool::new(false));
         let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let ai_caps = Arc::new(Mutex::new(HashMap::new()));
         let task = Task {
+            ai_caps: ai_caps.clone(),
             offset: offset.clone(),
             opts,
             channels,
@@ -287,6 +347,7 @@ impl AlertService {
             source,
             stop,
             offset,
+            ai_caps,
         }
     }
 
@@ -302,6 +363,11 @@ impl AlertService {
             .collect()
     }
 
+    /// Which channels have the recorder's own AI (look up with [`caps_of`]).
+    pub fn ai_caps(&self) -> HashMap<u8, AiCaps> {
+        self.ai_caps.lock().unwrap().clone()
+    }
+
     pub fn source(&self) -> Source {
         *self.source.lock().unwrap()
     }
@@ -313,6 +379,7 @@ impl AlertService {
 }
 
 struct Task {
+    ai_caps: Arc<Mutex<HashMap<u8, AiCaps>>>,
     offset: Arc<std::sync::atomic::AtomicI64>,
     opts: LiveOpts,
     channels: Vec<u8>,
@@ -320,6 +387,12 @@ struct Task {
     source: Arc<Mutex<Source>>,
     stop: Arc<AtomicBool>,
     repaint: Repaint,
+}
+
+/// Whether a motion-only start on `channel` is worth asking the event search about: not on
+/// channels known to have no AI, where it could only ever answer "motion".
+fn wants_classify(tracker: &Tracker, caps: &HashMap<u8, AiCaps>, channel: u8) -> bool {
+    caps_of(caps, channel) != AiCaps::NoAi && tracker.motion_only(channel)
 }
 
 /// One entry per kind: the earliest start, and an end only if every part has ended
@@ -408,6 +481,7 @@ impl Task {
                     kind,
                     active: false,
                     at: now,
+                    origin: Origin::Camera,
                 })
                 .collect();
             if !self.send(ends) {
@@ -443,6 +517,7 @@ impl Task {
         let offset = state.offset;
         clock::adopt_display_offset(offset);
         self.offset.store(offset, Ordering::Relaxed);
+        let caps = self.read_ai_caps(&cam).await;
         let mut pushes = cam.listen_alarms().await?;
         self.set_source(Source::Push);
         let mut tracker = Tracker::default();
@@ -476,7 +551,10 @@ impl Task {
                     let mut edges = tracker.update(&wanted, now);
                     let mut extra = Vec::new();
                     for e in &edges {
-                        if e.active && e.kind == Kind::Motion && tracker.motion_only(e.channel) {
+                        if e.active
+                            && e.kind == Kind::Motion
+                            && wants_classify(&tracker, &caps, e.channel)
+                        {
                             classify.insert(e.channel, Pending::new(now, Instant::now()));
                         }
                         if e.active && e.kind != Kind::Motion {
@@ -492,7 +570,7 @@ impl Task {
                                 if ch != e.channel {
                                     return true;
                                 }
-                                extra.push(Edge { channel: ch, kind, active: false, at: now });
+                                extra.push(Edge { channel: ch, kind, active: false, at: now, origin: Origin::Camera });
                                 false
                             });
                         }
@@ -534,12 +612,12 @@ impl Task {
                             if state.open.contains(&(ch, kind)) {
                                 continue; // already known (from a push or earlier)
                             }
-                            edges.push(Edge { channel: ch, kind, active: true, at: start });
+                            edges.push(Edge { channel: ch, kind, active: true, at: start, origin: Origin::Camera });
                             // With the motion over, nothing would end it later.
                             let end = end.or((!motion_on).then_some(now));
                             match end {
                                 Some(end) => {
-                                    edges.push(Edge { channel: ch, kind, active: false, at: end })
+                                    edges.push(Edge { channel: ch, kind, active: false, at: end, origin: Origin::Camera })
                                 }
                                 None => {
                                     classified.insert((ch, kind));
@@ -554,6 +632,20 @@ impl Task {
                 }
             }
         }
+    }
+
+    /// Read each channel's built-in AI from the recorder (msg 199) and publish it for
+    /// [`AlertService::ai_caps`]. A failed query leaves every channel unknown.
+    async fn read_ai_caps(&self, cam: &BcCamera) -> HashMap<u8, AiCaps> {
+        let caps = match cam.get_support().await {
+            Ok(s) => caps_from_support(&s, &self.channels),
+            Err(e) => {
+                log::info!("alerts: support query failed ({e}); built-in AI unknown");
+                HashMap::new()
+            }
+        };
+        *self.ai_caps.lock().unwrap() = caps.clone();
+        caps
     }
 
     /// What a motion-only event on `channel` since `since` was, from the event search:
@@ -610,12 +702,14 @@ impl Task {
                             kind,
                             active: true,
                             at: start,
+                            origin: Origin::Camera,
                         });
                         edges.push(Edge {
                             channel: ch,
                             kind,
                             active: false,
                             at: end,
+                            origin: Origin::Camera,
                         });
                     }
                 }
@@ -659,6 +753,43 @@ mod tests {
         assert!(now - t0 <= Duration::from_secs(30));
     }
 
+    #[test]
+    fn built_in_ai_from_the_support_list() {
+        let item = |chn_id, ai_type| SupportItem {
+            chn_id,
+            ai_type,
+            ..Default::default()
+        };
+        // aitype 0 = no AI; 6067 = people + dog_cat; channel 2 has no aitype; 3 no item.
+        let s = Support {
+            items: vec![item(0, Some(0)), item(1, Some(6067)), item(2, None)],
+            ..Default::default()
+        };
+        let caps = caps_from_support(&s, &[0, 1, 2, 3]);
+        assert_eq!(caps_of(&caps, 0), AiCaps::NoAi);
+        assert_eq!(caps_of(&caps, 1), AiCaps::HasAi);
+        assert_eq!(caps_of(&caps, 2), AiCaps::Unknown);
+        assert_eq!(caps_of(&caps, 3), AiCaps::Unknown);
+        // Only the vehicle bit (value 4) also counts as AI; face (8) alone does not.
+        assert_eq!(AiCaps::from(&item(0, Some(4))), AiCaps::HasAi);
+        assert_eq!(AiCaps::from(&item(0, Some(8))), AiCaps::NoAi);
+        // Channels outside the signed-in set are ignored.
+        assert!(!caps_from_support(&s, &[1]).contains_key(&0));
+    }
+
+    #[test]
+    fn classify_is_skipped_on_channels_without_ai() {
+        let mut t = Tracker::default();
+        t.update(&[up(0, true, &[]), up(1, true, &[]), up(2, true, &[])], 10);
+        let caps = HashMap::from([(0, AiCaps::NoAi), (1, AiCaps::HasAi)]);
+        assert!(!wants_classify(&t, &caps, 0), "no AI: nothing to ask");
+        assert!(wants_classify(&t, &caps, 1));
+        assert!(wants_classify(&t, &caps, 2), "unknown: ask as before");
+        // A push that already names the kind needs no search either way.
+        t.update(&[up(1, true, &["people"])], 11);
+        assert!(!wants_classify(&t, &caps, 1));
+    }
+
     fn up(channel: u8, motion: bool, ai: &[&str]) -> AlarmUpdate {
         AlarmUpdate {
             channel,
@@ -689,7 +820,8 @@ mod tests {
                 channel: 0,
                 kind: Kind::Person,
                 active: false,
-                at: 20
+                at: 20,
+                origin: Origin::Camera
             }]
         );
         assert!(t.motion_only(0));
@@ -701,6 +833,7 @@ mod tests {
             kind,
             active,
             at,
+            origin: Origin::Camera,
         }
     }
 

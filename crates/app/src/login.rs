@@ -429,6 +429,7 @@ impl Session {
             password: self.password.clone(),
             channel,
             stream: self.stream,
+            handle: None,
             guard: self.guard.clone(),
         }
     }
