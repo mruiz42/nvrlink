@@ -32,7 +32,7 @@ Copy-Item "$($env:CARGO_TARGET_DIR)\release\nvrlink.exe" $dir
 foreach ($dll in "avcodec-63", "avformat-63", "avutil-61", "swscale-10", "swresample-7") {
     Copy-Item (Join-Path $ff "bin\$dll.dll") $dir
 }
-Copy-Item LICENSE, README.md, NOTICE.md, CHANGELOG.md $dir
+Copy-Item LICENSE, README.md, NOTICE.md, CHANGELOG.md, DEVELOPMENT.md $dir
 Copy-Item (Join-Path $ff "LICENSE.txt") (Join-Path $dir "FFMPEG-LICENSE.txt")
 
 $zip = Join-Path $out "$name.zip"

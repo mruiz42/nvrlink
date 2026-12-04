@@ -31,6 +31,6 @@ pkgbase = nvrlink-git
 	source = nvrlink::git+https://github.com/mruiz42/nvrlink.git
 	source = nvrlink.desktop
 	sha256sums = SKIP
-	sha256sums = 73eab597f824af658b0651c755fee8eebd1d31e6e9d3672ce4f046f364f3a9e5
+	sha256sums = e3c3478a0862c9f40af647a234b7ce443e386082b2eb5ee4fc128b09d40df8f6
 
 pkgname = nvrlink-git

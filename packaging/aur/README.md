@@ -20,7 +20,7 @@ lag behind the AUR's `pkgver`.
 2. `cd packaging/aur/nvrlink-bin`
 3. `makepkg -f` to test (`makepkg -si` to also install).
 4. `makepkg --printsrcinfo > .SRCINFO`
-5. Copy `PKGBUILD`, `.SRCINFO` and `nvrlink.desktop` into a clone of
+5. Copy `PKGBUILD`, `.SRCINFO`, `nvrlink.desktop` and `nvrlink.png` into a clone of
    `ssh://aur@aur.archlinux.org/nvrlink-bin.git`; commit and push.
 
 ## nvrlink-git

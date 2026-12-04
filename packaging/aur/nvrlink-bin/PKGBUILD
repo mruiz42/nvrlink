@@ -26,9 +26,11 @@ provides=("$_pkgname")
 conflicts=("$_pkgname")
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/$_pkgname-$pkgver-linux-x86_64.tar.gz"
-        "$_pkgname.desktop")
+        "$_pkgname.desktop"
+        "$_pkgname.png")
 sha256sums=('b58a63dd9059e61970c9e224672edcb7038874dd0e5e65ca60d51e6179fd166f'
-            '73eab597f824af658b0651c755fee8eebd1d31e6e9d3672ce4f046f364f3a9e5')
+            'e3c3478a0862c9f40af647a234b7ce443e386082b2eb5ee4fc128b09d40df8f6'
+            '1191e45ce322b932340cc2d433a397310fcf028eb3eb41712575a781645f3055')
 
 package() {
   cd "$_pkgname-$pkgver-linux-x86_64"
@@ -44,4 +46,5 @@ package() {
   install -Dm644 NOTICE.md "$pkgdir/usr/share/licenses/$pkgname/NOTICE.md"
   install -Dm644 -t "$pkgdir/usr/share/doc/$_pkgname" README.md CHANGELOG.md
   install -Dm644 "$srcdir/$_pkgname.desktop" "$pkgdir/usr/share/applications/$_pkgname.desktop"
+  install -Dm644 "$srcdir/$_pkgname.png" "$pkgdir/usr/share/pixmaps/$_pkgname.png"
 }

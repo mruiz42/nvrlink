@@ -87,6 +87,16 @@ struct Args {
     screenshot_after: f32,
 }
 
+/// Window / taskbar icon: 32×32 RGBA (see `assets/icon-32.rgba`).
+fn app_icon() -> egui::IconData {
+    const RGBA: &[u8] = include_bytes!("../assets/icon-32.rgba");
+    egui::IconData {
+        rgba: RGBA.to_vec(),
+        width: 32,
+        height: 32,
+    }
+}
+
 fn parse_channels(s: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -249,7 +259,8 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("nvrlink")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_icon(app_icon()),
         renderer: eframe::Renderer::Wgpu,
         multisampling: 0,
         depth_buffer: 0,

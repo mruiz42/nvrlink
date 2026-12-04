@@ -4,3 +4,4 @@
 /ffmpeg-dist
 *.ppm
 /docs
+probe-out/
