@@ -37,6 +37,8 @@ struct State {
 /// PTZ of one camera.
 pub struct Ptz {
     pub key: ChannelKey,
+    /// The rules it was asked with (recorder or single camera): asked again if that changes.
+    pub recorder: bool,
     tx: UnboundedSender<Cmd>,
     state: Arc<Mutex<State>>,
     /// The direction and speed being held (a move was sent, a Stop is due).
@@ -111,6 +113,7 @@ impl Ptz {
         });
         Self {
             key,
+            recorder,
             tx,
             state,
             moving: None,

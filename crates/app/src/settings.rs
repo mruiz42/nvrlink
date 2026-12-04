@@ -574,12 +574,12 @@ mod tests {
     }
 
     #[test]
-    fn controls_round_trip_and_0_6_0_settings_load() {
+    fn controls_round_trip_and_older_settings_load() {
         let mut s = Settings::default();
         s.controls.set_ptz("192.0.2.10:9000/ch1", ControlMode::Show);
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
-        // 0.6.0 wrote no `controls`.
+        // Settings saved before `controls` existed (0.5.x, early 0.6.0 builds) have none.
         let old: Settings = serde_json::from_str(r#"{"labels": {"enabled": true}}"#).unwrap();
         assert_eq!(old.controls, Controls::default());
     }

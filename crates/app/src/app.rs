@@ -840,6 +840,8 @@ impl App {
                 self.alerts.close_open(prefix, svc.now_local());
             }
             self.labeler.forget_device(prefix);
+            // What Auto found for its cameras: asked again when it's next connected.
+            self.detected.retain(|k, _| !k.starts_with(prefix));
             // Its pipelines stop now (before the connection closes under them).
             for (k, r) in &self.running {
                 if k.starts_with(prefix) {
@@ -2285,10 +2287,15 @@ impl App {
         let want = self
             .control_target()
             .filter(|(k, _)| self.settings.controls.ptz_for(k) != ControlMode::Hide);
+        // The recorder flag is in the match too: right after sign-in the channel count may
+        // not be known yet, and the camera is asked again once it is.
+        let want = want.map(|(k, o)| {
+            let recorder = self.is_recorder(&k);
+            (k, o, recorder)
+        });
         match (want, &self.ptz) {
-            (Some((k, _)), Some(p)) if p.key == k => {}
-            (Some((k, o)), _) => {
-                let recorder = self.is_recorder(&k);
+            (Some((k, _, recorder)), Some(p)) if p.key == k && p.recorder == recorder => {}
+            (Some((k, o, recorder)), _) => {
                 self.ptz = Some(crate::ptz::Ptz::start(
                     self.rt.handle(),
                     self.repaint.clone(),
@@ -2346,10 +2353,13 @@ impl App {
         let want = self
             .control_target()
             .filter(|(k, _)| self.settings.controls.talk_for(k) != ControlMode::Hide);
+        let want = want.map(|(k, o)| {
+            let recorder = self.is_recorder(&k);
+            (k, o, recorder)
+        });
         match (want, &self.talk) {
-            (Some((k, _)), Some(t)) if t.key == k => {}
-            (Some((k, o)), _) => {
-                let recorder = self.is_recorder(&k);
+            (Some((k, _, recorder)), Some(t)) if t.key == k && t.recorder == recorder => {}
+            (Some((k, o, recorder)), _) => {
                 self.talk = Some(crate::talk::Talk::start(
                     self.rt.handle(),
                     self.repaint.clone(),
