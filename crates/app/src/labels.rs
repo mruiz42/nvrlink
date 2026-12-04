@@ -529,6 +529,31 @@ mod tests {
     }
 
     #[test]
+    fn nvrlink_edges_come_out_of_the_same_on_verdict_call() {
+        // The app hands a check's evidence to the alert such an edge opens, in the same
+        // frame; that only works while the edge isn't deferred to a later call.
+        for mode in [Mode::Nvrlink, Mode::Either] {
+            let mut m = Merger::default();
+            let acts = m.on_edge(K, mode, &edge(Motion, true, 100), 100);
+            let event = acts
+                .iter()
+                .find_map(|a| match a {
+                    Action::Burst { event, .. } => Some(*event),
+                    Action::Emit(..) => None,
+                })
+                .expect("a burst");
+            let out = m.on_verdict(K, event, found(&[Person]));
+            assert!(
+                out.iter().any(|a| matches!(
+                    a,
+                    Action::Emit(_, e) if e.kind == Person && e.active && e.origin == Origin::Nvrlink
+                )),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_verdict_of_nothing_leaves_only_the_motion_edge() {
         let mut r = Rig::new();
         r.edge(Mode::Nvrlink, Motion, true, 100);

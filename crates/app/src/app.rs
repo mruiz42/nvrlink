@@ -453,6 +453,11 @@ pub struct App {
     labeler: Labeler,
     /// When the merger was last given the time.
     label_tick: Instant,
+    /// What the AI checks saw: the latest per camera and one per alert.
+    evidence: crate::evidence::EvidenceStore,
+    /// The checks judged in this frame's `process_alerts`, so the alert they open can pick
+    /// its evidence up in `apply_edge`.
+    just_judged: HashMap<ChannelKey, Arc<crate::evidence::Evidence>>,
     /// `NVRLINK_FAKE_LABELS` (test clips only).
     fake_labels: Option<FakeLabels>,
 }
@@ -632,6 +637,8 @@ impl App {
             model: ModelManager::new(),
             labeler,
             label_tick: Instant::now(),
+            evidence: Default::default(),
+            just_judged: HashMap::new(),
             fake_labels: None,
             channels: init.channels,
             running: HashMap::new(),
@@ -840,6 +847,7 @@ impl App {
                 self.alerts.close_open(prefix, svc.now_local());
             }
             self.labeler.forget_device(prefix);
+            self.evidence.forget_device(prefix);
             // What Auto found for its cameras: asked again when it's next connected.
             self.detected.retain(|k, _| !k.starts_with(prefix));
             // Its pipelines stop now (before the connection closes under them).
@@ -1464,6 +1472,11 @@ impl App {
         self.inject_fake_edge(&mut edges);
         let now = crate::clock::now_display();
         let mut actions = self.labeler.poll();
+        self.just_judged.clear();
+        for e in self.labeler.take_evidence() {
+            self.evidence.record(e.clone());
+            self.just_judged.insert(e.key.clone(), e);
+        }
         for (prefix, e) in edges {
             let key = format!("{prefix}ch{}", e.channel);
             if !self.channels.iter().any(|c| c.key == key) {
@@ -1490,6 +1503,13 @@ impl App {
         let Some(alert) = self.alerts.apply(&ch.key, &ch.name, e, s) else {
             return;
         };
+        // An alert nvrlink had a say in shows what its check saw. A camera-only alert has
+        // none, even when a check of an earlier event is still in `just_judged`.
+        if alert.origin != alerts::Origin::Camera
+            && let Some(ev) = self.just_judged.get(key)
+        {
+            self.evidence.attach(alert.id, ev.clone());
+        }
         if s.highlight {
             self.flash.insert(
                 alert.key.clone(),

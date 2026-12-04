@@ -38,7 +38,7 @@ use detect::{
 use video::{Frame, HwMode};
 
 use crate::alerts::Edge;
-use crate::evidence::{PICTURE_MAX_W, Picture, picture_of};
+use crate::evidence::{Evidence, PICTURE_MAX_W, Picture, picture_of};
 use crate::labels::{Action, Merger, Verdict};
 use crate::layout::ChannelKey;
 use crate::pipeline::{self, HEADLESS_HANDLE_BASE, LiveOpts, Repaint, Source, Tile};
@@ -553,6 +553,10 @@ pub struct Labeler {
     /// Failed verdicts that need no epoch: no worker, nothing to capture, or a burst
     /// cancelled when the worker stopped. Handed to the merger by the next [`Labeler::poll`].
     failed: Vec<(ChannelKey, u64, &'static str)>,
+    /// What judged checks saw, for the UI to take with [`Labeler::take_evidence`].
+    evidence: Vec<Arc<Evidence>>,
+    /// Write every check to the log (`nvrlink::checks`).
+    log_checks: bool,
 }
 
 impl Labeler {
@@ -573,11 +577,18 @@ impl Labeler {
             fetches: HashMap::new(),
             headless: HashMap::new(),
             failed: Vec::new(),
+            evidence: Vec::new(),
+            log_checks: true,
         }
     }
 
     pub fn state(&self) -> &RunState {
         &self.state
+    }
+
+    /// Takes the evidence of the checks judged since the last call (oldest first).
+    pub fn take_evidence(&mut self) -> Vec<Arc<Evidence>> {
+        std::mem::take(&mut self.evidence)
     }
 
     /// The model is loaded and judging: cameras may use nvrlink's labels.
@@ -705,6 +716,20 @@ impl Labeler {
                     }
                     self.inflight.remove(&key);
                     let verdict = self.judged(&key, event, &result, ms, via);
+                    self.log_check(&key, event, &result, ms, via);
+                    if let Ok((report, picture)) = result {
+                        self.evidence.push(Arc::new(Evidence {
+                            key: key.clone(),
+                            event: Some(event),
+                            test: false,
+                            at: Instant::now(),
+                            wall: crate::clock::now_display(),
+                            via,
+                            total_ms: ms,
+                            report,
+                            picture: picture.map(Arc::new),
+                        }));
+                    }
                     out.extend(self.merger.on_verdict(&key, event, verdict));
                 }
             }
@@ -722,6 +747,38 @@ impl Labeler {
             w.shared.close();
         }
         self.state = RunState::Failed(why);
+    }
+
+    /// Writes the check to the log (target `nvrlink::checks`, at info) when that is on.
+    fn log_check(
+        &self,
+        key: &str,
+        event: u64,
+        result: &Result<(CheckReport, Option<Picture>), String>,
+        ms: u32,
+        via: &str,
+    ) {
+        if !self.log_checks {
+            return;
+        }
+        const TARGET: &str = "nvrlink::checks";
+        match result {
+            Ok((report, _)) => {
+                let header = detect::report::LogHeader {
+                    camera: key,
+                    event: Some(event),
+                    test: false,
+                    via,
+                    total_ms: ms,
+                };
+                for line in detect::report::log_lines(&header, report) {
+                    log::info!(target: TARGET, "{line}");
+                }
+            }
+            Err(why) => {
+                log::info!(target: TARGET, "check cam={key} event={event} failed: {why} ({via})");
+            }
+        }
     }
 
     /// Logs a result, folds its time into the average and turns it into the merger's verdict.
