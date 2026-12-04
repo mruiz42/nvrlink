@@ -18,8 +18,11 @@ use crate::alerts::{self, AlertService, Alerts};
 use crate::creds;
 use crate::fake;
 use crate::groups;
+use crate::labeler::{self, Burst, FrameSource, Labeler};
+use crate::labels::Action as LabelAction;
 use crate::layout::{Arrangement, ChannelKey, PRESETS, Pin, Preset, pick_stream};
 use crate::login::{self, ConnectOpts, LoginEvent, LoginForm, Remembered, Session};
+use crate::model::ModelManager;
 use crate::notify::Notifier;
 use crate::pipeline::{self, LiveOpts, Repaint, ReplayOpts, Source, Tile, TileStatus};
 use crate::playback::{self, Playback};
@@ -440,6 +443,22 @@ pub struct App {
     /// `NVRLINK_FAKE_DEVICES`: fake devices for screenshots; nothing is saved or
     /// connected.
     fake: Option<fake::Mode>,
+    // --- AI labels (#11) ---
+    /// nvrlink's own labels for cameras without (or with unwanted) built-in AI.
+    labeler: Labeler,
+    /// The model files in the store, for the labeler and the Settings page.
+    models: ModelManager,
+    /// When the merger was last given the time.
+    label_tick: Instant,
+    /// `NVRLINK_FAKE_LABELS` (test clips only).
+    fake_labels: Option<FakeLabels>,
+}
+
+/// `NVRLINK_FAKE_LABELS`: the first test clip counts as a camera with no built-in AI, the
+/// second as one with AI, and a motion start is injected for the first.
+struct FakeLabels {
+    /// When to inject the motion (once).
+    inject_at: Option<Instant>,
 }
 
 /// Incoming stream bandwidth, measured once a second from the pipelines' byte counters.
@@ -579,6 +598,7 @@ fn bitrate(bps: f64) -> String {
 impl App {
     pub fn new(init: Init) -> Self {
         let next_id = init.channels.len() as u64;
+        let labeler = Labeler::new(init.rt.handle().clone(), init.repaint.clone());
         let mut app = Self {
             login: init.login,
             remembered: None,
@@ -597,6 +617,10 @@ impl App {
             start_playback: init.start_playback,
             bandwidth: Bandwidth::default(),
             fake: init.fake,
+            labeler,
+            models: ModelManager::new(),
+            label_tick: Instant::now(),
+            fake_labels: None,
             channels: init.channels,
             running: HashMap::new(),
             heard: None,
@@ -689,7 +713,9 @@ impl App {
         }
         if let Some(mode) = app.fake {
             app.install_fake_devices(mode);
+            app.install_fake_labels();
         }
+        app.start_model_check();
         if crate::discover::fake_enabled() && app.login.is_none() {
             app.open_add_device(None, None);
             app.login_offered.clear();
@@ -800,6 +826,7 @@ impl App {
             if let Some(svc) = d.alert_service.take() {
                 self.alerts.close_open(prefix, svc.now_local());
             }
+            self.labeler.forget_device(prefix);
             // Its pipelines stop now (before the connection closes under them).
             for (k, r) in &self.running {
                 if k.starts_with(prefix) {
@@ -1328,11 +1355,13 @@ impl App {
         for d in &mut self.devices {
             if let Some(svc) = d.alert_service.take() {
                 self.alerts.close_open(&d.prefix, svc.now_local());
+                self.labeler.forget_device(&d.prefix);
             }
         }
     }
 
-    /// New alert edges: update the list, then flash, notify and chime as set up.
+    /// New alert edges: pass them through the label merger (which may hold, drop or add
+    /// nvrlink's own labels), then update the list, flash, notify and chime as set up.
     fn process_alerts(&mut self) {
         let mut edges = Vec::new();
         for d in &self.devices {
@@ -1340,32 +1369,54 @@ impl App {
                 edges.extend(svc.drain().into_iter().map(|e| (d.prefix.clone(), e)));
             }
         }
+        self.inject_fake_edge(&mut edges);
+        let now = crate::clock::now_display();
+        let mut actions = self.labeler.poll();
         for (prefix, e) in edges {
             let key = format!("{prefix}ch{}", e.channel);
-            let Some(ch) = self.channels.iter().find(|c| c.key == key) else {
+            if !self.channels.iter().any(|c| c.key == key) {
                 continue;
-            };
-            let s = &self.settings.alerts;
-            let Some(alert) = self.alerts.apply(&ch.key, &ch.name, &e, s) else {
-                continue;
-            };
-            if s.highlight {
-                self.flash.insert(
-                    alert.key.clone(),
-                    (alert.kind, Instant::now() + Duration::from_secs(10)),
-                );
             }
-            if s.notify {
-                self.notifier.notify(
-                    format!("{} · {}", alert.kind.label(), alert.camera),
-                    format!("Detected at {}", crate::clock::hms(alert.start)),
-                );
-            }
-            if s.sound {
-                self.notifier.chime(s.volume);
-            }
+            let mode = self.label_mode(&prefix, &key, e.channel);
+            actions.extend(self.labeler.on_edge(&key, mode, &e, now));
         }
+        if self.label_tick.elapsed() >= Duration::from_millis(500) {
+            self.label_tick = Instant::now();
+            actions.extend(self.labeler.tick(now));
+        }
+        self.apply_label_actions(actions);
         self.flash.retain(|_, (_, until)| Instant::now() < *until);
+    }
+
+    /// An alert edge that came through the merger: update the list, then flash, notify and
+    /// chime as set up.
+    fn apply_edge(&mut self, key: &str, e: &alerts::Edge) {
+        let Some(ch) = self.channels.iter().find(|c| c.key == key) else {
+            return;
+        };
+        let s = &self.settings.alerts;
+        let Some(alert) = self.alerts.apply(&ch.key, &ch.name, e, s) else {
+            return;
+        };
+        if s.highlight {
+            self.flash.insert(
+                alert.key.clone(),
+                (alert.kind, Instant::now() + Duration::from_secs(10)),
+            );
+        }
+        if s.notify {
+            let at = crate::clock::hms(alert.start);
+            let body = match alert.origin {
+                alerts::Origin::Camera => format!("Detected at {at}"),
+                alerts::Origin::Nvrlink => format!("Detected by nvrlink at {at}"),
+                alerts::Origin::Both => format!("Detected at {at}, checked by nvrlink"),
+            };
+            self.notifier
+                .notify(format!("{} · {}", alert.kind.label(), alert.camera), body);
+        }
+        if s.sound {
+            self.notifier.chime(s.volume);
+        }
     }
 
     /// Alert sources that aren't live pushes ("polling", "connecting…"), per device.
@@ -1456,6 +1507,9 @@ impl App {
                         FontId::proportional(11.5),
                         Color32::from_gray(150),
                     );
+                    if a.origin != alerts::Origin::Camera {
+                        nvrlink_tag(ui, rect, a.origin);
+                    }
                     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                         open = Some(a.clone());
                     }
@@ -1474,6 +1528,7 @@ impl App {
     }
 
     fn stop_all(&mut self) {
+        self.labeler.cancel_all();
         for r in self.running.values() {
             r.tile.stop();
         }
@@ -3599,6 +3654,179 @@ impl App {
     }
 }
 
+// --- AI labels (#11): nvrlink's own labels --------------------------------------------------
+
+/// The small "nvrlink" tag on an alert row labelled (or confirmed) by the detector.
+fn nvrlink_tag(ui: &mut egui::Ui, row: Rect, origin: alerts::Origin) {
+    let font = FontId::proportional(10.5);
+    let galley = ui
+        .painter()
+        .layout_no_wrap("nvrlink".to_owned(), font, ACCENT);
+    let size = galley.size() + vec2(10.0, 3.0);
+    let rect = Rect::from_min_size(pos2(row.right() - size.x - 6.0, row.top() + 4.0), size);
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.18));
+    p.galley(rect.min + vec2(5.0, 1.5), galley, ACCENT);
+    let tip = if origin == alerts::Origin::Both {
+        "The camera's label, confirmed by nvrlink's detector"
+    } else {
+        "Labelled by nvrlink's detector"
+    };
+    ui.interact(
+        rect,
+        ui.make_persistent_id(("nvrlink-tag", rect.min.y as i32)),
+        Sense::hover(),
+    )
+    .on_hover_text(tip);
+}
+
+impl App {
+    /// Starts the check of the stored model files (on a thread).
+    fn start_model_check(&mut self) {
+        if let Err(e) = self.models.start_check() {
+            log::warn!("model check not started: {e}");
+        }
+    }
+
+    /// `NVRLINK_FAKE_LABELS` (with fake devices): the first clip is a camera without
+    /// built-in AI, the second one with, labels are on, and a motion start follows 3 s in.
+    fn install_fake_labels(&mut self) {
+        if !fake::labels_requested() {
+            return;
+        }
+        self.fake_labels = Some(FakeLabels {
+            inject_at: Some(Instant::now() + Duration::from_secs(3)),
+        });
+        self.settings.labels.enabled = true;
+        // Nothing real happens in a screenshot run: no desktop notification, no chime.
+        self.settings.alerts.notify = false;
+        self.settings.alerts.sound = false;
+        // The first clip is the one that gets the alert (fake devices mute it otherwise).
+        self.settings
+            .alerts
+            .set_camera(&fake::no_ai_key(self.channels.len()), true);
+    }
+
+    /// The fake motion start of `NVRLINK_FAKE_LABELS`, once.
+    fn inject_fake_edge(&mut self, edges: &mut Vec<(String, alerts::Edge)>) {
+        let Some(f) = &mut self.fake_labels else {
+            return;
+        };
+        if f.inject_at.is_none_or(|t| Instant::now() < t) {
+            return;
+        }
+        f.inject_at = None;
+        let key = fake::no_ai_key(self.channels.len());
+        let Some((prefix, _)) = key.rsplit_once('/') else {
+            return;
+        };
+        log::info!("fake labels: motion on {key}");
+        edges.push((
+            format!("{prefix}/"),
+            alerts::Edge {
+                channel: 0,
+                kind: playback::Kind::Motion,
+                active: true,
+                at: crate::clock::now_display(),
+                origin: alerts::Origin::Camera,
+            },
+        ));
+    }
+
+    /// Per frame: collect finished model jobs and make the detector thread match the
+    /// settings (labels on, alerts on, a verified model file).
+    fn sync_labels(&mut self, ctx: &egui::Context) {
+        self.models.poll();
+        if self.models.busy() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let want = (self.settings.labels.enabled && self.settings.alerts.enabled)
+            .then(|| {
+                let spec = detect::find(&self.settings.labels.model).unwrap_or(&detect::MODELS[0]);
+                let path = self.models.ready_path(spec).or_else(|| {
+                    self.fake_labels
+                        .as_ref()
+                        .and_then(|_| fake::model_path(spec))
+                })?;
+                Some((spec, path))
+            })
+            .flatten();
+        self.labeler.sync_model(want);
+        // Re-checks come from the merger's clock: wake up once a second while it may matter.
+        if self.labeler.ready() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Whether the camera has the recorder's own AI.
+    fn ai_caps(&self, prefix: &str, key: &str, channel: u8) -> alerts::AiCaps {
+        if self.fake_labels.is_some() {
+            return if key == fake::no_ai_key(self.channels.len()) {
+                alerts::AiCaps::NoAi
+            } else {
+                alerts::AiCaps::HasAi
+            };
+        }
+        self.devices
+            .iter()
+            .find(|d| d.prefix == prefix)
+            .and_then(|d| d.alert_service.as_ref())
+            .map_or(alerts::AiCaps::Unknown, |svc| {
+                alerts::caps_of(&svc.ai_caps(), channel)
+            })
+    }
+
+    /// Where a camera's labels come from for an event starting now.
+    fn label_mode(&self, prefix: &str, key: &str, channel: u8) -> crate::settings::Mode {
+        let caps = self.ai_caps(prefix, key, channel);
+        self.settings
+            .labels
+            .effective_source(key, caps, self.labeler.ready())
+    }
+
+    /// Carries out what the merger decided: alert edges go to the list, bursts start
+    /// capturing.
+    fn apply_label_actions(&mut self, actions: Vec<LabelAction>) {
+        for action in actions {
+            match action {
+                LabelAction::Emit(key, e) => self.apply_edge(&key, &e),
+                LabelAction::Burst { key, event, .. } => {
+                    let burst = self.burst_for(key, event);
+                    self.labeler.start(burst);
+                }
+            }
+        }
+    }
+
+    /// Where to take a burst's frames: the camera's own running tile (live, any stream, also
+    /// while hidden for a few seconds), else a headless sub-stream fetch for a live camera.
+    fn burst_for(&self, key: ChannelKey, event: u64) -> Burst {
+        let tile = ["#hd", "#sd", ""]
+            .iter()
+            .filter_map(|tag| self.running.get(&format!("{key}{tag}")))
+            .map(|r| &r.tile)
+            .find(|t| !t.stopped());
+        let source = match (tile, self.channels.iter().find(|c| c.key == key)) {
+            (Some(t), _) => Some(FrameSource::Tile(t.clone())),
+            (
+                None,
+                Some(Channel {
+                    source: Source::Live(o),
+                    ..
+                }),
+            ) => Some(FrameSource::Headless(labeler::headless_opts(o))),
+            _ => None,
+        };
+        let params = labeler::params_for(self.settings.labels.sensitivity_for(&key));
+        Burst {
+            key,
+            event,
+            source,
+            params,
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -3693,6 +3921,7 @@ impl eframe::App for App {
         let mut actions = Vec::new();
         self.take_names();
         self.sync_alert_service();
+        self.sync_labels(&ctx);
         self.process_alerts();
         if !self.flash.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));

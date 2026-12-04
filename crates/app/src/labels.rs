@@ -22,9 +22,6 @@
 //! - While motion goes on and nvrlink has found nothing, another burst is asked for every
 //!   [`RECHECK_EVERY`] seconds, up to [`MAX_BURSTS`] per event.
 
-// Wired in slice 9 (Labeler / App::process_alerts); only the tests use it until then.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use crate::alerts::{Edge, Origin};

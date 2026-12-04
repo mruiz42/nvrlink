@@ -926,6 +926,7 @@ mod tests {
             password: Arc::new(String::new()),
             channel: 0,
             stream: bc::bc_protocol::StreamKind::Sub,
+            handle: None,
             guard,
         };
         let (tx, rx) = mpsc::channel(QUEUED_BLOCKS);

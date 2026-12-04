@@ -98,6 +98,13 @@ pub struct Tile {
     /// Playback fell too far behind the shared clock: the reader should start again at
     /// the clock's position.
     behind: AtomicBool,
+    /// The AI-label capture's copy of the newest frame (see [`Tile::tap`]). Kept apart from
+    /// `latest`, which the renderer empties.
+    tap: Mutex<Option<(u64, Arc<Frame>)>>,
+    /// How many captures want frames now; the decoder stores into `tap` only while above 0.
+    tap_wanted: AtomicUsize,
+    /// Frames stored into `tap` so far (numbers them).
+    tap_seq: AtomicU64,
 }
 
 impl Tile {
@@ -117,6 +124,9 @@ impl Tile {
             audio: Mutex::new(None),
             has_audio: AtomicBool::new(false),
             behind: AtomicBool::new(false),
+            tap: Mutex::new(None),
+            tap_wanted: AtomicUsize::new(0),
+            tap_seq: AtomicU64::new(0),
         })
     }
     /// Make this camera heard (`Some`) or not.
@@ -187,6 +197,13 @@ impl Tile {
     pub fn decoder_done(&self) -> bool {
         self.decoders.load(Ordering::Acquire) == 0
     }
+    /// Starts handing out this tile's decoded frames to a capture (the AI labels, #11). The
+    /// frame is the decoder's own `Arc`, so nothing is copied; while no tap exists the decoder
+    /// does no extra work. Dropping the [`Tap`] ends it.
+    pub fn tap(self: &Arc<Self>) -> Tap {
+        self.tap_wanted.fetch_add(1, Ordering::AcqRel);
+        Tap(self.clone())
+    }
     /// The newest frame not yet handed to the renderer, if any.
     pub fn take_frame(&self) -> Option<Arc<Frame>> {
         lock(&self.latest).take()
@@ -221,6 +238,31 @@ impl Tile {
     }
 }
 
+/// A running capture's view of a tile's frames; see [`Tile::tap`].
+pub struct Tap(Arc<Tile>);
+
+impl Tap {
+    /// The newest frame decoded since the tap began, with a number that grows by one per frame
+    /// stored (so a caller can tell a new frame from the one it saw).
+    pub fn latest(&self) -> Option<(u64, Arc<Frame>)> {
+        lock(&self.0.tap).clone()
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        if self.0.tap_wanted.fetch_sub(1, Ordering::AcqRel) == 1 {
+            *lock(&self.0.tap) = None; // don't keep a 4K frame alive for nothing
+        }
+    }
+}
+
+/// First preview handle of the AI labels' own sub-stream fetches (plus the channel). Main
+/// uses 0+ch, Sub 256+ch and Extern 1024+ch (see `bc` `start_video_with_handle`), and an
+/// NVR treats a second preview with a used handle as replacing the first, so this range
+/// must stay clear of those.
+pub const HEADLESS_HANDLE_BASE: u32 = 1536;
+
 #[derive(Clone)]
 pub struct LiveOpts {
     pub host: IpAddr,
@@ -229,6 +271,9 @@ pub struct LiveOpts {
     pub password: Arc<String>,
     pub channel: u8,
     pub stream: StreamKind,
+    /// An explicit preview handle, or `None` for the stream's usual one (see
+    /// [`HEADLESS_HANDLE_BASE`]).
+    pub handle: Option<u32>,
     /// Shared by everything of one signed-in session (it holds the connection).
     pub guard: Arc<LoginGuard>,
 }
@@ -781,7 +826,12 @@ fn decode_loop(
                     if let Some(pos) = pos {
                         lock(&tile.status).pos = Some(pos.div_euclid(1000));
                     }
-                    *lock(&tile.latest) = Some(Arc::new(f));
+                    let f = Arc::new(f);
+                    if tile.tap_wanted.load(Ordering::Acquire) > 0 {
+                        let seq = tile.tap_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        *lock(&tile.tap) = Some((seq, f.clone()));
+                    }
+                    *lock(&tile.latest) = Some(f);
                     repaint();
                 }
             }
@@ -1174,7 +1224,7 @@ async fn stream_live(
     tile.set_encryption(cam.encryption());
     tile.set_state("starting stream…");
     let mut stream = cam
-        .start_video(o.stream, 0, false)
+        .start_video_with_handle(o.stream, o.handle, 0, false)
         .await
         .context("start stream")?;
     tile.set_state("live");
@@ -1658,6 +1708,7 @@ mod tests {
             password: Arc::new("not-a-real-password".into()),
             channel: 0,
             stream: StreamKind::Sub,
+            handle: None,
             guard,
         }
     }

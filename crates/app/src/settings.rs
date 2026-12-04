@@ -26,8 +26,6 @@ pub struct Settings {
 /// How strict the detector is about what counts as found. Maps to score, motion and box-size
 /// limits in the detector.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-// Wired in slice 9/10 (labeler and Settings UI).
-#[allow(dead_code)]
 pub enum Sensitivity {
     Low,
     #[default]
@@ -37,8 +35,6 @@ pub enum Sensitivity {
 
 /// Where the labels for a camera's alerts come from (the choice in Settings, per camera).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-// Wired in slice 9/10 (labeler and Settings UI).
-#[allow(dead_code)]
 pub enum LabelSource {
     /// nvrlink for cameras without built-in AI, the camera's own otherwise. Stored as no entry.
     #[default]
@@ -54,8 +50,6 @@ pub enum LabelSource {
 /// What actually decides an event's labels once the camera's AI and the model are known.
 /// Never "automatic".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// Wired in slice 9 (App::process_alerts).
-#[allow(dead_code)]
 pub enum Mode {
     Camera,
     Nvrlink,
@@ -66,8 +60,6 @@ pub enum Mode {
 /// nvrlink's own labels: the model, the sensitivity and the per-camera choices.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-// Wired in slice 9/10 (labeler and Settings UI).
-#[allow(dead_code)]
 pub struct Labels {
     /// Run the detector. Off until the user turns it on (it needs a model download).
     pub enabled: bool,
@@ -144,8 +136,6 @@ impl Labels {
 /// - Automatic picks nvrlink only where the camera is known to have no AI.
 /// - Either and Both mean nothing on a camera without AI (there are no camera labels to
 ///   add to or check), so they act as nvrlink there.
-// Wired in slice 9 (App::process_alerts).
-#[allow(dead_code)]
 pub fn effective_source(
     setting: LabelSource,
     caps: crate::alerts::AiCaps,

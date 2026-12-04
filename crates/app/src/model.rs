@@ -34,7 +34,6 @@ const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Where the models are stored: `~/Library/Application Support/nvrlink/models` (macOS),
 /// `%LOCALAPPDATA%\nvrlink\models` (Windows; local rather than roaming because of the size),
 /// `$XDG_DATA_HOME/nvrlink/models` or `~/.local/share/nvrlink/models` (elsewhere).
-#[allow(dead_code)] // wired in slice 9/10
 pub fn store_dir() -> Option<PathBuf> {
     store_dir_from(|k| {
         std::env::var_os(k)
@@ -144,7 +143,6 @@ impl Progress {
 
 /// What the Settings page shows for one model size.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // wired in slice 9/10
 pub enum ModelState {
     /// No file in the store.
     NotDownloaded,
@@ -421,7 +419,6 @@ pub enum LoadStatus {
 ///
 /// [`poll`]: ModelManager::poll
 /// [`busy`]: ModelManager::busy
-#[allow(dead_code)] // wired in slice 9/10
 pub struct ModelManager {
     /// The store directory, or why there isn't one.
     dir: Result<PathBuf, String>,
