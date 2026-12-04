@@ -80,6 +80,39 @@ impl fmt::Display for DetectError {
 
 impl std::error::Error for DetectError {}
 
+/// Runs `engine` on the part `region` (`[x0, y0, x1, y1]`, pixels) of `image`, at the image's
+/// native resolution, and returns the boxes in whole-image pixels.
+///
+/// The crop is letterboxed to the model's input like any picture, so a region smaller than
+/// the input is enlarged: a distant person 20 px tall in a 4K frame becomes a big one.
+/// [`Detection::scale`] stays the crop's own letterbox scale.
+///
+/// # Errors
+/// [`DetectError::BadImage`] for an empty region, one outside the image or inconsistent
+/// buffers, plus whatever the engine reports.
+pub fn detect_region(
+    engine: &dyn Engine,
+    image: &Image,
+    region: [u32; 4],
+) -> Result<Vec<Detection>, DetectError> {
+    let (rgb, width, height) = image.crop_rgb(region)?;
+    let mut found = engine.detect(&Image::Rgb {
+        width,
+        height,
+        data: &rgb,
+    })?;
+    let (dx, dy) = (region[0] as f32, region[1] as f32);
+    for d in &mut found {
+        d.bbox = [
+            d.bbox[0] + dx,
+            d.bbox[1] + dy,
+            d.bbox[2] + dx,
+            d.bbox[3] + dy,
+        ];
+    }
+    Ok(found)
+}
+
 /// Lowest score [`Detector::detect`] returns. It is the loosest sensitivity's threshold, so
 /// every [`Params`] preset can filter the result further but none needs a lower cut.
 pub const MIN_SCORE: f32 = 0.30;
@@ -160,5 +193,54 @@ impl Detector {
             image.width(),
             image.height(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Reports one box at (1, 2)..(3, 4) of whatever picture it is given, and remembers the
+    /// size of that picture.
+    struct Spy(Mutex<Vec<(u32, u32)>>);
+
+    impl Engine for Spy {
+        fn input(&self) -> u32 {
+            640
+        }
+
+        fn detect(&self, image: &Image) -> Result<Vec<Detection>, DetectError> {
+            self.0.lock().unwrap().push((image.width(), image.height()));
+            Ok(vec![Detection {
+                label: Label::Person,
+                class: 0,
+                score: 0.9,
+                bbox: [1.0, 2.0, 3.0, 4.0],
+                scale: 1.0,
+            }])
+        }
+    }
+
+    #[test]
+    fn region_detections_are_mapped_back_to_the_whole_image() {
+        let data = vec![0u8; 10 * 8 * 3];
+        let img = Image::Rgb {
+            width: 10,
+            height: 8,
+            data: &data,
+        };
+        let spy = Spy(Mutex::new(Vec::new()));
+        let found = detect_region(&spy, &img, [4, 3, 9, 7]).unwrap();
+        assert_eq!(
+            *spy.0.lock().unwrap(),
+            [(5, 4)],
+            "the engine saw the crop only"
+        );
+        assert_eq!(found[0].bbox, [5.0, 5.0, 7.0, 7.0]);
+        assert!(matches!(
+            detect_region(&spy, &img, [4, 3, 11, 7]),
+            Err(DetectError::BadImage(_))
+        ));
     }
 }

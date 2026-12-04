@@ -422,3 +422,44 @@ fn large_main_stream_frames_map_boxes_back_to_frame_pixels() {
         }
     });
 }
+
+#[test]
+fn a_crop_finds_a_distant_person_the_whole_frame_pass_loses() {
+    // The car park pasted at native scale into the middle of a 2560x1440 grey canvas (the
+    // person is then about 80 px tall, as in a wide main-stream view). One 640 pass sees the
+    // frame at a quarter of that size; a 320 px crop at the person's place sees it at 2x.
+    let tile = Fixture::load("carpark.png");
+    let (cw, ch) = (2560usize, 1440usize);
+    let (ox, oy) = (1000usize, 500usize);
+    let mut rgb = vec![114u8; cw * ch * 3];
+    for y in 0..tile.height as usize {
+        let src = y * tile.width as usize * 3;
+        let dst = ((oy + y) * cw + ox) * 3;
+        rgb[dst..dst + tile.width as usize * 3]
+            .copy_from_slice(&tile.rgb[src..src + tile.width as usize * 3]);
+    }
+    let canvas = Fixture {
+        width: cw as u32,
+        height: ch as u32,
+        rgb,
+    };
+    // The person stood at x 230..256, y 35..115 of the tile; crop 320x320 around it.
+    let (px, py) = (ox + 243, oy + 75);
+    let region = [
+        (px - 160) as u32,
+        (py - 160) as u32,
+        (px + 160) as u32,
+        (py + 160) as u32,
+    ];
+    for_each_model(|name, d| {
+        let found = detect::detect_region(d, &canvas.image(), region).unwrap();
+        expect(name, "canvas crop", &found, Label::Person, 0.50);
+        let p = found.iter().find(|d| d.label == Label::Person).unwrap();
+        let (cx, cy) = ((p.bbox[0] + p.bbox[2]) / 2.0, (p.bbox[1] + p.bbox[3]) / 2.0);
+        assert!(
+            (px as f32 - 40.0..px as f32 + 40.0).contains(&cx)
+                && (py as f32 - 40.0..py as f32 + 40.0).contains(&cy),
+            "{name}: person centre ({cx}, {cy}), wanted near ({px}, {py})"
+        );
+    });
+}

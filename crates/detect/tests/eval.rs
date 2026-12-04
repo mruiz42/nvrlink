@@ -76,6 +76,12 @@ fn check(d: &Detector, scene: &Scene, picks: &[usize], cfg: &CheckConfig) -> Out
         })
         .collect();
     let report = run(d, &frames, cfg, &|| None).expect("the check runs");
+    if std::env::var("NVRLINK_EVAL_DUMP").is_ok_and(|v| v == scene.name) {
+        println!("--- {} ({} frames) ---", scene.name, frames.len());
+        for b in &report.boxes {
+            println!("{b:?}");
+        }
+    }
     Outcome {
         found: report.found.iter().map(|(l, _)| *l).collect(),
         ms: report.frames.iter().map(|f| f.ms).sum(),
@@ -189,11 +195,21 @@ fn before_and_after_table() {
         println!("\n{}", score::table(spec.label, &rows));
         let (before, after): (Tally, Tally) = score::totals(&rows);
         assert!(
-            after.errors() <= before.errors(),
-            "{}: after ({} mistakes) is worse than before ({})",
+            after.errors() < before.errors(),
+            "{}: after ({} mistakes) is not better than before ({})",
             spec.label,
             after.errors(),
             before.errors()
+        );
+        // The crops' reason to exist: a distant person in a main-stream frame.
+        let hd = rows
+            .iter()
+            .find(|r| r.scene == "far_person_hd")
+            .expect("the scene is in the list");
+        assert!(
+            hd.after.found.contains(&Label::Person) && !hd.before.found.contains(&Label::Person),
+            "{}: far_person_hd should be found by after only",
+            spec.label
         );
     }
 }

@@ -12,10 +12,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Instant;
 
-use crate::motion::global_change;
+use crate::motion::{Grid, RegionParams, global_change, regions};
 use crate::moving::{Luma, box_changed, box_diff};
+use crate::post::iou;
 use crate::track::{Obs, TrackParams, associate};
-use crate::{DetectError, Detection, Detector, Image, Label};
+use crate::{DetectError, Detection, Detector, Image, Label, detect_region};
 
 /// What a check needs from a detector; a trait so tests run without a model file.
 pub trait Engine: Send + Sync {
@@ -66,11 +67,15 @@ pub enum Movement {
 /// Local luma change, above the picture-wide change, that lets a one-frame box count.
 pub const SOLO_CHANGE: f32 = 5.0;
 
-/// Region crops at native resolution (used from the crop slice on).
+/// Extra detector passes on crops around small moving regions, at the frame's native
+/// resolution (see [`run`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Crops {
     pub enabled: bool,
+    /// Crops per frame, at most.
     pub max_per_frame: usize,
+    /// Only regions shorter than this fraction of the frame height get a crop; bigger things
+    /// the whole-frame pass sees anyway.
     pub max_region: f32,
 }
 
@@ -123,8 +128,8 @@ impl CheckConfig {
         }
     }
 
-    /// The defaults for new installs: per-class rules (see [`class_rules`]) and boxes tracked
-    /// across frames instead of the luma test.
+    /// The defaults for new installs: per-class rules (see [`class_rules`]), boxes tracked
+    /// across frames instead of the luma test, and crops around small moving regions.
     pub fn preset(p: Preset) -> Self {
         let track = match p {
             Preset::Low => TrackParams::LOW,
@@ -134,6 +139,11 @@ impl CheckConfig {
         Self {
             rules: class_rules(p),
             movement: Movement::Track(track),
+            crops: Crops {
+                enabled: true,
+                max_per_frame: 2,
+                max_region: 0.25,
+            },
             ..Self::v060(p)
         }
     }
@@ -257,11 +267,25 @@ impl From<DetectError> for CheckError {
     }
 }
 
+/// One detection of a frame: from the whole-frame pass or from a crop.
+struct Found {
+    det: Detection,
+    from_crop: bool,
+}
+
+/// A box with the verdict so far, plus its frame-pixel position (the report keeps only the
+/// normalised one; the movement tests need exact pixels).
+struct Entry {
+    ev: BoxEvidence,
+    px: [f32; 4],
+}
+
 /// Runs the detector over `frames` and judges every box against `cfg`.
 ///
-/// After each frame from the second on, all frames so far are judged together (a frame is
-/// compared with its next neighbour, or the previous one for the last), and the check stops
-/// at once if something qualifies and `cfg.early_stop` is set.
+/// After each frame (from the second, or the third with [`Movement::Track`]) all frames so
+/// far are judged together, and the check stops at once if something qualifies and
+/// `cfg.early_stop` is set. With `cfg.crops` enabled each frame also gets a few extra passes
+/// on crops around its moving regions (see [`plan_crops`]).
 ///
 /// `interrupt` is polled before every detector pass; a `Some` ends the check.
 ///
@@ -277,21 +301,47 @@ pub fn run(
     if frames.len() < 2 {
         return Err(CheckError::TooFewFrames);
     }
+    let poll = || interrupt().map_or(Ok(()), |why| Err(CheckError::Interrupted(why)));
     let mut lumas: Vec<Luma> = Vec::with_capacity(frames.len());
-    let mut dets: Vec<Vec<Detection>> = Vec::with_capacity(frames.len());
+    let mut grids: Vec<Option<Grid>> = vec![None; frames.len()];
+    let mut dets: Vec<Vec<Found>> = Vec::with_capacity(frames.len());
     let mut infos: Vec<FrameInfo> = Vec::with_capacity(frames.len());
     for (i, frame) in frames.iter().enumerate() {
-        if let Some(why) = interrupt() {
-            return Err(CheckError::Interrupted(why));
-        }
+        poll()?;
         let began = Instant::now();
-        dets.push(engine.detect(&frame.image)?);
+        let mut list: Vec<Found> = engine
+            .detect(&frame.image)?
+            .into_iter()
+            .map(|det| Found {
+                det,
+                from_crop: false,
+            })
+            .collect();
+        let mut crops = 0u8;
+        if cfg.crops.enabled {
+            for crop in plan_crops(frames, i, &mut grids, &list, cfg)? {
+                poll()?;
+                let (fw, fh) = (frame.image.width(), frame.image.height());
+                let found = detect_region(engine, &frame.image, crop.rect)?;
+                list.extend(
+                    found
+                        .into_iter()
+                        .filter(|d| at_region(d.bbox, &crop, fw, fh))
+                        .map(|det| Found {
+                            det,
+                            from_crop: true,
+                        }),
+                );
+                crops += 1;
+            }
+        }
+        dets.push(list);
         infos.push(FrameInfo {
             t_ms: frame.t_ms,
             width: frame.image.width(),
             height: frame.image.height(),
             ms: began.elapsed().as_millis().min(u128::from(u32::MAX)) as u32,
-            crops: 0,
+            crops,
         });
         lumas.push(frame.image.luma()?);
         let last = i + 1 == frames.len();
@@ -321,69 +371,247 @@ fn min_frames(cfg: &CheckConfig) -> usize {
     }
 }
 
+/// Smallest crop side worth running (frames shorter than this use their full height): the
+/// detector rescales a crop to its 640 input, so a much smaller one only blurs.
+const MIN_CROP: u32 = 320;
+/// Crop side as a multiple of the moving region's height: enough context for the detector.
+const CROP_CONTEXT: f32 = 3.0;
+/// Share of a moving region that a qualifying box must cover for the region to count as
+/// already explained.
+const COVERED: f32 = 0.5;
+
+/// The luma grid of frame `i`, made on first use.
+fn grid_of<'g>(
+    frames: &[CheckFrame],
+    i: usize,
+    grids: &'g mut [Option<Grid>],
+) -> Result<&'g Grid, DetectError> {
+    if grids[i].is_none() {
+        let p = RegionParams::DEFAULT;
+        grids[i] = Some(Grid::of(&frames[i].image.luma()?, p.cols, p.rows));
+    }
+    Ok(grids[i].as_ref().expect("filled above"))
+}
+
+/// One extra detector pass: the crop and the moving region it was cut for.
+struct Crop {
+    /// `[x0, y0, x1, y1]` in frame pixels.
+    rect: [u32; 4],
+    /// The moving region, same units. Only objects at the region count: the rest of the
+    /// crop is context the whole-frame pass already judged, and a differently framed crop
+    /// per frame gives it different boxes, which the tracker would read as movement.
+    region: [f32; 4],
+}
+
+/// The crops for frame `i`: small moving regions that no qualifying box of the whole-frame
+/// pass explains, at most `crops.max_per_frame`.
+///
+/// Regions come from differencing the frame with its neighbour (the picture-wide change
+/// removed, see [`crate::motion::regions`]). A crop is a square of three times the region's
+/// height (at least [`MIN_CROP`], at most the frame's height), centred on it and kept inside
+/// the frame, taken from the frame at its native resolution: an object 20 px tall in a sub
+/// stream, or 80 px in a main stream, becomes a big one for the detector.
+fn plan_crops(
+    frames: &[CheckFrame],
+    i: usize,
+    grids: &mut [Option<Grid>],
+    found: &[Found],
+    cfg: &CheckConfig,
+) -> Result<Vec<Crop>, DetectError> {
+    let j = if i + 1 < frames.len() { i + 1 } else { i - 1 };
+    let (a, b) = (i.min(j), i.max(j));
+    grid_of(frames, a, grids)?;
+    grid_of(frames, b, grids)?;
+    let pair = [
+        grids[a].clone().expect("filled above"),
+        grids[b].clone().expect("filled above"),
+    ];
+    let (fw, fh) = (frames[i].image.width(), frames[i].image.height());
+    let explained: Vec<[f32; 4]> = found
+        .iter()
+        .filter(|f| qualifies(&f.det, fh, cfg))
+        .map(|f| norm(f.det.bbox, fw, fh))
+        .collect();
+    let mut out = Vec::new();
+    for r in regions(&pair, &RegionParams::DEFAULT) {
+        if out.len() >= cfg.crops.max_per_frame {
+            break;
+        }
+        let area = (r[2] - r[0]) * (r[3] - r[1]);
+        let covered = explained.iter().any(|e| {
+            let w = (r[2].min(e[2]) - r[0].max(e[0])).max(0.0);
+            let h = (r[3].min(e[3]) - r[1].max(e[1])).max(0.0);
+            w * h >= COVERED * area
+        });
+        if r[3] - r[1] >= cfg.crops.max_region || covered {
+            continue;
+        }
+        out.push(Crop {
+            rect: crop_around(r, fw, fh),
+            region: [
+                r[0] * fw as f32,
+                r[1] * fh as f32,
+                r[2] * fw as f32,
+                r[3] * fh as f32,
+            ],
+        });
+    }
+    Ok(out)
+}
+
+/// Share of the region's size added on every side when asking whether a box is at the region.
+const REGION_PAD: f32 = 0.25;
+
+/// Whether a crop detection belongs to the crop's moving region: it overlaps the region
+/// (padded by [`REGION_PAD`]) and isn't a fragment cut by the crop's edge.
+fn at_region(bbox: [f32; 4], crop: &Crop, fw: u32, fh: u32) -> bool {
+    let r = crop.region;
+    let (px, py) = ((r[2] - r[0]) * REGION_PAD, (r[3] - r[1]) * REGION_PAD);
+    let overlaps =
+        bbox[0] < r[2] + px && bbox[2] > r[0] - px && bbox[1] < r[3] + py && bbox[3] > r[1] - py;
+    overlaps && !cut_by_crop(bbox, crop.rect, fw, fh)
+}
+
+/// Pixels a box may stay away from a crop edge and still count as touching it.
+const EDGE_SLACK: f32 = 2.0;
+
+/// Whether a crop cut `bbox` (frame pixels): it touches a crop edge that isn't the frame's
+/// own edge. Such a box is a fragment, e.g. half a parked car; its edge moves with the crop,
+/// so a static object would look like a moving one. It is dropped, not reported.
+fn cut_by_crop(bbox: [f32; 4], rect: [u32; 4], fw: u32, fh: u32) -> bool {
+    let edge = |near: f32, crop: u32, frame: u32, lo: bool| {
+        if lo {
+            crop > 0 && near - crop as f32 <= EDGE_SLACK
+        } else {
+            crop < frame && crop as f32 - near <= EDGE_SLACK
+        }
+    };
+    edge(bbox[0], rect[0], fw, true)
+        || edge(bbox[1], rect[1], fh, true)
+        || edge(bbox[2], rect[2], fw, false)
+        || edge(bbox[3], rect[3], fh, false)
+}
+
+/// The square crop around normalised region `r` in a `fw` x `fh` frame.
+fn crop_around(r: [f32; 4], fw: u32, fh: u32) -> [u32; 4] {
+    let region_h = (r[3] - r[1]) * fh as f32;
+    let side = ((CROP_CONTEXT * region_h).round() as u32)
+        .clamp(MIN_CROP.min(fh), fh)
+        .min(fw);
+    let centre = |lo: f32, hi: f32, len: u32, side: u32| {
+        let c = ((lo + hi) * 0.5 * len as f32).round() as i64;
+        (c - i64::from(side) / 2).clamp(0, i64::from(len - side)) as u32
+    };
+    let x0 = centre(r[0], r[2], fw, side);
+    let y0 = centre(r[1], r[3], fh, side);
+    [x0, y0, x0 + side, y0 + side]
+}
+
+fn norm(b: [f32; 4], w: u32, h: u32) -> [f32; 4] {
+    [
+        b[0] / w as f32,
+        b[1] / h as f32,
+        b[2] / w as f32,
+        b[3] / h as f32,
+    ]
+}
+
+/// Whether `d` passes the class rules (enabled, score, size), movement aside.
+fn qualifies(d: &Detection, frame_h: u32, cfg: &CheckConfig) -> bool {
+    pre_reason(d, frame_h, cfg) == Reason::Kept
+}
+
+/// The verdict on a box before any movement test: why the class rules drop it, else `Kept`.
+fn pre_reason(d: &Detection, frame_h: u32, cfg: &CheckConfig) -> Reason {
+    let rule = &cfg.rules[d.label as usize];
+    if !rule.enabled {
+        Reason::KindOff
+    } else if d.score < rule.score {
+        Reason::LowScore
+    } else if (d.bbox[3] - d.bbox[1]) / (frame_h as f32) < rule.min_size {
+        Reason::TooSmall
+    } else {
+        Reason::Kept
+    }
+}
+
 /// Judges every box of the frames seen so far.
 fn judge(
     lumas: &[Luma],
-    dets: &[Vec<Detection>],
+    dets: &[Vec<Found>],
     infos: &[FrameInfo],
     cfg: &CheckConfig,
 ) -> (Vec<(Label, f32)>, Vec<BoxEvidence>) {
-    let mut boxes = evidence(dets, infos, cfg);
+    let mut all = entries(dets, infos, cfg);
     match cfg.movement {
-        Movement::Luma { change } => judge_luma(lumas, &mut boxes, dets, change),
-        Movement::Track(p) => judge_track(lumas, &mut boxes, dets, infos, &p),
+        Movement::Luma { change } => judge_luma(lumas, &mut all, change),
+        Movement::Track(p) => judge_track(lumas, &mut all, infos, &p),
     }
-    (best_scores(&boxes), boxes)
+    (best_scores(&all), all.into_iter().map(|e| e.ev).collect())
 }
 
-/// One [`BoxEvidence`] per detection, in frame order. Boxes that fail the class rules get
-/// their reason; the rest are [`Reason::Kept`] for now and the movement test may demote them.
-fn evidence(dets: &[Vec<Detection>], infos: &[FrameInfo], cfg: &CheckConfig) -> Vec<BoxEvidence> {
-    let mut boxes = Vec::new();
+/// IoU above which two boxes of one label in one frame are the same object (the detector's
+/// own NMS threshold, applied again across the whole-frame pass and the crops).
+const DUPLICATE_IOU: f32 = 0.45;
+
+/// One [`Entry`] per detection, in frame order. Boxes that fail the class rules get their
+/// reason; of the rest, a lower-scoring twin of another is a [`Reason::Duplicate`]; the others
+/// are [`Reason::Kept`] for now and the movement test may demote them.
+fn entries(dets: &[Vec<Found>], infos: &[FrameInfo], cfg: &CheckConfig) -> Vec<Entry> {
+    let mut out = Vec::new();
     for (i, found) in dets.iter().enumerate() {
-        let (w, h) = (infos[i].width as f32, infos[i].height as f32);
-        for d in found {
-            let rule = &cfg.rules[d.label as usize];
-            let reason = if !rule.enabled {
-                Reason::KindOff
-            } else if d.score < rule.score {
-                Reason::LowScore
-            } else if (d.bbox[3] - d.bbox[1]) / h < rule.min_size {
-                Reason::TooSmall
-            } else {
-                Reason::Kept
-            };
-            boxes.push(BoxEvidence {
+        let (w, h) = (infos[i].width, infos[i].height);
+        let first = out.len();
+        out.extend(found.iter().map(|f| Entry {
+            ev: BoxEvidence {
                 frame: i,
-                label: d.label,
-                class: d.class,
-                score: d.score,
-                bbox: [d.bbox[0] / w, d.bbox[1] / h, d.bbox[2] / w, d.bbox[3] / h],
-                from_crop: false,
+                label: f.det.label,
+                class: f.det.class,
+                score: f.det.score,
+                bbox: norm(f.det.bbox, w, h),
+                from_crop: f.from_crop,
                 track: None,
                 moved: None,
-                reason,
-            });
+                reason: pre_reason(&f.det, h, cfg),
+            },
+            px: f.det.bbox,
+        }));
+        mark_duplicates(&mut out[first..]);
+    }
+    out
+}
+
+/// Marks the lower-scoring box of every same-label pair that overlaps by more than
+/// [`DUPLICATE_IOU`], among the boxes still `Kept`. Higher scores are placed first, so a
+/// chain of overlaps keeps its best box.
+fn mark_duplicates(frame: &mut [Entry]) {
+    let mut order: Vec<usize> = (0..frame.len())
+        .filter(|&k| frame[k].ev.reason == Reason::Kept)
+        .collect();
+    order.sort_by(|&a, &b| frame[b].ev.score.total_cmp(&frame[a].ev.score));
+    let mut placed: Vec<usize> = Vec::new();
+    for k in order {
+        let twin = placed.iter().any(|&p| {
+            frame[p].ev.label == frame[k].ev.label
+                && iou(&frame[p].px, &frame[k].px) > DUPLICATE_IOU
+        });
+        if twin {
+            frame[k].ev.reason = Reason::Duplicate;
+        } else {
+            placed.push(k);
         }
     }
-    boxes
 }
 
 /// 0.6.0's test: a box moves if its pixels changed against the next frame (the previous one
 /// for the last frame; a lone frame has no neighbour and keeps its boxes).
-fn judge_luma(lumas: &[Luma], boxes: &mut [BoxEvidence], dets: &[Vec<Detection>], change: f32) {
-    let mut at = 0;
-    for (i, found) in dets.iter().enumerate() {
-        let other = neighbour(lumas, i);
-        for (k, d) in found.iter().enumerate() {
-            let b = &mut boxes[at + k];
-            if b.reason == Reason::Kept
-                && !other.is_none_or(|(o, _)| box_changed(&lumas[i], o, d.bbox, change))
-            {
-                b.reason = Reason::NotMoving;
-            }
+fn judge_luma(lumas: &[Luma], entries: &mut [Entry], change: f32) {
+    for e in entries.iter_mut().filter(|e| e.ev.reason == Reason::Kept) {
+        let f = e.ev.frame;
+        let other = neighbour(lumas, f);
+        if !other.is_none_or(|(o, _)| box_changed(&lumas[f], o, e.px, change)) {
+            e.ev.reason = Reason::NotMoving;
         }
-        at += found.len();
     }
 }
 
@@ -399,50 +627,35 @@ fn neighbour<'a, 'l>(lumas: &'a [Luma<'l>], i: usize) -> Option<(&'a Luma<'l>, u
 }
 
 /// The tracker's test: see [`Movement::Track`].
-fn judge_track(
-    lumas: &[Luma],
-    boxes: &mut [BoxEvidence],
-    dets: &[Vec<Detection>],
-    infos: &[FrameInfo],
-    p: &TrackParams,
-) {
-    // Qualifying boxes per frame, as tracker observations, and where each sits in `boxes`.
-    let mut starts = Vec::with_capacity(dets.len());
-    let mut at = 0;
-    for found in dets {
-        starts.push(at);
-        at += found.len();
-    }
-    let mut obs: Vec<Vec<Obs>> = vec![Vec::new(); dets.len()];
-    let mut index: Vec<Vec<usize>> = vec![Vec::new(); dets.len()];
-    for (f, found) in dets.iter().enumerate() {
-        for k in 0..found.len() {
-            let b = &boxes[starts[f] + k];
-            if b.reason == Reason::Kept {
-                obs[f].push(Obs {
-                    label: b.label,
-                    score: b.score,
-                    bbox: b.bbox,
-                });
-                index[f].push(starts[f] + k);
-            }
+fn judge_track(lumas: &[Luma], entries: &mut [Entry], infos: &[FrameInfo], p: &TrackParams) {
+    // Boxes still in the running, per frame, as tracker observations; `index` maps an
+    // observation back to its entry.
+    let mut obs: Vec<Vec<Obs>> = vec![Vec::new(); infos.len()];
+    let mut index: Vec<Vec<usize>> = vec![Vec::new(); infos.len()];
+    for (n, e) in entries.iter().enumerate() {
+        if e.ev.reason == Reason::Kept {
+            obs[e.ev.frame].push(Obs {
+                label: e.ev.label,
+                score: e.ev.score,
+                bbox: e.ev.bbox,
+            });
+            index[e.ev.frame].push(n);
         }
     }
     let aspect = infos[0].width as f32 / infos[0].height as f32;
     let views: Vec<&[Obs]> = obs.iter().map(Vec::as_slice).collect();
     // The picture-wide change per frame, worked out only for frames that need it.
-    let mut global: Vec<Option<Option<f32>>> = vec![None; dets.len()];
+    let mut global: Vec<Option<Option<f32>>> = vec![None; infos.len()];
     for track in associate(&views, aspect, p) {
         let moving = track.is_moving(p);
         for &(f, k) in &track.members {
-            let b = &mut boxes[index[f][k]];
-            b.track = Some(track.id);
-            b.moved = Some(track.shift);
-            let keep = moving
-                || (track.members.len() == 1
-                    && solo_moved(lumas, &dets[f][index[f][k] - starts[f]], f, &mut global));
+            let e = &mut entries[index[f][k]];
+            e.ev.track = Some(track.id);
+            e.ev.moved = Some(track.shift);
+            let keep =
+                moving || (track.members.len() == 1 && solo_moved(lumas, e.px, f, &mut global));
             if !keep {
-                b.reason = Reason::NotMoving;
+                e.ev.reason = Reason::NotMoving;
             }
         }
     }
@@ -453,7 +666,7 @@ fn judge_track(
 /// True when it can't tell (different frame sizes).
 fn solo_moved(
     lumas: &[Luma],
-    d: &Detection,
+    px: [f32; 4],
     frame: usize,
     global: &mut [Option<Option<f32>>],
 ) -> bool {
@@ -461,18 +674,18 @@ fn solo_moved(
         return true;
     };
     let wide = *global[frame].get_or_insert_with(|| global_change(&lumas[frame], &lumas[j]));
-    match (box_diff(&lumas[frame], other, d.bbox), wide) {
+    match (box_diff(&lumas[frame], other, px), wide) {
         (Some(inside), Some(wide)) => inside - wide >= SOLO_CHANGE,
         _ => true,
     }
 }
 
 /// Best score per kept label, sorted by label.
-fn best_scores(boxes: &[BoxEvidence]) -> Vec<(Label, f32)> {
+fn best_scores(entries: &[Entry]) -> Vec<(Label, f32)> {
     let mut best: BTreeMap<Label, f32> = BTreeMap::new();
-    for b in boxes.iter().filter(|b| b.reason == Reason::Kept) {
-        let e = best.entry(b.label).or_insert(0.0);
-        *e = e.max(b.score);
+    for e in entries.iter().filter(|e| e.ev.reason == Reason::Kept) {
+        let slot = best.entry(e.ev.label).or_insert(0.0);
+        *slot = slot.max(e.ev.score);
     }
     best.into_iter().collect()
 }
@@ -916,5 +1129,237 @@ mod tests {
         assert_eq!(r.found, vec![(Label::Person, 0.9)]);
         let vehicle = r.boxes.iter().find(|b| b.label == Label::Vehicle).unwrap();
         assert_eq!(vehicle.reason, Reason::NotMoving);
+    }
+
+    // --- crops -------------------------------------------------------------------------
+
+    const FW: usize = 640;
+    const FH: usize = 360;
+
+    /// `n` flat 640x360 RGB pictures with a 20x20 bright block per entry of `blocks`
+    /// (top-left of frame 0), each moving 10 px right per frame.
+    fn big_pics(n: usize, blocks: &[(usize, usize)]) -> Vec<Vec<u8>> {
+        (0..n)
+            .map(|k| {
+                let mut p = vec![50u8; FW * FH * 3];
+                for &(bx, by) in blocks {
+                    for y in by..by + 20 {
+                        let start = (y * FW + bx + 10 * k) * 3;
+                        p[start..start + 60].fill(200);
+                    }
+                }
+                p
+            })
+            .collect()
+    }
+
+    fn big_frames(p: &[Vec<u8>]) -> Vec<CheckFrame<'_>> {
+        p.iter()
+            .enumerate()
+            .map(|(i, d)| CheckFrame {
+                image: Image::Rgb {
+                    width: FW as u32,
+                    height: FH as u32,
+                    data: d,
+                },
+                t_ms: i as i64 * 500,
+            })
+            .collect()
+    }
+
+    /// Sees `full` in whole frames and `crop` (in crop coordinates) in 320x320 crops, and
+    /// counts both kinds of call.
+    struct CropFake {
+        full: Vec<Detection>,
+        crop: Vec<Detection>,
+        calls: Mutex<(usize, usize)>,
+    }
+
+    impl CropFake {
+        fn new(full: Vec<Detection>, crop: Vec<Detection>) -> Self {
+            Self {
+                full,
+                crop,
+                calls: Mutex::new((0, 0)),
+            }
+        }
+    }
+
+    impl Engine for CropFake {
+        fn input(&self) -> u32 {
+            640
+        }
+        fn detect(&self, image: &Image) -> Result<Vec<Detection>, DetectError> {
+            let mut c = self.calls.lock().unwrap();
+            if image.width() == FW as u32 {
+                c.0 += 1;
+                Ok(self.full.clone())
+            } else {
+                assert_eq!((image.width(), image.height()), (320, 320), "crop size");
+                c.1 += 1;
+                Ok(self.crop.clone())
+            }
+        }
+    }
+
+    /// A person 20 px tall that only a crop sees, at x 145..165 of the crop.
+    fn crop_person() -> Vec<Detection> {
+        vec![det(Label::Person, 0.8, [145.0, 150.0, 165.0, 170.0])]
+    }
+
+    #[test]
+    fn a_crop_finds_what_the_whole_frame_pass_missed() {
+        let p = big_pics(4, &[(300, 150)]);
+        let fake = CropFake::new(vec![], crop_person());
+        let r = run(&fake, &big_frames(&p), &tracked(), &never).unwrap();
+        assert_eq!(r.found, vec![(Label::Person, 0.8)], "{r:?}");
+        assert!(
+            r.boxes
+                .iter()
+                .all(|b| b.from_crop && b.reason == Reason::Kept)
+        );
+        assert!(r.frames.iter().all(|f| f.crops == 1));
+        assert_eq!(
+            *fake.calls.lock().unwrap(),
+            (r.frames.len(), r.frames.len())
+        );
+        // Mapped back to the whole frame: the block moved, so did the crop's origin.
+        let x = |i: usize| r.boxes[i].bbox[0] * FW as f32;
+        assert_eq!((x(0), x(1)), (300.0, 310.0));
+
+        let mut off = tracked();
+        off.crops.enabled = false;
+        let fake = CropFake::new(vec![], crop_person());
+        let r = run(&fake, &big_frames(&p), &off, &never).unwrap();
+        assert!(r.found.is_empty());
+        assert_eq!(fake.calls.lock().unwrap().1, 0, "no crop passes when off");
+    }
+
+    #[test]
+    fn a_region_a_qualifying_box_explains_gets_no_crop() {
+        let p = big_pics(3, &[(300, 150)]);
+        // A vehicle box around the moving block.
+        let full = vec![det(Label::Vehicle, 0.9, [280.0, 140.0, 360.0, 190.0])];
+        let fake = CropFake::new(full, crop_person());
+        let r = run(&fake, &big_frames(&p), &tracked(), &never).unwrap();
+        assert_eq!(fake.calls.lock().unwrap().1, 0);
+        assert!(r.frames.iter().all(|f| f.crops == 0));
+        // A box that fails the rules (too small) explains nothing.
+        let tiny = vec![det(Label::Vehicle, 0.9, [300.0, 150.0, 330.0, 155.0])];
+        let fake = CropFake::new(tiny, crop_person());
+        run(&fake, &big_frames(&p), &tracked(), &never).unwrap();
+        assert!(fake.calls.lock().unwrap().1 > 0);
+    }
+
+    #[test]
+    fn big_regions_and_the_per_frame_cap_limit_the_crops() {
+        // Three moving blocks: only two crops per frame.
+        let p = big_pics(3, &[(40, 40), (300, 150), (500, 300)]);
+        let fake = CropFake::new(vec![], vec![]);
+        let r = run(&fake, &big_frames(&p), &tracked(), &never).unwrap();
+        assert!(r.frames.iter().all(|f| f.crops == 2), "{:?}", r.frames);
+        // A region taller than max_region (0.25 of 360 = 90 px) is left to the whole pass.
+        let mut tall = big_pics(3, &[]);
+        for (k, pic) in tall.iter_mut().enumerate() {
+            for y in 100..220 {
+                let start = (y * FW + 100 + 10 * k) * 3;
+                pic[start..start + 300].fill(220);
+            }
+        }
+        let fake = CropFake::new(vec![], vec![]);
+        run(&fake, &big_frames(&tall), &tracked(), &never).unwrap();
+        assert_eq!(fake.calls.lock().unwrap().1, 0);
+    }
+
+    #[test]
+    fn the_lower_scoring_twin_across_pass_and_crop_is_a_duplicate() {
+        let found = |score, bbox, from_crop| Found {
+            det: det(Label::Person, score, bbox),
+            from_crop,
+        };
+        // The whole pass sees the left part of a person at 0.7, the crop all of it at 0.8,
+        // and a different person elsewhere.
+        let dets = vec![vec![
+            found(0.7, [300.0, 150.0, 312.0, 170.0], false),
+            found(0.8, [300.0, 150.0, 320.0, 170.0], true),
+            found(0.9, [400.0, 100.0, 420.0, 130.0], false),
+        ]];
+        let info = FrameInfo {
+            t_ms: 0,
+            width: 640,
+            height: 360,
+            ms: 0,
+            crops: 1,
+        };
+        let e = entries(&dets, &[info], &tracked());
+        let reasons: Vec<Reason> = e.iter().map(|x| x.ev.reason).collect();
+        assert_eq!(reasons, [Reason::Duplicate, Reason::Kept, Reason::Kept]);
+        assert!(e[1].ev.from_crop && !e[0].ev.from_crop);
+    }
+
+    #[test]
+    fn boxes_cut_by_a_crop_edge_are_fragments_except_at_the_frame_edge() {
+        let rect = [100, 0, 420, 320];
+        // Touching the crop's right edge (inside the frame): cut.
+        assert!(cut_by_crop([300.0, 100.0, 419.0, 200.0], rect, 640, 360));
+        assert!(cut_by_crop([101.0, 100.0, 200.0, 200.0], rect, 640, 360));
+        // Touching the crop's bottom edge, which is above the frame's bottom: cut.
+        assert!(cut_by_crop([200.0, 250.0, 300.0, 319.0], rect, 640, 360));
+        // Clear of every edge: fine. The crop's top edge is the frame's top: fine.
+        assert!(!cut_by_crop([200.0, 0.0, 300.0, 200.0], rect, 640, 360));
+        assert!(!cut_by_crop([200.0, 50.0, 300.0, 200.0], rect, 640, 360));
+        // A crop that reaches the frame's right edge doesn't cut there.
+        assert!(!cut_by_crop(
+            [500.0, 50.0, 640.0, 200.0],
+            [320, 0, 640, 320],
+            640,
+            360
+        ));
+    }
+
+    #[test]
+    fn only_boxes_at_the_moving_region_count() {
+        let crop = Crop {
+            rect: [100, 0, 420, 320],
+            region: [200.0, 100.0, 220.0, 120.0],
+        };
+        // On the region, and just inside its padding (5 px): counts.
+        assert!(at_region([205.0, 105.0, 215.0, 115.0], &crop, 640, 360));
+        assert!(at_region([224.0, 105.0, 260.0, 115.0], &crop, 640, 360));
+        // A parked car elsewhere in the crop: not the moving thing.
+        assert!(!at_region([300.0, 150.0, 400.0, 250.0], &crop, 640, 360));
+        // On the region but cut by the crop's edge: a fragment.
+        let edge = Crop {
+            region: [405.0, 100.0, 425.0, 120.0],
+            ..crop
+        };
+        assert!(!at_region([400.0, 100.0, 419.0, 120.0], &edge, 640, 360));
+    }
+
+    #[test]
+    fn crops_are_centred_clamped_and_never_smaller_than_the_floor() {
+        // 640x360: a 20 px region gives the 320 floor; corners clamp inside the frame.
+        assert_eq!(
+            crop_around([0.0, 0.0, 0.03, 0.05], 640, 360),
+            [0, 0, 320, 320]
+        );
+        assert_eq!(
+            crop_around([0.95, 0.95, 1.0, 1.0], 640, 360),
+            [320, 40, 640, 360]
+        );
+        assert_eq!(
+            crop_around([0.45, 0.4, 0.5, 0.45], 640, 360),
+            [144, 0, 464, 320]
+        );
+        // 3 x the region's height once that exceeds the floor (a 0.2 region on 1440 p).
+        assert_eq!(
+            crop_around([0.4, 0.4, 0.5, 0.6], 2560, 1440),
+            [720, 288, 1584, 1152]
+        );
+        // A frame shorter than the floor uses its own height.
+        assert_eq!(
+            crop_around([0.5, 0.5, 0.6, 0.6], 200, 100),
+            [60, 0, 160, 100]
+        );
     }
 }
