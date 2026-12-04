@@ -4,8 +4,9 @@
 //! ends). Holding a direction sends one move; letting go sends Stop.
 //!
 //! The pad shows only when the camera says it can pan and tilt (the `control_rw` PTZ
-//! ability for its channel) or already has presets: an NVR answers the preset query for
-//! its fixed cameras too, and a dead pad would take the arrow keys away from paging.
+//! ability for its channel) or, on a single camera, already has presets. An NVR answers
+//! the preset query for its fixed cameras too, and a dead pad would take the arrow keys
+//! away from paging, so on a recorder only an ability entry naming the channel counts.
 
 use std::sync::{Arc, Mutex};
 
@@ -46,12 +47,14 @@ pub struct Ptz {
 
 impl Ptz {
     /// Ask the camera behind `opts` whether it pans and tilts, and keep a queue open for its
-    /// commands.
+    /// commands. `recorder`: the device is an NVR (several channels), so a channel-less
+    /// ability entry or a preset list alone doesn't make the camera a pan/tilt one.
     pub fn start(
         rt: &tokio::runtime::Handle,
         repaint: Repaint,
         key: ChannelKey,
         opts: LiveOpts,
+        recorder: bool,
     ) -> Self {
         let (tx, mut rx) = unbounded_channel::<Cmd>();
         let state: Arc<Mutex<State>> = Arc::default();
@@ -61,7 +64,7 @@ impl Ptz {
             match camera(&mut cam, &opts).await {
                 Ok(c) => {
                     let ability = match c.get_abilityinfo().await {
-                        Ok(info) => pans_and_tilts(&info, opts.channel),
+                        Ok(info) => pans_and_tilts(&info, opts.channel, recorder),
                         Err(e) => {
                             log::debug!("ptz ability on {}: {e}", opts.channel);
                             false
@@ -75,7 +78,7 @@ impl Ptz {
                         }
                     };
                     let mut s = st.lock().unwrap();
-                    s.available = Some(ability || !list.is_empty());
+                    s.available = Some(ability || (!recorder && !list.is_empty()));
                     s.presets = list;
                 }
                 Err(e) => {
@@ -117,7 +120,12 @@ impl Ptz {
 
     /// The camera pans and tilts (false while still asking).
     pub fn available(&self) -> bool {
-        self.state.lock().unwrap().available == Some(true)
+        self.detected() == Some(true)
+    }
+
+    /// What the camera said: None while still asking.
+    pub fn detected(&self) -> Option<bool> {
+        self.state.lock().unwrap().available
     }
 
     pub fn presets(&self) -> Vec<(u8, String)> {
@@ -207,11 +215,12 @@ async fn save_preset(c: &BcCamera, name: String, st: &Mutex<State>) -> Result<()
 }
 
 /// Whether the ability info lets this login pan and tilt `channel`: the PTZ entry for
-/// that channel (or one without a channel, as single cameras send) lists `control_rw`.
-fn pans_and_tilts(info: &bc::bc::xml::AbilityInfo, channel: u8) -> bool {
+/// that channel lists `control_rw`. A single camera may send its entry without a channel;
+/// on a `recorder` such an entry says nothing about this channel, so it doesn't count.
+fn pans_and_tilts(info: &bc::bc::xml::AbilityInfo, channel: u8, recorder: bool) -> bool {
     info.ptz.as_ref().is_some_and(|t| {
         t.sub_module.iter().any(|m| {
-            m.channel_id.is_none_or(|c| c == channel)
+            (m.channel_id == Some(channel) || (!recorder && m.channel_id.is_none()))
                 && m.ability_value.split(',').any(|a| a.trim() == "control_rw")
         })
     })
@@ -283,12 +292,31 @@ mod tests {
     fn pan_tilt_needs_control_rw_on_this_channel() {
         assert!(pans_and_tilts(
             &info(&[(Some(0), "control_rw, preset_rw")]),
-            0
+            0,
+            false
         ));
-        assert!(pans_and_tilts(&info(&[(None, "control_rw")]), 3));
+        assert!(pans_and_tilts(&info(&[(None, "control_rw")]), 3, false));
         // Another channel's PTZ, read-only control, or no PTZ entry: no pad.
-        assert!(!pans_and_tilts(&info(&[(Some(2), "control_rw")]), 0));
-        assert!(!pans_and_tilts(&info(&[(Some(0), "control_ro")]), 0));
-        assert!(!pans_and_tilts(&bc::bc::xml::AbilityInfo::default(), 0));
+        assert!(!pans_and_tilts(&info(&[(Some(2), "control_rw")]), 0, false));
+        assert!(!pans_and_tilts(&info(&[(Some(0), "control_ro")]), 0, false));
+        assert!(!pans_and_tilts(
+            &bc::bc::xml::AbilityInfo::default(),
+            0,
+            false
+        ));
+    }
+
+    #[test]
+    fn a_recorder_channel_needs_its_own_control_rw() {
+        // A channel-less entry is a single camera's; on an NVR it would make every fixed
+        // channel look like a pan/tilt one.
+        assert!(!pans_and_tilts(&info(&[(None, "control_rw")]), 3, true));
+        assert!(!pans_and_tilts(&info(&[(Some(1), "control_rw")]), 3, true));
+        assert!(!pans_and_tilts(&info(&[(Some(3), "preset_rw")]), 3, true));
+        assert!(pans_and_tilts(
+            &info(&[(Some(1), "control_rw"), (Some(3), "control_rw")]),
+            3,
+            true
+        ));
     }
 }

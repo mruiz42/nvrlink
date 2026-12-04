@@ -10,7 +10,9 @@ use crate::app::ERROR_TEXT;
 use crate::layout::Pin;
 use crate::model::{LoadStatus, ModelState};
 use crate::playback::Kind;
-use crate::settings::{LabelSource, Labels, Mode, Resolution, Sensitivity, Settings};
+use crate::settings::{
+    ControlMode, Controls, LabelSource, Labels, Mode, Resolution, Sensitivity, Settings,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Section {
@@ -71,6 +73,15 @@ pub struct Context<'a> {
     pub alert_status: Vec<String>,
     /// The AI-label models and the latest "Load model file…".
     pub models: ModelsView,
+    /// What each camera last reported about PTZ and talk, by camera key.
+    pub detected: &'a std::collections::HashMap<String, Detected>,
+}
+
+/// What a camera last said it can do (None: not asked yet).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Detected {
+    pub ptz: Option<bool>,
+    pub talk: Option<bool>,
 }
 
 /// What Settings → AI labels shows about the model store.
@@ -237,7 +248,7 @@ pub fn show(
                     ui.set_max_width(640.0);
                     ui.add_space(4.0);
                     match section {
-                        Section::Account => account(ui, cx, &mut action),
+                        Section::Account => account(ui, &mut s.controls, cx, &mut action),
                         Section::Video => video(ui, s, cx, &mut action),
                         Section::Display => display(ui, s),
                         Section::Alerts => alerts(ui, s, cx),
@@ -277,7 +288,7 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, description: &str) {
     ui.add_space(4.0);
 }
 
-fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
+fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mut Option<Action>) {
     title(ui, "Devices");
     group(ui, |ui| {
         if cx.files_only {
@@ -373,6 +384,91 @@ fn account(ui: &mut egui::Ui, cx: &Context, action: &mut Option<Action>) {
             "Signing out of a device also deletes its password saved in your system keychain.",
         );
     });
+    if !cx.cameras.is_empty() {
+        control_overrides(ui, controls, cx);
+    }
+}
+
+/// Settings → Devices → Controls: per camera, whether the PTZ pad and the mic button show.
+fn control_overrides(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context) {
+    group(ui, |ui| {
+        ui.label(RichText::new("Controls").size(14.0));
+        help(
+            ui,
+            "Auto shows the pan/tilt pad and the microphone button only where the camera \
+             says it can. If that is wrong for a camera, show or hide them here.",
+        );
+        ui.add_space(4.0);
+        camera_rows(ui, cx, |ui, cam| {
+            let seen = cx.detected.get(&cam.key).copied().unwrap_or_default();
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Pan/tilt");
+                let mode = controls.ptz_for(&cam.key);
+                if let Some(m) = mode_combo(ui, ("ptz-mode", &cam.key), mode, seen.ptz, "PTZ") {
+                    controls.set_ptz(&cam.key, m);
+                }
+                ui.add_space(12.0);
+                ui.label("Talk");
+                let mode = controls.talk_for(&cam.key);
+                if let Some(m) = mode_combo(ui, ("talk-mode", &cam.key), mode, seen.talk, "") {
+                    controls.set_talk(&cam.key, m);
+                }
+            });
+        });
+    });
+}
+
+/// A ControlMode drop-down; the new choice when one was clicked. `seen`: what the camera
+/// said last time it was asked (None: never asked), shown in Auto's text.
+fn mode_combo(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    mode: ControlMode,
+    seen: Option<bool>,
+    what: &str,
+) -> Option<ControlMode> {
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(control_mode_label(mode, seen, what))
+        .show_ui(ui, |ui| {
+            for m in [ControlMode::Auto, ControlMode::Show, ControlMode::Hide] {
+                if ui
+                    .selectable_label(mode == m, control_mode_label(m, seen, what))
+                    .on_hover_text(control_mode_help(m))
+                    .clicked()
+                {
+                    picked = Some(m);
+                }
+            }
+        });
+    picked
+}
+
+/// A mode's menu text. Auto says what the camera last reported: `what` is "PTZ" for the
+/// pan/tilt pad ("Auto (PTZ)" / "Auto (no PTZ)"), empty for talk ("Auto (talks)" /
+/// "Auto (no talk)").
+fn control_mode_label(mode: ControlMode, seen: Option<bool>, what: &str) -> String {
+    match (mode, seen) {
+        (ControlMode::Show, _) => "Always show".into(),
+        (ControlMode::Hide, _) => "Never show".into(),
+        (ControlMode::Auto, None) => "Auto (not checked yet)".into(),
+        (ControlMode::Auto, Some(yes)) if what.is_empty() => if yes {
+            "Auto (talks)"
+        } else {
+            "Auto (no talk)"
+        }
+        .into(),
+        (ControlMode::Auto, Some(true)) => format!("Auto ({what})"),
+        (ControlMode::Auto, Some(false)) => format!("Auto (no {what})"),
+    }
+}
+
+fn control_mode_help(m: ControlMode) -> &'static str {
+    match m {
+        ControlMode::Auto => "Shown when the camera says it can",
+        ControlMode::Show => "Always shown, even if the camera says it can't",
+        ControlMode::Hide => "Never shown; the camera isn't asked",
+    }
 }
 
 fn video(ui: &mut egui::Ui, s: &mut Settings, cx: &Context, action: &mut Option<Action>) {
@@ -1039,6 +1135,19 @@ impl FakeModel {
 mod tests {
     use super::*;
     use bc::bc_protocol::Encryption as E;
+
+    #[test]
+    fn auto_says_what_the_camera_last_reported() {
+        let m = ControlMode::Auto;
+        assert_eq!(control_mode_label(m, Some(false), "PTZ"), "Auto (no PTZ)");
+        assert_eq!(control_mode_label(m, Some(true), "PTZ"), "Auto (PTZ)");
+        assert_eq!(control_mode_label(m, None, "PTZ"), "Auto (not checked yet)");
+        assert_eq!(control_mode_label(m, Some(false), ""), "Auto (no talk)");
+        assert_eq!(
+            control_mode_label(ControlMode::Hide, None, ""),
+            "Never show"
+        );
+    }
 
     #[test]
     fn only_full_aes_gets_the_lock() {

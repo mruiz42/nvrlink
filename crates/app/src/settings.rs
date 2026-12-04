@@ -21,6 +21,56 @@ pub struct Settings {
     pub groups: crate::groups::Groups,
     /// nvrlink's own on-device labels (person / vehicle / animal).
     pub labels: Labels,
+    /// Per-camera override of the PTZ pad and the mic button.
+    pub controls: Controls,
+}
+
+/// Whether a camera's PTZ pad or mic button is shown (the choice in Settings, per camera).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ControlMode {
+    /// Shown when the camera says it can. Stored as no entry.
+    #[default]
+    Auto,
+    /// Always shown, whatever the camera says.
+    Show,
+    /// Never shown, and the camera isn't asked.
+    Hide,
+}
+
+/// PTZ and talk overrides; cameras not listed are Auto.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Controls {
+    ptz: HashMap<ChannelKey, ControlMode>,
+    talk: HashMap<ChannelKey, ControlMode>,
+}
+
+impl Controls {
+    pub fn ptz_for(&self, key: &str) -> ControlMode {
+        self.ptz.get(key).copied().unwrap_or_default()
+    }
+
+    /// Choose a camera's PTZ mode; Auto removes the entry.
+    pub fn set_ptz(&mut self, key: &str, mode: ControlMode) {
+        set_mode(&mut self.ptz, key, mode);
+    }
+
+    pub fn talk_for(&self, key: &str) -> ControlMode {
+        self.talk.get(key).copied().unwrap_or_default()
+    }
+
+    /// Choose a camera's talk mode; Auto removes the entry.
+    pub fn set_talk(&mut self, key: &str, mode: ControlMode) {
+        set_mode(&mut self.talk, key, mode);
+    }
+}
+
+fn set_mode(map: &mut HashMap<ChannelKey, ControlMode>, key: &str, mode: ControlMode) {
+    if mode == ControlMode::Auto {
+        map.remove(key);
+    } else {
+        map.insert(key.to_owned(), mode);
+    }
 }
 
 /// How strict the detector is about what counts as found. Maps to score, motion and box-size
@@ -506,5 +556,31 @@ mod tests {
         assert!(!a.camera_on("x"));
         a.set_camera("x", true);
         assert!(a.camera_on("x") && a.cameras.is_empty());
+    }
+
+    #[test]
+    fn control_modes_default_to_auto_and_auto_stores_nothing() {
+        let mut c = Controls::default();
+        let key = "192.0.2.10:9000/ch2";
+        assert_eq!(c.ptz_for(key), ControlMode::Auto);
+        c.set_ptz(key, ControlMode::Hide);
+        c.set_talk(key, ControlMode::Show);
+        assert_eq!(c.ptz_for(key), ControlMode::Hide);
+        assert_eq!(c.talk_for(key), ControlMode::Show);
+        assert_eq!(c.ptz_for("192.0.2.10:9000/ch3"), ControlMode::Auto);
+        c.set_ptz(key, ControlMode::Auto);
+        c.set_talk(key, ControlMode::Auto);
+        assert_eq!(c, Controls::default());
+    }
+
+    #[test]
+    fn controls_round_trip_and_0_6_0_settings_load() {
+        let mut s = Settings::default();
+        s.controls.set_ptz("192.0.2.10:9000/ch1", ControlMode::Show);
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
+        // 0.6.0 wrote no `controls`.
+        let old: Settings = serde_json::from_str(r#"{"labels": {"enabled": true}}"#).unwrap();
+        assert_eq!(old.controls, Controls::default());
     }
 }

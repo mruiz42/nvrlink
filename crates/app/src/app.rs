@@ -27,7 +27,7 @@ use crate::notify::Notifier;
 use crate::pipeline::{self, LiveOpts, Repaint, ReplayOpts, Source, Tile, TileStatus};
 use crate::playback::{self, Playback};
 use crate::render::{VideoCallback, VideoRenderer};
-use crate::settings::Settings;
+use crate::settings::{ControlMode, Settings};
 use crate::settings_ui;
 
 /// Keep pipelines of cameras that left the screen running this long, so flipping pages
@@ -377,6 +377,9 @@ pub struct App {
     /// Pan/tilt of the live camera shown alone (if it has it).
     ptz: Option<crate::ptz::Ptz>,
     ptz_speed: f32,
+    /// What each camera last reported about PTZ and talk, for Settings → Devices (the
+    /// live objects exist for the selected camera only).
+    detected: HashMap<ChannelKey, settings_ui::Detected>,
     /// Hold to talk on the selected live camera (if it has a speaker).
     talk: Option<crate::talk::Talk>,
     /// `NVRLINK_FAKE_TALK` with test clips only: a talk control with nothing behind it
@@ -595,6 +598,15 @@ fn bitrate(bps: f64) -> String {
     }
 }
 
+/// Whether a control is drawn: Show always, Hide never, Auto when the camera can.
+fn control_shown(mode: ControlMode, detected: bool) -> bool {
+    match mode {
+        ControlMode::Show => true,
+        ControlMode::Hide => false,
+        ControlMode::Auto => detected,
+    }
+}
+
 impl App {
     pub fn new(init: Init) -> Self {
         let next_id = init.channels.len() as u64;
@@ -631,6 +643,7 @@ impl App {
             clips: Default::default(),
             ptz: None,
             ptz_speed: crate::ptz::DEFAULT_SPEED,
+            detected: HashMap::new(),
             talk: None,
             fake_talk: None,
             preset_name: String::new(),
@@ -1281,6 +1294,7 @@ impl App {
                 Some(f) => f.view(),
                 None => self.models_view(),
             },
+            detected: &self.detected,
         };
         let before = self.settings.clone();
         let action = egui::CentralPanel::default()
@@ -2267,19 +2281,38 @@ impl App {
     /// PTZ follows the selected live camera (blue outline, or shown alone): started when
     /// one is selected, stopped (and any move stopped) otherwise.
     fn sync_ptz(&mut self) {
-        let want = self.control_target();
+        // Hide: the camera isn't even asked.
+        let want = self
+            .control_target()
+            .filter(|(k, _)| self.settings.controls.ptz_for(k) != ControlMode::Hide);
         match (want, &self.ptz) {
             (Some((k, _)), Some(p)) if p.key == k => {}
             (Some((k, o)), _) => {
+                let recorder = self.is_recorder(&k);
                 self.ptz = Some(crate::ptz::Ptz::start(
                     self.rt.handle(),
                     self.repaint.clone(),
                     k,
                     o,
+                    recorder,
                 ));
             }
             (None, _) => self.ptz = None,
         }
+        if let Some(p) = &self.ptz
+            && let Some(d) = p.detected()
+        {
+            self.detected.entry(p.key.clone()).or_default().ptz = Some(d);
+        }
+    }
+
+    /// The camera belongs to a recorder (an NVR with several channels), where the ability
+    /// info must name the channel. An unknown count (0) is taken as a single camera.
+    fn is_recorder(&self, key: &str) -> bool {
+        self.devices
+            .iter()
+            .find(|d| key.starts_with(&d.prefix))
+            .is_some_and(|d| d.info.channel_count > 1)
     }
 
     /// The camera PTZ and talk act on: the selected one (clicked last, or shown alone),
@@ -2310,17 +2343,27 @@ impl App {
             }
             return;
         }
-        match (self.control_target(), &self.talk) {
+        let want = self
+            .control_target()
+            .filter(|(k, _)| self.settings.controls.talk_for(k) != ControlMode::Hide);
+        match (want, &self.talk) {
             (Some((k, _)), Some(t)) if t.key == k => {}
             (Some((k, o)), _) => {
+                let recorder = self.is_recorder(&k);
                 self.talk = Some(crate::talk::Talk::start(
                     self.rt.handle(),
                     self.repaint.clone(),
                     k,
                     o,
+                    recorder,
                 ));
             }
             (None, _) => self.talk = None,
+        }
+        if let Some(t) = &self.talk
+            && let Some(d) = t.detected()
+        {
+            self.detected.entry(t.key.clone()).or_default().talk = Some(d);
         }
     }
 
@@ -2337,7 +2380,10 @@ impl App {
 
     /// The camera shown alone pans and tilts.
     fn ptz_ready(&self) -> bool {
-        !self.playback_on && self.ptz.as_ref().is_some_and(|p| p.available())
+        !self.playback_on
+            && self.ptz.as_ref().is_some_and(|p| {
+                control_shown(self.settings.controls.ptz_for(&p.key), p.available())
+            })
     }
 
     /// Toolbar controls for PTZ: speed and presets.
@@ -2949,7 +2995,7 @@ impl App {
                 let keys_ok = self.keys_for_camera(ui.ctx());
                 if !self.playback_on
                     && let Some(t) = &mut self.talk
-                    && t.available()
+                    && control_shown(self.settings.controls.talk_for(&t.key), t.available())
                 {
                     // Hold the mic button, or T, to talk. Nothing goes out while the
                     // window isn't focused or a text field has the keys.
@@ -4249,6 +4295,16 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_control_follows_its_mode_before_what_the_camera_said() {
+        use super::{ControlMode as M, control_shown};
+        for detected in [false, true] {
+            assert!(control_shown(M::Show, detected));
+            assert!(!control_shown(M::Hide, detected));
+            assert_eq!(control_shown(M::Auto, detected), detected);
+        }
+    }
+
     #[test]
     fn one_sidebar_row_is_marked() {
         use super::marked_row;

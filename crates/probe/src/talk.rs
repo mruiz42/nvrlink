@@ -192,7 +192,7 @@ async fn finish(cam: &BcCamera) -> Result<()> {
     Ok(())
 }
 
-fn print_ability(t: &TalkAbility) {
+pub(crate) fn print_ability(t: &TalkAbility) {
     println!("✔ talk ability (version {}):", t.version);
     let duplex: Vec<&str> = t.duplex_list.iter().map(|d| d.duplex.as_str()).collect();
     println!("    duplex: {}", duplex.join(", "));
