@@ -2295,11 +2295,9 @@ impl App {
         });
         match (want, &self.ptz) {
             (Some((k, _, recorder)), Some(p)) if p.key == k && p.recorder == recorder => {}
-            (Some((k, o, recorder)), old) => {
-                // Asked again under other rules: the old answer no longer applies.
-                if old.as_ref().is_some_and(|p| p.key == k)
-                    && let Some(d) = self.detected.get_mut(&k)
-                {
+            (Some((k, o, recorder)), _) => {
+                // Asked again (possibly under other rules): the old answer may not apply.
+                if let Some(d) = self.detected.get_mut(&k) {
                     d.ptz = None;
                 }
                 self.ptz = Some(crate::ptz::Ptz::start(
@@ -2365,12 +2363,12 @@ impl App {
             (k, o, recorder, forced)
         });
         match (want, &self.talk) {
+            // `forced` only changes what an NVR channel is asked, so a single camera isn't
+            // asked again (or its talk cut) when the user flips Auto / Always show.
             (Some((k, _, recorder, forced)), Some(t))
-                if t.key == k && t.recorder == recorder && t.forced == forced => {}
-            (Some((k, o, recorder, forced)), old) => {
-                if old.as_ref().is_some_and(|t| t.key == k)
-                    && let Some(d) = self.detected.get_mut(&k)
-                {
+                if t.key == k && t.recorder == recorder && (!recorder || t.forced == forced) => {}
+            (Some((k, o, recorder, forced)), _) => {
+                if let Some(d) = self.detected.get_mut(&k) {
                     d.talk = None;
                 }
                 self.talk = Some(crate::talk::Talk::start(

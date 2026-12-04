@@ -159,7 +159,8 @@ impl Talk {
     /// Ask the camera behind `opts` whether it talks, and in which format. `recorder`: the
     /// device is an NVR (several channels), where only an ability entry naming the channel
     /// counts. An unlisted recorder channel is never offered under Auto; it is asked for its
-    /// format only when `forced` (the user chose "Always show"), once, without retries.
+    /// format only when `forced` (the user chose "Always show"), and a "no" or a silent
+    /// reply settles it (connection errors are retried, as for any camera).
     pub fn start(
         rt: &tokio::runtime::Handle,
         repaint: Repaint,
@@ -184,6 +185,8 @@ impl Talk {
                             o.channel,
                             if a.offered {
                                 "offered"
+                            } else if a.config.is_some() {
+                                "not listed by the recorder; format kept for Always show"
                             } else {
                                 "not offered (the camera doesn't talk)"
                             }
@@ -477,10 +480,12 @@ async fn ask(opts: &LiveOpts, recorder: bool, forced: bool) -> anyhow::Result<An
                     offered: false,
                     config: talk_config(&ability, opts.channel),
                 },
-                Ok(Err(e)) => {
-                    log::info!("talk: forced on, but the talk query failed: {e}");
+                Ok(Err(e @ bc::bc_protocol::Error::MissingAbility { .. })) => {
+                    log::info!("talk: forced on, but the recorder said no: {e}");
                     NO
                 }
+                // A connection problem says nothing about the camera: ask again.
+                Ok(Err(e)) => return Err(e.into()),
                 Err(_) => {
                     log::info!("talk: forced on, but the talk query got no answer");
                     NO
