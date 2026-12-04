@@ -5,12 +5,14 @@
 //! [`Merger`] (which decides *when* a burst is wanted and what its verdict means) and does
 //! the work the merger only asks for:
 //!
-//! 1. A burst captures up to three frames of a camera, one second apart, from a [`Tile`]:
-//!    the one already on screen (a tap on its decoder, no copy), or, for a camera that isn't
-//!    running, a headless sub-stream tile on the session's one connection that is stopped
-//!    right after.
+//! 1. A burst captures up to [`LIVE_FRAMES`] frames of a camera, half a second apart, from a
+//!    [`Tile`]: the one already on screen (a tap on its decoder, no copy), or, for a camera
+//!    that isn't running, a headless sub-stream tile on the session's one connection that is
+//!    stopped right after. A running tile with its pre-event ring on also lends the few
+//!    frames from just before the event (negative `t_ms`).
 //! 2. The frames become a [`Job`] for the single detector thread, through a queue of
-//!    [`QUEUE`] jobs. A full queue answers at once with a failed verdict ("busy").
+//!    [`QUEUE`] jobs and [`QUEUE_BYTES`] bytes. A full queue answers at once with a failed
+//!    verdict ("busy").
 //! 3. The detector thread runs the shared check (`detect::run`: YOLOX, then the rules and the
 //!    movement test) and reports back, with a picture of the best frame, through a channel
 //!    the UI drains once per frame.
@@ -43,14 +45,23 @@ use crate::pipeline::{self, HEADLESS_HANDLE_BASE, LiveOpts, Repaint, Source, Til
 use crate::playback::Kind;
 use crate::settings::{Alerts, Labels, Mode, Sensitivity};
 
-/// Jobs waiting for the detector. A job is at most [`FRAMES`] frames, so the worst case is
-/// about 30 MB of main-stream frames held at once.
+/// Jobs waiting for the detector.
 const QUEUE: usize = 4;
+/// Bytes of frames waiting for the detector (4 main-stream jobs would be more).
+const QUEUE_BYTES: usize = 160_000_000;
+/// A job's frames: at most this many and this many bytes. Over either, the oldest pre-event
+/// frames go first, but never below [`MIN_JOB_FRAMES`] frames.
+const JOB_FRAMES: usize = 8;
+const JOB_BYTES: usize = 64_000_000;
+const MIN_JOB_FRAMES: usize = 3;
+/// Pre-event frames older than this when the capture starts are left out (the ring holds
+/// stale frames while a stream stalls).
+const PREROLL_MAX_AGE: Duration = Duration::from_secs(5);
 /// A job not started this long after it was queued is dropped as "late".
 const JOB_DEADLINE: Duration = Duration::from_secs(15);
-/// Frames per burst: the first one, then one per [`STEP`].
-const FRAMES: usize = 3;
-const STEP: Duration = Duration::from_secs(1);
+/// Live frames per burst: the first one, then one per [`STEP`].
+const LIVE_FRAMES: usize = 5;
+const STEP: Duration = Duration::from_millis(500);
 /// How long after the last wanted frame's time a capture still waits for it.
 const GRACE: Duration = Duration::from_secs(1);
 /// A capture that sees no frame at all in this time gives up ("no video").
@@ -97,16 +108,32 @@ pub enum RunState {
     Failed(String),
 }
 
-/// One burst's frames on their way to the detector.
+/// A captured frame and its time in milliseconds from the start of the capture (negative
+/// for a pre-event frame).
+struct Shot {
+    t_ms: i64,
+    frame: Arc<Frame>,
+}
+
+/// One burst's frames on their way to the detector, oldest first.
 struct Job {
     key: ChannelKey,
     event: u64,
-    frames: Vec<Arc<Frame>>,
+    frames: Vec<Shot>,
     cfg: CheckConfig,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     /// For the log: where the frames came from.
     via: &'static str,
+}
+
+impl Job {
+    fn bytes(&self) -> usize {
+        self.frames
+            .iter()
+            .map(|s| pipeline::frame_bytes(&s.frame))
+            .sum()
+    }
 }
 
 /// The detector thread's input: a bounded queue the UI side never waits on.
@@ -118,6 +145,8 @@ struct Shared {
 #[derive(Default)]
 struct Queue {
     jobs: VecDeque<Job>,
+    /// Frame bytes of `jobs`.
+    bytes: usize,
     closed: bool,
 }
 
@@ -133,12 +162,15 @@ impl Shared {
         })
     }
 
-    /// Queues `job`; gives it back (boxed: a job is large) if the queue is full or closed.
+    /// Queues `job`; gives it back (boxed: a job is large) if the queue is closed or full,
+    /// by count or by bytes.
     fn push(&self, job: Job) -> Result<(), Box<Job>> {
         let mut q = lock(&self.queue);
-        if q.closed || q.jobs.len() >= QUEUE {
+        let bytes = job.bytes();
+        if q.closed || q.jobs.len() >= QUEUE || q.bytes + bytes > QUEUE_BYTES {
             return Err(Box::new(job));
         }
+        q.bytes += bytes;
         q.jobs.push_back(job);
         self.wake.notify_one();
         Ok(())
@@ -157,6 +189,7 @@ impl Shared {
                 return None;
             }
             if let Some(job) = q.jobs.pop_front() {
+                q.bytes -= job.bytes();
                 return Some(job);
             }
             q = self.wake.wait(q).unwrap_or_else(PoisonError::into_inner);
@@ -215,10 +248,9 @@ fn run_job(engine: &dyn detect::Engine, job: &Job) -> Result<Outcome, String> {
     let frames: Vec<CheckFrame> = job
         .frames
         .iter()
-        .enumerate()
-        .map(|(i, f)| CheckFrame {
-            image: image_of(f),
-            t_ms: i as i64 * STEP.as_millis() as i64,
+        .map(|s| CheckFrame {
+            image: image_of(&s.frame),
+            t_ms: s.t_ms,
         })
         .collect();
     let interrupt = || {
@@ -235,7 +267,7 @@ fn run_job(engine: &dyn detect::Engine, job: &Job) -> Result<Outcome, String> {
             let picture = job
                 .frames
                 .get(report.best_frame)
-                .map(|f| picture_of(f, PICTURE_MAX_W));
+                .map(|s| picture_of(&s.frame, PICTURE_MAX_W));
             Ok(Outcome::Done(report, picture))
         }
         Err(CheckError::Interrupted(Interrupt::Cancelled)) => Ok(Outcome::Cancelled),
@@ -316,8 +348,8 @@ fn worker_main(
     }
 }
 
-/// Which frames of a capture to keep: the first one seen, then the first at or after each
-/// further second. Pure, with the time passed in, so it is tested on a fake clock.
+/// Which live frames of a capture to keep: the first one seen, then the first at or after
+/// each further [`STEP`]. Pure, with the time passed in, so it is tested on a fake clock.
 #[derive(Default)]
 struct Schedule {
     first: Option<Duration>,
@@ -328,7 +360,7 @@ impl Schedule {
     /// A new frame arrived at `now` (since the capture began): keep it?
     fn offer(&mut self, now: Duration) -> bool {
         let first = *self.first.get_or_insert(now);
-        if self.taken < FRAMES && now >= first + STEP * self.taken as u32 {
+        if self.taken < LIVE_FRAMES && now >= first + STEP * self.taken as u32 {
             self.taken += 1;
             return true;
         }
@@ -339,7 +371,7 @@ impl Schedule {
     fn finished(&self, now: Duration) -> bool {
         match self.first {
             Some(first) => {
-                self.taken >= FRAMES || now >= first + STEP * (FRAMES as u32 - 1) + GRACE
+                self.taken >= LIVE_FRAMES || now >= first + STEP * (LIVE_FRAMES as u32 - 1) + GRACE
             }
             None => false,
         }
@@ -353,12 +385,46 @@ enum Fail {
     Why(&'static str),
 }
 
-/// Takes the burst's frames from `tile`.
-async fn capture(tile: &Arc<Tile>, cancel: &AtomicBool) -> Result<Vec<Arc<Frame>>, Fail> {
+/// Joins the tile's pre-event frames to the live ones and applies the job's caps. Pre-event
+/// frames are those decoded before `began` (and not too long before), minus the one that
+/// is also the first live frame (the newest ring frame can be it).
+fn assemble(began: Instant, ring: Vec<(Instant, Arc<Frame>)>, live: Vec<Shot>) -> Vec<Shot> {
+    let first = live.first().map(|s| s.frame.clone());
+    let mut shots: Vec<Shot> = ring
+        .into_iter()
+        .filter_map(|(at, frame)| {
+            let age = began.checked_duration_since(at)?;
+            let same = first.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame));
+            (age <= PREROLL_MAX_AGE && !same).then(|| Shot {
+                t_ms: -(age.as_millis() as i64),
+                frame,
+            })
+        })
+        .collect();
+    shots.extend(live);
+    cap_job(&mut shots);
+    shots
+}
+
+/// Drops the oldest pre-event frames (never live ones, never below [`MIN_JOB_FRAMES`]
+/// frames) until the job fits [`JOB_FRAMES`] and [`JOB_BYTES`].
+fn cap_job(shots: &mut Vec<Shot>) {
+    let mut bytes: usize = shots.iter().map(|s| pipeline::frame_bytes(&s.frame)).sum();
+    while (shots.len() > JOB_FRAMES || bytes > JOB_BYTES)
+        && shots.len() > MIN_JOB_FRAMES
+        && shots.first().is_some_and(|s| s.t_ms < 0)
+    {
+        bytes -= pipeline::frame_bytes(&shots.remove(0).frame);
+    }
+}
+
+/// Takes the burst's frames from `tile`: its pre-event frames, then live ones.
+async fn capture(tile: &Arc<Tile>, cancel: &AtomicBool) -> Result<Vec<Shot>, Fail> {
     let tap = tile.tap();
     let began = Instant::now();
+    let ring = tile.preroll();
     let (mut schedule, mut seen) = (Schedule::default(), 0);
-    let mut frames = Vec::with_capacity(FRAMES);
+    let mut frames = Vec::with_capacity(LIVE_FRAMES);
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Fail::Cancelled);
@@ -372,11 +438,14 @@ async fn capture(tile: &Arc<Tile>, cancel: &AtomicBool) -> Result<Vec<Arc<Frame>
         {
             seen = seq;
             if schedule.offer(now) {
-                frames.push(frame);
+                frames.push(Shot {
+                    t_ms: now.as_millis() as i64,
+                    frame,
+                });
             }
         }
         if schedule.finished(now) {
-            return Ok(frames);
+            return Ok(assemble(began, ring, frames));
         }
         if schedule.first.is_none() && now >= FIRST_FRAME_TIMEOUT {
             return Err(Fail::Why("no video"));
@@ -684,7 +753,11 @@ impl Labeler {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                log::debug!("verdict {key} event {event}: {list} in {ms} ms ({via})");
+                let pre = report.frames.iter().filter(|f| f.t_ms < 0).count();
+                log::debug!(
+                    "verdict {key} event {event}: {list} in {ms} ms, frames={} (pre {pre}) ({via})",
+                    report.frames.len()
+                );
                 Verdict::Found(kinds.iter().map(|&(k, _)| k).collect())
             }
             Err(why) => {
@@ -856,11 +929,32 @@ mod tests {
         })
     }
 
+    fn shot(t_ms: i64, luma: u8) -> Shot {
+        Shot {
+            t_ms,
+            frame: frame(luma),
+        }
+    }
+
+    /// A frame of `bytes` bytes (all luma).
+    fn big(bytes: usize) -> Arc<Frame> {
+        Arc::new(Frame {
+            width: bytes as u32,
+            height: 1,
+            y: vec![0; bytes],
+            uv: Vec::new(),
+            color: video::ColorSpace::Bt709,
+            full_range: false,
+            pts_us: None,
+            hw: false,
+        })
+    }
+
     fn job(key: &str, event: u64, cancel: bool) -> Job {
         Job {
             key: key.to_owned(),
             event,
-            frames: vec![frame(10), frame(200)],
+            frames: vec![shot(0, 10), shot(500, 200)],
             cfg: CheckConfig::preset(Preset::Normal),
             cancel: Arc::new(AtomicBool::new(cancel)),
             deadline: Instant::now() + JOB_DEADLINE,
@@ -992,20 +1086,21 @@ mod tests {
     }
 
     #[test]
-    fn capture_schedule_takes_first_then_one_per_second() {
+    fn capture_schedule_takes_first_then_one_per_half_second() {
         let ms = Duration::from_millis;
         let mut s = Schedule::default();
         assert!(!s.finished(ms(0)), "nothing seen yet");
         assert!(s.offer(ms(300))); // t0
-        for t in (340..1300).step_by(40) {
-            // Frames before t0 + 1 s are skipped.
+        for t in (340..800).step_by(40) {
+            // Frames before t0 + 0.5 s are skipped.
             assert!(!s.offer(ms(t)), "{t}");
         }
-        assert!(s.offer(ms(1300))); // +1 s
-        assert!(!s.offer(ms(1340)));
-        assert!(!s.finished(ms(2000)));
-        assert!(s.offer(ms(2320))); // +2 s
-        assert!(s.finished(ms(2320)), "three frames taken");
+        for k in 1..LIVE_FRAMES as u64 {
+            assert!(!s.finished(ms(300 + 500 * k - 40)));
+            assert!(s.offer(ms(300 + 500 * k + 20)), "frame {k}");
+            assert!(!s.offer(ms(300 + 500 * k + 60)));
+        }
+        assert!(s.finished(ms(2400)), "five frames taken");
         assert!(!s.offer(ms(3400)));
     }
 
@@ -1014,9 +1109,104 @@ mod tests {
         let ms = Duration::from_millis;
         let mut s = Schedule::default();
         assert!(s.offer(ms(0)));
-        assert!(s.offer(ms(1000)));
+        assert!(s.offer(ms(500)));
         assert!(!s.finished(ms(2999)));
         assert!(s.finished(ms(3000)), "the +2 s frame is a second late");
+    }
+
+    fn pre(began: Instant, ago_ms: u64, f: &Arc<Frame>) -> (Instant, Arc<Frame>) {
+        (began - Duration::from_millis(ago_ms), f.clone())
+    }
+
+    #[test]
+    fn pre_event_frames_come_first_with_negative_times() {
+        let began = Instant::now();
+        let ring: Vec<_> = [1500, 1000, 500]
+            .iter()
+            .map(|&ago| pre(began, ago, &frame(1)))
+            .collect();
+        let live = vec![shot(0, 9), shot(500, 9)];
+        let shots = assemble(began, ring, live);
+        let times: Vec<_> = shots.iter().map(|s| s.t_ms).collect();
+        assert_eq!(times, [-1500, -1000, -500, 0, 500]);
+    }
+
+    #[test]
+    fn the_ring_frame_that_is_the_first_live_frame_is_not_repeated() {
+        let began = Instant::now();
+        let f = frame(5);
+        let ring = vec![pre(began, 1000, &frame(1)), pre(began, 30, &f)];
+        let live = vec![Shot { t_ms: 0, frame: f }];
+        assert_eq!(assemble(began, ring, live).len(), 2);
+    }
+
+    #[test]
+    fn stale_pre_event_frames_are_left_out() {
+        let began = Instant::now();
+        let ring = vec![pre(began, 60_000, &frame(1))];
+        assert_eq!(assemble(began, ring, vec![shot(0, 9)]).len(), 1);
+    }
+
+    #[test]
+    fn job_cap_drops_pre_event_frames_first_and_keeps_three() {
+        // Frame count: 5 live + 6 pre-event frames is over 8; the three oldest go.
+        let mut shots: Vec<Shot> = (-6..0).map(|i| shot(i * 500, 1)).collect();
+        shots.extend((0..5).map(|i| shot(i * 500, 1)));
+        cap_job(&mut shots);
+        assert_eq!(shots.len(), JOB_FRAMES);
+        assert_eq!(shots[0].t_ms, -1500, "the oldest were dropped");
+        assert_eq!(shots.iter().filter(|s| s.t_ms >= 0).count(), 5, "live stay");
+        // Bytes: five 20 MB frames are over 64 MB; pre-event frames all go, live stay.
+        let mut shots: Vec<Shot> = [-1000, -500, 0, 500, 1000, 1500, 2000]
+            .iter()
+            .map(|&t| Shot {
+                t_ms: t,
+                frame: big(20_000_000),
+            })
+            .collect();
+        cap_job(&mut shots);
+        assert_eq!(shots.len(), 5);
+        assert!(shots.iter().all(|s| s.t_ms >= 0));
+        // Never below three frames, even over the byte cap.
+        let mut shots: Vec<Shot> = [-1000, -500, 0]
+            .iter()
+            .map(|&t| Shot {
+                t_ms: t,
+                frame: big(30_000_000),
+            })
+            .collect();
+        cap_job(&mut shots);
+        assert_eq!(shots.len(), 3);
+    }
+
+    #[test]
+    fn a_queue_over_its_byte_cap_answers_busy() {
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        let heavy = |event| {
+            let mut j = job("a/ch0", event, false);
+            j.frames = vec![Shot {
+                t_ms: 0,
+                frame: big(60_000_000),
+            }];
+            j
+        };
+        submit(&shared, &tx, 1, heavy(1));
+        submit(&shared, &tx, 1, heavy(2));
+        assert!(rx.try_recv().is_err(), "120 MB fits in 160 MB");
+        submit(&shared, &tx, 1, heavy(3));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Msg::Done {
+                event: 3,
+                result: Err(_),
+                ..
+            })
+        ));
+        // Taking a job off frees its bytes.
+        assert!(shared.pop().is_some());
+        submit(&shared, &tx, 1, heavy(4));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
