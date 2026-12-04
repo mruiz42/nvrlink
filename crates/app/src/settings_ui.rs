@@ -976,6 +976,31 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
     });
 
     group(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("CPU threads for the detector");
+            let auto = detect::auto_threads();
+            let text = match l.threads {
+                0 => format!("Auto ({auto})"),
+                n => n.to_string(),
+            };
+            egui::ComboBox::from_id_salt("detector-threads")
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut l.threads, 0, format!("Auto ({auto})"));
+                    for n in 1..=crate::settings::MAX_THREADS {
+                        ui.selectable_value(&mut l.threads, n, n.to_string());
+                    }
+                });
+        });
+        help(
+            ui,
+            "More threads make each check faster and use more of the processor while it \
+             runs. Auto uses half the cores, at most 4. The speed shows as ms per frame \
+             next to the model above.",
+        );
+    });
+
+    group(ui, |ui| {
         toggle(
             ui,
             &mut l.pre_event,

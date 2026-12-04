@@ -128,6 +128,8 @@ pub struct Labels {
     /// Keep the last few frames of cameras using nvrlink's labels, so a check can look at
     /// the moments before the alert.
     pub pre_event: bool,
+    /// CPU threads for the detector; 0 = Auto (half the cores, 1 to 4).
+    pub threads: u8,
     /// Let a check also look at crops of small moving regions at the frame's own resolution.
     pub hd_crops: bool,
     /// Cameras with hand-set limits (missing = the camera's preset).
@@ -137,6 +139,9 @@ pub struct Labels {
     /// Which stream a camera's checks read when nothing is on screen (missing = Sub).
     pub check_stream: HashMap<ChannelKey, CheckStream>,
 }
+
+/// Most detector threads the setting offers (tract stops gaining well before this).
+pub const MAX_THREADS: u8 = 8;
 
 /// Which stream a check reads from a camera that isn't being shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +245,7 @@ impl Default for Labels {
             show_boxes: false,
             log_checks: true,
             pre_event: true,
+            threads: 0,
             hd_crops: true,
             custom: HashMap::new(),
             watch: HashMap::new(),
@@ -277,6 +283,14 @@ impl Labels {
             Some(s) => self.camera_sensitivity.insert(key.to_owned(), s),
             None => self.camera_sensitivity.remove(key),
         };
+    }
+
+    /// Threads the detector uses: the setting, or what Auto means on this computer.
+    pub fn detector_threads(&self) -> usize {
+        match self.threads {
+            0 => detect::auto_threads(),
+            n => usize::from(n.min(MAX_THREADS)),
+        }
     }
 
     /// The camera's hand-set limits, kept inside the sliders' ranges; `None` when it
@@ -801,5 +815,15 @@ mod tests {
         assert_eq!(c.movement, preset.movement);
         // A value in range is left alone.
         assert_eq!(preset.clamped(Sensitivity::Normal), preset);
+    }
+
+    #[test]
+    fn detector_threads_follow_the_setting_and_auto_stays_small() {
+        let mut l = Labels::default();
+        assert!((1..=4).contains(&l.detector_threads()), "Auto");
+        l.threads = 3;
+        assert_eq!(l.detector_threads(), 3);
+        l.threads = 200; // a hand-edited file
+        assert_eq!(l.detector_threads(), usize::from(MAX_THREADS));
     }
 }

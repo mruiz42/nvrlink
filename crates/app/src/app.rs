@@ -4099,7 +4099,8 @@ impl App {
                 Some((spec, path))
             })
             .flatten();
-        self.labeler.sync_model(want);
+        self.labeler
+            .sync_model(want, self.settings.labels.detector_threads());
         self.labeler.set_log_checks(self.settings.labels.log_checks);
         self.sync_preroll();
         // Re-checks and event closes come from the merger's clock: wake up once a second

@@ -283,6 +283,7 @@ fn worker_main(
     epoch: u64,
     shared: &Shared,
     load: impl FnOnce() -> Result<Box<dyn detect::Engine>, String>,
+    threads: usize,
     tx: &Sender<Msg>,
     repaint: &Repaint,
 ) {
@@ -310,46 +311,49 @@ fn worker_main(
         epoch,
         result: Ok(()),
     });
-    let mut panics = 0;
-    while let Some(job) = shared.pop() {
-        if job.cancel.load(Ordering::Relaxed) {
-            continue;
-        }
-        let started = Instant::now();
-        let result = if started > job.deadline {
-            Ok(Err("late".to_owned()))
-        } else {
-            catch_unwind(AssertUnwindSafe(|| run_job(engine.as_ref(), &job)))
-        };
-        let result = match result {
-            Ok(Ok(Outcome::Cancelled)) => continue,
-            Ok(Ok(Outcome::Done(report, picture))) => Ok((report, picture)),
-            Ok(Err(why)) => Err(why),
-            Err(_) => {
-                panics += 1;
-                Err("the detector crashed".to_owned())
+    // One thread pool for the whole job loop, not one per frame.
+    detect::with_threads(threads, || {
+        let mut panics = 0;
+        while let Some(job) = shared.pop() {
+            if job.cancel.load(Ordering::Relaxed) {
+                continue;
             }
-        };
-        if result.is_ok() {
-            panics = 0;
-        }
-        let ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-        send(Msg::Done {
-            epoch,
-            key: job.key,
-            event: job.event,
-            result,
-            ms,
-            via: job.via,
-            test: job.test,
-        });
-        if panics >= MAX_PANICS {
-            return send(Msg::Died {
+            let started = Instant::now();
+            let result = if started > job.deadline {
+                Ok(Err("late".to_owned()))
+            } else {
+                catch_unwind(AssertUnwindSafe(|| run_job(engine.as_ref(), &job)))
+            };
+            let result = match result {
+                Ok(Ok(Outcome::Cancelled)) => continue,
+                Ok(Ok(Outcome::Done(report, picture))) => Ok((report, picture)),
+                Ok(Err(why)) => Err(why),
+                Err(_) => {
+                    panics += 1;
+                    Err("the detector crashed".to_owned())
+                }
+            };
+            if result.is_ok() {
+                panics = 0;
+            }
+            let ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            send(Msg::Done {
                 epoch,
-                why: "the detector keeps crashing".into(),
+                key: job.key,
+                event: job.event,
+                result,
+                ms,
+                via: job.via,
+                test: job.test,
             });
+            if panics >= MAX_PANICS {
+                return send(Msg::Died {
+                    epoch,
+                    why: "the detector keeps crashing".into(),
+                });
+            }
         }
-    }
+    });
 }
 
 /// Which live frames of a capture to keep: the first one seen, then the first at or after
@@ -552,7 +556,7 @@ pub struct Labeler {
     rx: Receiver<Msg>,
     worker: Option<Worker>,
     /// The model the worker was started for (spec id and file), to notice a change.
-    model: Option<(&'static str, PathBuf)>,
+    model: Option<(&'static str, PathBuf, usize)>,
     state: RunState,
     next_epoch: u64,
     next_headless: u64,
@@ -632,8 +636,8 @@ impl Labeler {
     /// Makes the detector thread match `want` (the verified model file to run, or `None`
     /// for labels off). Cheap when nothing changed, so call it every frame. A model that
     /// failed to load stays failed until `want` changes (off and on again, or another model).
-    pub fn sync_model(&mut self, want: Option<(&'static ModelSpec, PathBuf)>) {
-        let key = want.as_ref().map(|(s, p)| (s.id, p.clone()));
+    pub fn sync_model(&mut self, want: Option<(&'static ModelSpec, PathBuf)>, threads: usize) {
+        let key = want.as_ref().map(|(s, p)| (s.id, p.clone(), threads));
         if key == self.model {
             return;
         }
@@ -651,7 +655,7 @@ impl Labeler {
         };
         let spawned = std::thread::Builder::new()
             .name("detector".into())
-            .spawn(move || worker_main(epoch, &s, load, &tx, &repaint));
+            .spawn(move || worker_main(epoch, &s, load, threads, &tx, &repaint));
         match spawned {
             Ok(_) => {
                 self.worker = Some(Worker { epoch, shared });
@@ -1203,6 +1207,7 @@ mod tests {
                 1,
                 &s,
                 || Ok(Box::new(engine) as Box<dyn detect::Engine>),
+                1,
                 &tx,
                 &repaint,
             );
