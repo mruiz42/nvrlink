@@ -14,3 +14,5 @@ sha2 = "=0.11.1"
 [dev-dependencies]
 # Decodes the PNG fixtures in tests/fixtures (already in the tree through the app crate).
 png = "=0.18.1"
+# Reads the optional local evaluation manifest (tests/eval.rs); already in the tree via the app.
+serde_json = "=1.0.154"

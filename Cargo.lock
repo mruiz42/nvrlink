@@ -1256,6 +1256,7 @@ name = "detect"
 version = "0.5.2"
 dependencies = [
  "png",
+ "serde_json",
  "sha2",
  "tract-onnx",
 ]
