@@ -2295,7 +2295,13 @@ impl App {
         });
         match (want, &self.ptz) {
             (Some((k, _, recorder)), Some(p)) if p.key == k && p.recorder == recorder => {}
-            (Some((k, o, recorder)), _) => {
+            (Some((k, o, recorder)), old) => {
+                // Asked again under other rules: the old answer no longer applies.
+                if old.as_ref().is_some_and(|p| p.key == k)
+                    && let Some(d) = self.detected.get_mut(&k)
+                {
+                    d.ptz = None;
+                }
                 self.ptz = Some(crate::ptz::Ptz::start(
                     self.rt.handle(),
                     self.repaint.clone(),
@@ -2355,17 +2361,25 @@ impl App {
             .filter(|(k, _)| self.settings.controls.talk_for(k) != ControlMode::Hide);
         let want = want.map(|(k, o)| {
             let recorder = self.is_recorder(&k);
-            (k, o, recorder)
+            let forced = self.settings.controls.talk_for(&k) == ControlMode::Show;
+            (k, o, recorder, forced)
         });
         match (want, &self.talk) {
-            (Some((k, _, recorder)), Some(t)) if t.key == k && t.recorder == recorder => {}
-            (Some((k, o, recorder)), _) => {
+            (Some((k, _, recorder, forced)), Some(t))
+                if t.key == k && t.recorder == recorder && t.forced == forced => {}
+            (Some((k, o, recorder, forced)), old) => {
+                if old.as_ref().is_some_and(|t| t.key == k)
+                    && let Some(d) = self.detected.get_mut(&k)
+                {
+                    d.talk = None;
+                }
                 self.talk = Some(crate::talk::Talk::start(
                     self.rt.handle(),
                     self.repaint.clone(),
                     k,
                     o,
                     recorder,
+                    forced,
                 ));
             }
             (None, _) => self.talk = None,

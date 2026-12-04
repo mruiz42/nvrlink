@@ -113,6 +113,8 @@ pub struct Talk {
     pub key: ChannelKey,
     /// The rules it was asked with (recorder or single camera): asked again if that changes.
     pub recorder: bool,
+    /// Asked with the button forced on ("Always show"): asked again if that changes.
+    pub forced: bool,
     repaint: Repaint,
     shared: Arc<Mutex<Shared>>,
     hold: Hold,
@@ -156,13 +158,15 @@ pub fn fake_mode() -> Option<bool> {
 impl Talk {
     /// Ask the camera behind `opts` whether it talks, and in which format. `recorder`: the
     /// device is an NVR (several channels), where only an ability entry naming the channel
-    /// counts and an unlisted channel isn't asked.
+    /// counts. An unlisted recorder channel is never offered under Auto; it is asked for its
+    /// format only when `forced` (the user chose "Always show"), once, without retries.
     pub fn start(
         rt: &tokio::runtime::Handle,
         repaint: Repaint,
         key: ChannelKey,
         opts: LiveOpts,
         recorder: bool,
+        forced: bool,
     ) -> Self {
         let shared: Arc<Mutex<Shared>> = Arc::default();
         let st = shared.clone();
@@ -173,7 +177,7 @@ impl Talk {
         let asking = rt.spawn(async move {
             let mut wait = ASK_RETRY_FIRST;
             let config = loop {
-                match ask(&o, recorder).await {
+                match ask(&o, recorder, forced).await {
                     Ok(a) => {
                         log::info!(
                             "talk on channel {}: {}",
@@ -197,12 +201,18 @@ impl Talk {
             let mut s = st.lock().unwrap();
             s.available = Some(config.offered);
             s.config = config.config;
+            // A press while asking showed "still checking": now say what was found.
+            if s.still_asking {
+                s.still_asking = false;
+                s.not_offered = s.config.is_none();
+            }
             drop(s);
             rp();
         });
         Self {
             key,
             recorder,
+            forced,
             repaint,
             shared,
             hold: Hold::default(),
@@ -227,6 +237,7 @@ impl Talk {
         Self {
             key,
             recorder: false,
+            forced: false,
             repaint,
             shared: Arc::new(Mutex::new(shared)),
             hold: Hold::default(),
@@ -426,12 +437,17 @@ struct Answer {
     offered: bool,
     /// The format to send in, when the camera gave one we can use. On a recorder channel
     /// the recorder doesn't list, this can be set while `offered` is false: the recorder
-    /// answers the talk query for every channel, so it's kept only for "Always show".
+    /// answers the talk query for every channel, so it's asked (and kept) only for
+    /// "Always show".
     config: Option<TalkConfig>,
 }
 
 /// Whether the camera behind `opts` talks, and the talk config to use.
-async fn ask(opts: &LiveOpts, recorder: bool) -> anyhow::Result<Answer> {
+async fn ask(opts: &LiveOpts, recorder: bool, forced: bool) -> anyhow::Result<Answer> {
+    const NO: Answer = Answer {
+        offered: false,
+        config: None,
+    };
     let cam = pipeline::connect(opts).await?;
     let listed = match talk_listing(&cam.get_abilityinfo().await?, opts.channel, recorder) {
         Listing::ReadOnly => {
@@ -447,8 +463,30 @@ async fn ask(opts: &LiveOpts, recorder: bool) -> anyhow::Result<Answer> {
     // An NVR answers the talk query for fixed cameras too: on a recorder, unlisted means
     // not offered, whatever the reply says (the reply is still kept for "Always show").
     let trusted = listed || !recorder;
-    if recorder && !listed {
+    if !trusted {
         log::info!("talk: the recorder lists no two-way audio for this channel");
+        if !forced {
+            // Decided at once: Auto never shows it, so there is nothing to ask.
+            return Ok(NO);
+        }
+        // "Always show": take the format if the recorder gives one, and settle on any
+        // failure (no retries for a channel the recorder doesn't list).
+        return Ok(
+            match tokio::time::timeout(ASK_TIMEOUT, cam.talk_ability()).await {
+                Ok(Ok(ability)) => Answer {
+                    offered: false,
+                    config: talk_config(&ability, opts.channel),
+                },
+                Ok(Err(e)) => {
+                    log::info!("talk: forced on, but the talk query failed: {e}");
+                    NO
+                }
+                Err(_) => {
+                    log::info!("talk: forced on, but the talk query got no answer");
+                    NO
+                }
+            },
+        );
     }
     let reply = match tokio::time::timeout(ASK_TIMEOUT, cam.talk_ability()).await {
         Ok(reply) => reply,
