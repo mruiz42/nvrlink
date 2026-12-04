@@ -27,6 +27,7 @@ mod settings;
 mod settings_ui;
 mod snapshot;
 mod talk;
+mod tune_ui;
 mod zoom;
 
 use std::net::IpAddr;
@@ -69,6 +70,8 @@ OPTIONS:
                              (FROM/TO: slot:N, cam:N, bell:N or sidebar; FROM alone hovers)
     --open-settings <SECTION> Developer aid: start on the Settings page
                              (account, video, display, alerts or about)
+    --open-panel <TAB>       Developer aid: open the right panel on this tab
+                             (alerts or tune)
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
     --screenshot-after <S>   [default: 5]
 
@@ -91,6 +94,7 @@ struct Args {
     playback: bool,
     allow_unencrypted: bool,
     open_settings: Option<settings_ui::Section>,
+    open_panel: Option<app::RightTab>,
     test_drag: Option<String>,
     screenshot: Option<PathBuf>,
     screenshot_after: f32,
@@ -124,6 +128,7 @@ fn parse_args() -> Result<Args> {
         playback: false,
         allow_unencrypted: false,
         open_settings: None,
+        open_panel: None,
         test_drag: None,
         screenshot: None,
         screenshot_after: 5.0,
@@ -167,6 +172,13 @@ fn parse_args() -> Result<Args> {
                 a.open_settings = Some(
                     settings_ui::Section::parse(&v)
                         .with_context(|| format!("unknown settings section {v}"))?,
+                );
+            }
+            "--open-panel" => {
+                let v = val()?;
+                a.open_panel = Some(
+                    app::RightTab::parse(&v)
+                        .with_context(|| format!("unknown panel {v}; use alerts or tune"))?,
                 );
             }
             "--test-drag" => a.test_drag = Some(val()?),
@@ -365,6 +377,7 @@ fn main() -> Result<()> {
                 panel_open,
                 settings,
                 open_settings: args.open_settings,
+                open_panel: args.open_panel,
                 stream_override: args.stream,
                 hw: args.hw,
                 repaint,

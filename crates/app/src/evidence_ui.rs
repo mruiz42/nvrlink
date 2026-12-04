@@ -151,7 +151,16 @@ pub fn picture_view(ui: &mut Ui, tex: &TextureHandle, ev: &Evidence, max_w: f32)
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
         Color32::WHITE,
     );
-    paint_boxes(ui.painter(), ev, rect, crate::render::FULL_VIEW, 1.0, true);
+    // Text over a small picture is unreadable and spills out of it; the list says it all.
+    let labels = rect.width() >= 400.0;
+    paint_boxes(
+        ui.painter(),
+        ev,
+        rect,
+        crate::render::FULL_VIEW,
+        1.0,
+        labels,
+    );
 }
 
 /// One line per box of the best frame: what, how sure, how big, whether it moved, and why

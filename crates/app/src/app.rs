@@ -64,6 +64,25 @@ struct SnapshotNotice {
     shown_until: Instant,
 }
 
+/// The right panel's tabs in live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightTab {
+    #[default]
+    Alerts,
+    Tune,
+}
+
+impl RightTab {
+    /// From `--open-panel`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "alerts" => Some(Self::Alerts),
+            "tune" => Some(Self::Tune),
+            _ => None,
+        }
+    }
+}
+
 /// Thumbnail textures kept for the alert list.
 const THUMBS_MAX: usize = 64;
 /// Height of an alert row without and with a thumbnail.
@@ -303,6 +322,8 @@ pub struct Init {
     pub settings: Settings,
     /// `--open-settings`: start on this Settings section.
     pub open_settings: Option<settings_ui::Section>,
+    /// `--open-panel`: open the right panel on this tab.
+    pub open_panel: Option<RightTab>,
     /// `--stream`: this stream on every tile, overriding the setting and pins.
     pub stream_override: Option<StreamKind>,
     /// From `--hw`: `Off` overrides the setting for this run.
@@ -470,6 +491,9 @@ pub struct App {
     thumbs: crate::evidence::Lru<u64, egui::TextureHandle>,
     /// The enlarged detection window, when open.
     detail: Option<crate::evidence_ui::Detail>,
+    /// Which tab the right panel shows in live mode, and what the Tune AI tab keeps.
+    right_tab: RightTab,
+    tune: crate::tune_ui::TuneUi,
     /// `NVRLINK_FAKE_LABELS` (test clips only).
     fake_labels: Option<FakeLabels>,
 }
@@ -655,6 +679,8 @@ impl App {
             just_judged: HashMap::new(),
             thumbs: crate::evidence::Lru::new(THUMBS_MAX),
             detail: None,
+            right_tab: init.open_panel.unwrap_or_default(),
+            tune: Default::default(),
             fake_labels: None,
             channels: init.channels,
             running: HashMap::new(),
@@ -674,7 +700,7 @@ impl App {
             arrangement: init.arrangement,
             storage_key: init.storage_key,
             sidebar: init.sidebar,
-            panel_open: init.panel_open,
+            panel_open: init.panel_open || init.open_panel.is_some(),
             alerts: Alerts::default(),
             notifier: Notifier::new(),
             flash: HashMap::new(),
@@ -3300,7 +3326,7 @@ impl App {
         }
         if !key.contains('@')
             && let Some(ev) = self.evidence.latest(key.split('#').next().unwrap_or(key))
-            && (self.settings.labels.show_boxes || ev.test)
+            && (self.settings.labels.show_boxes || ev.test || self.tuning(key))
         {
             let video = fit(rect, res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32));
             let view = if alone {
@@ -3997,6 +4023,15 @@ impl App {
             enlarge: fake::enlarge_requested(),
         });
         self.panel_open = true;
+        self.arrangement
+            .select(&fake::no_ai_key(self.channels.len()));
+        if self.right_tab == RightTab::Tune {
+            // The tab's screenshot should show the sliders: Custom, equal to the preset.
+            let tuning = crate::settings::Tuning::from_preset(self.settings.labels.sensitivity);
+            self.settings
+                .labels
+                .set_custom(&fake::no_ai_key(self.channels.len()), Some(tuning));
+        }
         self.settings.labels.enabled = true;
         self.settings.labels.show_boxes = true;
         // Nothing real happens in a screenshot run: no desktop notification, no chime.
@@ -4065,6 +4100,7 @@ impl App {
             })
             .flatten();
         self.labeler.sync_model(want);
+        self.labeler.set_log_checks(self.settings.labels.log_checks);
         self.sync_preroll();
         // Re-checks and event closes come from the merger's clock: wake up once a second
         // while it may matter, also when the detector stopped (held kinds still must pass).
@@ -4077,19 +4113,11 @@ impl App {
     /// labels (their events show frames from just before the alert).
     fn sync_preroll(&self) {
         for (rkey, r) in &self.running {
-            let on = !rkey.contains('@') && {
-                let key = rkey.split('#').next().unwrap_or("");
-                self.channels
-                    .iter()
-                    .find(|c| c.key == key)
-                    .and_then(|c| match &c.source {
-                        Source::Live(o) => key.rsplit_once("ch").map(|(prefix, _)| {
-                            self.label_mode(prefix, key, o.channel) != crate::settings::Mode::Camera
-                        }),
-                        _ => None,
-                    })
-                    .unwrap_or(false)
-            };
+            let on = self.settings.labels.pre_event
+                && !rkey.contains('@')
+                && self
+                    .mode_of_key(rkey.split('#').next().unwrap_or(""))
+                    .is_some_and(|m| m != crate::settings::Mode::Camera);
             r.tile.set_preroll(on);
         }
     }
@@ -4137,12 +4165,24 @@ impl App {
     /// Where to take a burst's frames: the camera's own running tile (live, any stream, also
     /// while hidden for a few seconds), else a headless sub-stream fetch for a live camera.
     fn burst_for(&self, key: ChannelKey, event: u64) -> Burst {
+        let source = self.frame_source(&key);
+        let cfg = labeler::config_for(&self.settings.labels, &self.settings.alerts, &key);
+        Burst {
+            key,
+            event,
+            source,
+            cfg,
+        }
+    }
+
+    /// The tile or headless fetch a check of `key` reads its frames from.
+    fn frame_source(&self, key: &str) -> Option<FrameSource> {
         let tile = ["#hd", "#sd", ""]
             .iter()
             .filter_map(|tag| self.running.get(&format!("{key}{tag}")))
             .map(|r| &r.tile)
             .find(|t| !t.stopped());
-        let source = match (tile, self.channels.iter().find(|c| c.key == key)) {
+        match (tile, self.channels.iter().find(|c| c.key == key)) {
             (Some(t), _) => Some(FrameSource::Tile(t.clone())),
             (
                 None,
@@ -4150,15 +4190,68 @@ impl App {
                     source: Source::Live(o),
                     ..
                 }),
-            ) => Some(FrameSource::Headless(labeler::headless_opts(o))),
+            ) => {
+                let stream = match self.settings.labels.check_stream_for(key) {
+                    crate::settings::CheckStream::Sub => StreamKind::Sub,
+                    crate::settings::CheckStream::Main => StreamKind::Main,
+                };
+                Some(FrameSource::Headless(labeler::headless_opts(o, stream)))
+            }
             _ => None,
+        }
+    }
+
+    /// Where the labels of camera `key` (a live or fake-device camera) come from now.
+    fn mode_of_key(&self, key: &str) -> Option<crate::settings::Mode> {
+        self.channels.iter().find(|c| c.key == key)?;
+        let (prefix, n) = key.rsplit_once("ch")?;
+        Some(self.label_mode(prefix, key, n.parse().ok()?))
+    }
+
+    /// The Tune AI tab is open on camera `key` (a tile key, maybe with a stream tag).
+    fn tuning(&self, key: &str) -> bool {
+        self.panel_open
+            && self.right_tab == RightTab::Tune
+            && !self.playback_on
+            && self.arrangement.selected() == key.split('#').next()
+    }
+
+    /// The Tune AI tab: the selected camera's limits, Test now and its last check.
+    fn tune_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(key) = self.arrangement.selected().map(str::to_owned) else {
+            ui.add_space(6.0);
+            ui.weak("Click a camera to tune how nvrlink judges it.");
+            return;
         };
-        let cfg = labeler::config_for(&self.settings.labels, &self.settings.alerts, &key);
-        Burst {
-            key,
-            event,
-            source,
-            cfg,
+        let Some(name) = self.channel(&key).map(|c| c.name.clone()) else {
+            return;
+        };
+        let mode = self
+            .mode_of_key(&key)
+            .unwrap_or(crate::settings::Mode::Camera);
+        let ev = self.evidence.latest(&key).cloned();
+        let action = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.tune.show(
+                    ui,
+                    crate::tune_ui::TuneCtx {
+                        key: &key,
+                        name: &name,
+                        mode,
+                        labels: &mut self.settings.labels,
+                        alerts: &mut self.settings.alerts,
+                        evidence: ev.as_ref(),
+                        test: self.labeler.test_state(&key),
+                        detector_ready: self.labeler.ready(),
+                    },
+                )
+            })
+            .inner;
+        if let Some(crate::tune_ui::TuneAction::TestNow) = action {
+            let source = self.frame_source(&key);
+            let cfg = labeler::config_for(&self.settings.labels, &self.settings.alerts, &key);
+            self.labeler.test(key, source, cfg);
         }
     }
 }
@@ -4311,10 +4404,20 @@ impl eframe::App for App {
                 .show(ui, |ui| match (&mut self.playback, self.playback_on) {
                     (Some(pb), true) => pb.event_list(ui, &rows),
                     _ => {
-                        self.alert_list(ui);
-                        // Alerts count as seen once the pointer is over the list.
-                        if ui.ui_contains_pointer() {
-                            self.alerts.mark_seen();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.right_tab, RightTab::Alerts, "Alerts");
+                            ui.selectable_value(&mut self.right_tab, RightTab::Tune, "Tune AI");
+                        });
+                        match self.right_tab {
+                            RightTab::Alerts => {
+                                self.alert_list(ui);
+                                // Alerts count as seen once the pointer is over the list.
+                                if ui.ui_contains_pointer() {
+                                    self.alerts.mark_seen();
+                                }
+                            }
+                            RightTab::Tune => self.tune_tab(ui),
                         }
                     }
                 });

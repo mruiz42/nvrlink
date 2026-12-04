@@ -125,6 +125,8 @@ struct Job {
     deadline: Instant,
     /// For the log: where the frames came from.
     via: &'static str,
+    /// A "Test now" check: reported as evidence only, never to the merger.
+    test: bool,
 }
 
 impl Job {
@@ -211,6 +213,7 @@ enum Msg {
         result: Result<(CheckReport, Option<Picture>), String>,
         ms: u32,
         via: &'static str,
+        test: bool,
     },
     /// The thread gave up (too many panics).
     Died { epoch: u64, why: String },
@@ -338,6 +341,7 @@ fn worker_main(
             result,
             ms,
             via: job.via,
+            test: job.test,
         });
         if panics >= MAX_PANICS {
             return send(Msg::Died {
@@ -510,6 +514,7 @@ fn submit(shared: &Shared, tx: &Sender<Msg>, epoch: u64, job: Job) {
             result: Err("busy".into()),
             ms: 0,
             via: job.via,
+            test: job.test,
         });
     }
 }
@@ -528,6 +533,14 @@ struct Worker {
 struct Inflight {
     event: u64,
     cancel: Arc<AtomicBool>,
+}
+
+/// Where a camera's "Test now" stands, until its result arrives as evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestState {
+    Running,
+    /// No result: the reason, for the user ("no video", "busy", ...).
+    Failed(String),
 }
 
 /// Owner of the detector thread, the merger and the bursts in flight. Lives in the app.
@@ -553,6 +566,12 @@ pub struct Labeler {
     /// Failed verdicts that need no epoch: no worker, nothing to capture, or a burst
     /// cancelled when the worker stopped. Handed to the merger by the next [`Labeler::poll`].
     failed: Vec<(ChannelKey, u64, &'static str)>,
+    /// "Test now" checks in flight, one per camera; apart from `inflight` so a test never
+    /// cancels an event's burst nor reaches the merger.
+    tests: HashMap<ChannelKey, Inflight>,
+    /// How each camera's last test stands (see [`Labeler::test_state`]).
+    test_states: HashMap<ChannelKey, TestState>,
+    next_test: u64,
     /// What judged checks saw, for the UI to take with [`Labeler::take_evidence`].
     evidence: Vec<Arc<Evidence>>,
     /// Write every check to the log (`nvrlink::checks`).
@@ -577,6 +596,9 @@ impl Labeler {
             fetches: HashMap::new(),
             headless: HashMap::new(),
             failed: Vec::new(),
+            tests: HashMap::new(),
+            test_states: HashMap::new(),
+            next_test: 0,
             evidence: Vec::new(),
             log_checks: true,
         }
@@ -584,6 +606,17 @@ impl Labeler {
 
     pub fn state(&self) -> &RunState {
         &self.state
+    }
+
+    /// Whether each check is written to the log, one summary line and the boxes per frame.
+    pub fn set_log_checks(&mut self, on: bool) {
+        self.log_checks = on;
+    }
+
+    /// How the camera's last "Test now" stands; `None` once its result is in the evidence
+    /// (or when none ran).
+    pub fn test_state(&self, key: &str) -> Option<&TestState> {
+        self.test_states.get(key)
     }
 
     /// Takes the evidence of the checks judged since the last call (oldest first).
@@ -646,6 +679,14 @@ impl Labeler {
             }
             !gone
         });
+        self.tests.retain(|key, f| {
+            let gone = key.starts_with(prefix);
+            if gone {
+                f.cancel.store(true, Ordering::Relaxed);
+            }
+            !gone
+        });
+        self.test_states.retain(|key, _| !key.starts_with(prefix));
         self.merger.forget(prefix);
         self.headless.retain(|key, _| !key.starts_with(prefix));
         self.failed.retain(|(key, ..)| !key.starts_with(prefix));
@@ -658,6 +699,12 @@ impl Labeler {
             f.cancel.store(true, Ordering::Relaxed);
             self.failed.push((key, f.event, "cancelled"));
         }
+        // A cancelled test has no verdict to give: it just stops.
+        for f in self.tests.values() {
+            f.cancel.store(true, Ordering::Relaxed);
+        }
+        self.tests.clear();
+        self.test_states.clear();
     }
 
     /// Whether the merger follows an open event (its clock must keep ticking).
@@ -709,6 +756,21 @@ impl Labeler {
                     result,
                     ms,
                     via,
+                    test: true,
+                    ..
+                } => {
+                    if self.tests.get(&key).is_none_or(|f| f.event != event) {
+                        continue; // cancelled or replaced meanwhile
+                    }
+                    self.tests.remove(&key);
+                    self.finish_test(key, result, ms, via);
+                }
+                Msg::Done {
+                    key,
+                    event,
+                    result,
+                    ms,
+                    via,
                     ..
                 } => {
                     if self.inflight.get(&key).is_none_or(|f| f.event != event) {
@@ -716,19 +778,9 @@ impl Labeler {
                     }
                     self.inflight.remove(&key);
                     let verdict = self.judged(&key, event, &result, ms, via);
-                    self.log_check(&key, event, &result, ms, via);
+                    self.log_check(&key, Some(event), &result, ms, via);
                     if let Ok((report, picture)) = result {
-                        self.evidence.push(Arc::new(Evidence {
-                            key: key.clone(),
-                            event: Some(event),
-                            test: false,
-                            at: Instant::now(),
-                            wall: crate::clock::now_display(),
-                            via,
-                            total_ms: ms,
-                            report,
-                            picture: picture.map(Arc::new),
-                        }));
+                        self.push_evidence(&key, Some(event), report, picture, ms, via);
                     }
                     out.extend(self.merger.on_verdict(&key, event, verdict));
                 }
@@ -739,6 +791,48 @@ impl Labeler {
             out.extend(self.merger.on_verdict(&key, event, Verdict::Failed));
         }
         out
+    }
+
+    fn push_evidence(
+        &mut self,
+        key: &str,
+        event: Option<u64>,
+        report: CheckReport,
+        picture: Option<Picture>,
+        ms: u32,
+        via: &'static str,
+    ) {
+        self.evidence.push(Arc::new(Evidence {
+            key: key.to_owned(),
+            event,
+            test: event.is_none(),
+            at: Instant::now(),
+            wall: crate::clock::now_display(),
+            via,
+            total_ms: ms,
+            report,
+            picture: picture.map(Arc::new),
+        }));
+    }
+
+    /// A "Test now" check came back: its result is evidence only, or a failure to show.
+    fn finish_test(
+        &mut self,
+        key: ChannelKey,
+        result: Result<(CheckReport, Option<Picture>), String>,
+        ms: u32,
+        via: &'static str,
+    ) {
+        self.log_check(&key, None, &result, ms, via);
+        match result {
+            Ok((report, picture)) => {
+                self.test_states.remove(&key);
+                self.push_evidence(&key, None, report, picture, ms, via);
+            }
+            Err(why) => {
+                self.test_states.insert(key, TestState::Failed(why));
+            }
+        }
     }
 
     fn fail_worker(&mut self, why: String) {
@@ -753,7 +847,7 @@ impl Labeler {
     fn log_check(
         &self,
         key: &str,
-        event: u64,
+        event: Option<u64>,
         result: &Result<(CheckReport, Option<Picture>), String>,
         ms: u32,
         via: &str,
@@ -766,8 +860,8 @@ impl Labeler {
             Ok((report, _)) => {
                 let header = detect::report::LogHeader {
                     camera: key,
-                    event: Some(event),
-                    test: false,
+                    event,
+                    test: event.is_none(),
                     via,
                     total_ms: ms,
                 };
@@ -776,7 +870,8 @@ impl Labeler {
                 }
             }
             Err(why) => {
-                log::info!(target: TARGET, "check cam={key} event={event} failed: {why} ({via})");
+                let what = event.map_or("test".to_owned(), |e| format!("event={e}"));
+                log::info!(target: TARGET, "check cam={key} {what} failed: {why} ({via})");
             }
         }
     }
@@ -826,28 +921,60 @@ impl Labeler {
 
     /// Starts capturing and judging `burst`. The answer comes through [`Labeler::poll`].
     pub fn start(&mut self, burst: Burst) {
+        self.launch(burst, false);
+    }
+
+    /// Runs one check of `key` right away with `cfg` (the tuning being edited), apart from
+    /// any event: a burst in flight keeps going, and the result never reaches the merger or
+    /// the alert list. Follow it with [`Labeler::test_state`] and the evidence.
+    pub fn test(&mut self, key: ChannelKey, source: Option<FrameSource>, cfg: CheckConfig) {
+        self.next_test += 1;
+        let event = self.next_test;
+        // A headless fetch for the same camera would share its preview handle with the
+        // event burst's: one's stop would end the other's stream.
+        let headless = matches!(source, Some(FrameSource::Headless(_)));
+        if headless && self.inflight.contains_key(&key) {
+            self.test_states
+                .insert(key, TestState::Failed("busy with an event".into()));
+            return;
+        }
+        let burst = Burst {
+            key,
+            event,
+            source,
+            cfg,
+        };
+        self.launch(burst, true);
+    }
+
+    fn launch(&mut self, burst: Burst, test: bool) {
         let Burst {
             key,
             event,
             source,
             cfg,
         } = burst;
-        if let Some(old) = self.inflight.remove(&key) {
+        let table = if test {
+            &mut self.tests
+        } else {
+            &mut self.inflight
+        };
+        if let Some(old) = table.remove(&key) {
             old.cancel.store(true, Ordering::Relaxed);
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let Some(w) = &self.worker else {
-            return self.answer(key, event, "the model isn't ready");
+            return self.answer(key, event, test, "the model isn't ready");
         };
         let (epoch, shared) = (w.epoch, w.shared.clone());
         let (tile, slot, via, headless, launch) = match source {
-            None => return self.answer(key, event, "no video"),
+            None => return self.answer(key, event, test, "no video"),
             Some(FrameSource::Tile(t)) => (t, None, "tile tap", false, None),
             Some(FrameSource::Headless(opts)) => {
                 let prefix = key.rsplit_once('/').map_or(key.as_str(), |(p, _)| p);
                 let counter = self.fetches.entry(prefix.to_owned()).or_default();
                 let Some(slot) = Slot::take(counter) else {
-                    return self.answer(key, event, "busy");
+                    return self.answer(key, event, test, "busy");
                 };
                 self.next_headless += 1;
                 let tile = Tile::new(HEADLESS_TILE_ID + self.next_headless, key.clone());
@@ -862,7 +989,13 @@ impl Labeler {
                 )
             }
         };
-        self.inflight.insert(
+        let table = if test {
+            self.test_states.insert(key.clone(), TestState::Running);
+            &mut self.tests
+        } else {
+            &mut self.inflight
+        };
+        table.insert(
             key.clone(),
             Inflight {
                 event,
@@ -886,6 +1019,7 @@ impl Labeler {
                         result: Err("busy".into()),
                         ms: 0,
                         via,
+                        test,
                     });
                     return repaint();
                 }
@@ -904,6 +1038,7 @@ impl Labeler {
                         result: Err(why.into()),
                         ms: 0,
                         via,
+                        test,
                     });
                     return repaint();
                 }
@@ -916,6 +1051,7 @@ impl Labeler {
                 cancel,
                 deadline: Instant::now() + JOB_DEADLINE,
                 via,
+                test,
             };
             submit(&shared, &tx, epoch, job);
             repaint();
@@ -927,8 +1063,12 @@ impl Labeler {
     /// worker runs, and leaves nothing behind.
     ///
     /// [`poll`]: Labeler::poll
-    fn answer(&mut self, key: ChannelKey, event: u64, why: &'static str) {
-        self.failed.push((key, event, why));
+    fn answer(&mut self, key: ChannelKey, event: u64, test: bool, why: &'static str) {
+        if test {
+            self.test_states.insert(key, TestState::Failed(why.into()));
+        } else {
+            self.failed.push((key, event, why));
+        }
         (self.repaint)();
     }
 }
@@ -942,6 +1082,16 @@ pub fn config_for(labels: &Labels, alerts: &Alerts, key: &str) -> CheckConfig {
         Sensitivity::High => Preset::High,
     };
     let mut cfg = CheckConfig::preset(preset);
+    if let Some(t) = labels.tuning_for(key) {
+        for (rule, c) in cfg.rules.iter_mut().zip([t.person, t.vehicle, t.animal]) {
+            rule.score = c.score;
+            // Percent of the picture height here, a fraction in the check.
+            rule.min_size = c.min_size_pct / 100.0;
+        }
+        // TODO(tracker): `t.movement` (box heights) takes effect once the check has the
+        // tracker's movement test; the luma test of 0.6.0 has no such knob.
+    }
+    cfg.crops.enabled = labels.hd_crops;
     let kinds = alerts.kinds_for(key);
     for label in [
         detect::Label::Person,
@@ -958,11 +1108,10 @@ pub fn headless_handle(channel: u8) -> u32 {
     HEADLESS_HANDLE_BASE + u32::from(channel)
 }
 
-/// Options for a headless fetch: the camera's own, on the sub stream with a handle of its
-/// own (so it can't replace a tile's stream on the same connection).
-pub fn headless_opts(live: &LiveOpts) -> LiveOpts {
+/// Options for a headless fetch: the camera's own, on `stream` with a handle of its own (so it can't replace a tile's stream on the same connection).
+pub fn headless_opts(live: &LiveOpts, stream: StreamKind) -> LiveOpts {
     LiveOpts {
-        stream: StreamKind::Sub,
+        stream,
         handle: Some(headless_handle(live.channel)),
         ..live.clone()
     }
@@ -1016,6 +1165,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(cancel)),
             deadline: Instant::now() + JOB_DEADLINE,
             via: "test",
+            test: false,
         }
     }
 
@@ -1264,6 +1414,125 @@ mod tests {
         assert!(shared.pop().is_some());
         submit(&shared, &tx, 1, heavy(4));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn custom_limits_at_the_preset_values_judge_like_the_preset() {
+        let alerts = Alerts::default();
+        for (sens, preset) in [
+            (Sensitivity::Low, Preset::Low),
+            (Sensitivity::Normal, Preset::Normal),
+            (Sensitivity::High, Preset::High),
+        ] {
+            let mut labels = Labels {
+                sensitivity: sens,
+                ..Labels::default()
+            };
+            let plain = config_for(&labels, &alerts, "a/ch0");
+            labels.set_custom("a/ch0", Some(crate::settings::Tuning::from_preset(sens)));
+            let custom = config_for(&labels, &alerts, "a/ch0");
+            for i in 0..3 {
+                assert!(
+                    (plain.rules[i].score - custom.rules[i].score).abs() < 1e-6,
+                    "{preset:?}"
+                );
+                assert!((plain.rules[i].min_size - custom.rules[i].min_size).abs() < 1e-6);
+            }
+            assert_eq!(plain.movement, custom.movement);
+        }
+    }
+
+    #[test]
+    fn custom_limits_and_hd_crops_reach_the_check() {
+        let mut labels = Labels::default();
+        let mut t = crate::settings::Tuning::from_preset(Sensitivity::Normal);
+        t.vehicle.score = 0.9;
+        t.vehicle.min_size_pct = 20.0;
+        labels.set_custom("a/ch0", Some(t));
+        labels.hd_crops = false;
+        let cfg = config_for(&labels, &Alerts::default(), "a/ch0");
+        let v = cfg.rules[detect::Label::Vehicle as usize];
+        assert!((v.score - 0.9).abs() < 1e-6 && (v.min_size - 0.2).abs() < 1e-6);
+        assert!(!cfg.crops.enabled);
+        // Another camera keeps the preset.
+        let other = config_for(&labels, &Alerts::default(), "a/ch1");
+        assert!(other.rules[detect::Label::Vehicle as usize].score < 0.9);
+    }
+
+    fn rig_with_worker() -> (tokio::runtime::Runtime, Labeler, Arc<AtomicBool>) {
+        let (rt, mut l) = labeler();
+        l.worker = Some(Worker {
+            epoch: 1,
+            shared: Shared::new(),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        l.inflight.insert(
+            "a/ch0".into(),
+            Inflight {
+                event: 7,
+                cancel: cancel.clone(),
+            },
+        );
+        (rt, l, cancel)
+    }
+
+    #[test]
+    fn a_test_check_leaves_an_event_burst_and_the_merger_alone() {
+        let (_rt, mut l, burst_cancel) = rig_with_worker();
+        // A test with no video fails on its own, without touching the burst.
+        l.test("a/ch0".into(), None, CheckConfig::preset(Preset::Normal));
+        assert_eq!(
+            l.test_state("a/ch0"),
+            Some(&TestState::Failed("no video".into()))
+        );
+        assert!(!burst_cancel.load(Ordering::Relaxed));
+        assert_eq!(l.inflight["a/ch0"].event, 7);
+        assert!(l.poll().is_empty(), "no merger action from a failed test");
+        // A test result arrives: evidence only, flagged as a test.
+        l.tests.insert(
+            "a/ch0".into(),
+            Inflight {
+                event: 3,
+                cancel: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        l.tx.send(Msg::Done {
+            epoch: 1,
+            key: "a/ch0".into(),
+            event: 3,
+            result: Ok((CheckReport::default(), None)),
+            ms: 5,
+            via: "test",
+            test: true,
+        })
+        .unwrap();
+        assert!(l.poll().is_empty(), "no merger action from a test result");
+        let ev = l.take_evidence();
+        assert_eq!(ev.len(), 1);
+        assert!(ev[0].test && ev[0].event.is_none());
+        assert!(l.test_state("a/ch0").is_none());
+        assert!(
+            !burst_cancel.load(Ordering::Relaxed),
+            "the burst still runs"
+        );
+        assert_eq!(l.inflight["a/ch0"].event, 7);
+    }
+
+    #[test]
+    fn cancelling_everything_also_stops_tests() {
+        let (_rt, mut l, _) = rig_with_worker();
+        let cancel = Arc::new(AtomicBool::new(false));
+        l.tests.insert(
+            "a/ch0".into(),
+            Inflight {
+                event: 1,
+                cancel: cancel.clone(),
+            },
+        );
+        l.test_states.insert("a/ch0".into(), TestState::Running);
+        l.cancel_all();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(l.test_state("a/ch0").is_none());
     }
 
     #[test]

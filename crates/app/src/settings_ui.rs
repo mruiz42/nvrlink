@@ -978,6 +978,27 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
     group(ui, |ui| {
         toggle(
             ui,
+            &mut l.pre_event,
+            "Look at the moments before an alert",
+            "Keeps the last second or so of each camera that uses nvrlink's labels, so a \
+             check can see what came into view before the alert. Uses a little memory.",
+        );
+        toggle(
+            ui,
+            &mut l.hd_crops,
+            "Look closer at small moving objects",
+            "Also checks crops of small moving areas at the video's own resolution, which \
+             finds far-away people and cars. A bit more work per check.",
+        );
+        toggle(
+            ui,
+            &mut l.log_checks,
+            "Write every check to the log file",
+            "One line per check and one per picture with boxes, so a verdict can be explained \
+             afterwards. Starts with \"check cam=\".",
+        );
+        toggle(
+            ui,
             &mut l.show_boxes,
             "Show detection boxes on tiles",
             "Draws what the last check saw on the camera's tile for ten seconds: solid \
