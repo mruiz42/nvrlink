@@ -13,6 +13,7 @@ pub mod catalog;
 pub mod moving;
 pub mod post;
 pub mod pre;
+pub mod track;
 pub mod verify;
 
 use std::fmt;
