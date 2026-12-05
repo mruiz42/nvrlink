@@ -1,0 +1,49 @@
+name: Bug report
+description: Something doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Before posting, remove passwords, IP addresses, serial
+        numbers and camera pictures** from everything below.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: nvrlink version
+      description: Settings → About, or the release file name.
+      placeholder: "0.6.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Device model and firmware
+      description: The NVR or camera, if it matters.
+      placeholder: "Model and firmware version, from the device's info page"
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        The relevant part of the log: `~/Library/Logs/nvrlink` (macOS),
+        `%LOCALAPPDATA%\nvrlink\logs` (Windows) or `~/.local/state/nvrlink` (Linux).
+        Don't paste `RUST_LOG=trace` logs: they contain login hashes.
+      render: text
