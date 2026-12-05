@@ -269,7 +269,8 @@ fn main() -> Result<()> {
     };
     let keys: Vec<String> = channels.iter().map(|c| c.key.clone()).collect();
     let arrange_opts = ArrangeOpts {
-        fresh: args.fresh,
+        // A screenshot never reuses a saved layout.
+        fresh: args.fresh || args.screenshot.is_some(),
         layout: args.layout.clone(),
         page: args.page,
     };
@@ -277,7 +278,8 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("nvrlink")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_icon(app_icon()),
         renderer: eframe::Renderer::Wgpu,
         multisampling: 0,
         depth_buffer: 0,
@@ -312,15 +314,21 @@ fn main() -> Result<()> {
                 .storage
                 .and_then(|s| eframe::get_value(s, login::STORAGE_KEY));
             // Devices signed in to before; from 0.4 and earlier, the one last connection.
-            let known: Vec<login::Remembered> = cc
-                .storage
-                .and_then(|s| eframe::get_value(s, login::DEVICES_KEY))
-                .unwrap_or_else(|| {
-                    last.iter()
-                        .filter(|r| !r.host.is_empty())
-                        .cloned()
-                        .collect()
-                });
+            // A screenshot starts from defaults: the saved device list, settings and
+            // panels belong to whoever last used the app, and the picture should not.
+            let shot = args.screenshot.is_some();
+            let known: Vec<login::Remembered> = if shot {
+                Vec::new()
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value(s, login::DEVICES_KEY))
+                    .unwrap_or_else(|| {
+                        last.iter()
+                            .filter(|r| !r.host.is_empty())
+                            .cloned()
+                            .collect()
+                    })
+            };
             // 0.4 kept one arrangement per device: carry the last device's over once.
             let old_key = last
                 .as_ref()
@@ -352,18 +360,29 @@ fn main() -> Result<()> {
                 }
                 login::LoginForm::new(r, connect_opts)
             });
-            let sidebar = cc
-                .storage
-                .and_then(|s| eframe::get_value::<bool>(s, "sidebar"))
-                .unwrap_or(true);
-            let panel_open = cc
-                .storage
-                .and_then(|s| eframe::get_value::<bool>(s, "panel"))
-                .unwrap_or(true);
-            let settings: settings::Settings = cc
-                .storage
-                .and_then(|s| eframe::get_value(s, settings::STORAGE_KEY))
-                .unwrap_or_default();
+            let sidebar = if shot {
+                true
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value::<bool>(s, "sidebar"))
+                    .unwrap_or(true)
+            };
+            // Closed unless --open-panel asks for it (App::new ors that in). The saved
+            // choice would otherwise decide whether the alerts list covers the grid.
+            let panel_open = if shot {
+                false
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value::<bool>(s, "panel"))
+                    .unwrap_or(true)
+            };
+            let settings: settings::Settings = if shot {
+                settings::Settings::default()
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value(s, settings::STORAGE_KEY))
+                    .unwrap_or_default()
+            };
 
             Ok(Box::new(app::App::new(app::Init {
                 channels,
@@ -398,6 +417,27 @@ fn main() -> Result<()> {
         Err(e) => log::error!("nvrlink stopped with an error: {e:#}"),
     }
     result
+}
+
+/// The window icon (`ci/make-icon.py`). 256px is enough for the Dock and the taskbar;
+/// the `.app` and the `.exe` carry the full set.
+fn app_icon() -> egui::IconData {
+    let bytes = include_bytes!("../../../assets/icon/256.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes[..]));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().expect("nvrlink icon is a png");
+    let mut buf = vec![0; reader.output_buffer_size().expect("icon size")];
+    let info = reader.next_frame(&mut buf).expect("nvrlink icon frame");
+    assert_eq!(
+        info.color_type,
+        png::ColorType::Rgba,
+        "nvrlink icon png is rgba"
+    );
+    egui::IconData {
+        rgba: buf[..info.buffer_size()].to_vec(),
+        width: info.width,
+        height: info.height,
+    }
 }
 
 #[cfg(test)]

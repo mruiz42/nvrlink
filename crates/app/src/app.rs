@@ -1875,6 +1875,19 @@ impl App {
             None if pb.ready() => pb.resume(),
             None => {}
         }
+        // After the open/resume above, which would otherwise cover the timeline with
+        // "Loading…" while a seek settles. File clips only: a real device is not seeded.
+        if fake::playback_requested() {
+            let files_only = !self.channels.is_empty() && self.channels.iter().all(|c| c.is_file());
+            if files_only {
+                let keys: Vec<_> = self.channels.iter().map(|c| c.key.clone()).collect();
+                if let Some(pb) = &mut self.playback {
+                    pb.seed_demo(&keys);
+                }
+            } else {
+                log::warn!("NVRLINK_FAKE_PLAYBACK works with --file test clips only; ignored");
+            }
+        }
     }
 
     /// Live cameras, for the playback queries.
@@ -4454,7 +4467,11 @@ impl eframe::App for App {
             }
         }
 
-        if self.start_playback && !self.cameras().is_empty() {
+        // File clips have no live camera, but `--playback` should still open the
+        // timeline (the README shot uses that, with a scripted day).
+        if self.start_playback
+            && (!self.cameras().is_empty() || self.channels.iter().any(|c| c.is_file()))
+        {
             self.start_playback = false;
             self.enter_playback();
         }
@@ -4691,8 +4708,10 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        // Fake devices must never reach the saved device list or settings.
-        if self.fake.is_some() {
+        // Fake devices must never reach the saved device list or settings. A
+        // `--screenshot` run uses defaults and must not write them back over the
+        // real ones.
+        if self.fake.is_some() || self.screenshot.is_some() {
             return;
         }
         eframe::set_value(storage, &self.storage_key, &self.arrangement);
