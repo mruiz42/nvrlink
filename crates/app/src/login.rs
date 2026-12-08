@@ -1009,7 +1009,6 @@ impl LoginForm {
         rt: &tokio::runtime::Handle,
         repaint: &pipeline::Repaint,
     ) -> Option<LoginEvent> {
-        let mut event = None;
         // Search the network in the Add device window, and on the full-screen form at
         // first run (nothing remembered to pick from instead).
         let first_run = !self.auto && self.devices.is_empty() && self.saved.host.is_empty();
@@ -1023,6 +1022,31 @@ impl LoginForm {
         if let Some(f) = &mut self.finder {
             f.poll();
         }
+        let event = self.poll(rt, repaint);
+        // Edited to another device or user: the offer (and the password it keeps) goes.
+        if self
+            .offer
+            .as_ref()
+            .is_some_and(|o| !o.applies(&self.host, &self.port, &self.user))
+        {
+            self.offer = None;
+        }
+        let busy = self.pending.is_some();
+        let pw_hint = if self.matches_saved() { "saved" } else { "" };
+        self.draw(ui, rt, repaint, busy, pw_hint);
+        event
+    }
+
+    /// The form's work that isn't drawing: start a sign-in that was waiting for the form
+    /// to open, and take the result of the one under way. The app also calls this while
+    /// its window is hidden, where `show` never runs. Returns an event once sign-in
+    /// succeeded.
+    pub fn poll(
+        &mut self,
+        rt: &tokio::runtime::Handle,
+        repaint: &pipeline::Repaint,
+    ) -> Option<LoginEvent> {
+        let mut event = None;
         if self.auto {
             self.auto = false;
             self.submit(rt, repaint.clone());
@@ -1084,17 +1108,18 @@ impl LoginForm {
                 }
             }
         }
-        // Edited to another device or user: the offer (and the password it keeps) goes.
-        if self
-            .offer
-            .as_ref()
-            .is_some_and(|o| !o.applies(&self.host, &self.port, &self.user))
-        {
-            self.offer = None;
-        }
-        let busy = self.pending.is_some();
-        let pw_hint = if self.matches_saved() { "saved" } else { "" };
+        event
+    }
 
+    /// The form's widgets (see `show`, which has taken any sign-in result first).
+    fn draw(
+        &mut self,
+        ui: &mut egui::Ui,
+        rt: &tokio::runtime::Handle,
+        repaint: &pipeline::Repaint,
+        busy: bool,
+        pw_hint: &str,
+    ) {
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
             if self.compact {
                 ui.weak("The address of an NVR or camera on your network");
@@ -1283,7 +1308,6 @@ impl LoginForm {
                 self.submit(rt, repaint.clone());
             }
         });
-        event
     }
 }
 

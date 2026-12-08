@@ -585,15 +585,18 @@ impl Playback {
         }
     }
 
-    /// Playback ran from the day shown into another one (past midnight, or on to a next
+    /// Playback ran from the day shown into a later one (past midnight, or on to a next
     /// recording days later): the timeline and the calendar go with it. Before this the
     /// playhead left the timeline and the readout kept the old date, so the time seemed
     /// to fall back to 00:00. A day picked in the calendar while playback is on another
     /// one stays as picked.
+    ///
+    /// Only forwards. A seek to the first seconds of a day starts at the key frame before
+    /// it, which can be late on the day before: that must not flip the timeline back.
     fn follow_day(&mut self, pos: i64) {
         let from = Day::from_local(self.last_seen.map_or(self.playhead, |(p, _)| p));
         let to = Day::from_local(pos);
-        if to == from || self.day != Some(from) {
+        if to <= from || self.day != Some(from) {
             return;
         }
         self.day = Some(to);
@@ -1861,6 +1864,20 @@ mod tests {
         // The (zoomed) timeline shows the playhead again.
         let (start, len) = pb.view;
         assert!((start..=start + len).contains(&2.0), "view {:?}", pb.view);
+    }
+
+    #[test]
+    fn a_key_frame_from_before_midnight_does_not_flip_the_day_back() {
+        let (_rt, mut pb, today, yesterday) = scripted_playback();
+        // A seek to the very start of today: the tile first says 00:00:00, then its
+        // first picture is the key frame 2 s earlier, on yesterday.
+        pb.seek(today.start());
+        pb.report_position(Some(today.start()));
+        pb.report_position(Some(today.start() - 2));
+        assert_eq!(pb.day, Some(today), "the day asked for stays");
+        assert_ne!(pb.day, Some(yesterday));
+        pb.report_position(Some(today.start() + 1));
+        assert_eq!(pb.day, Some(today));
     }
 
     #[test]

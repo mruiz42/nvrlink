@@ -64,8 +64,9 @@
 
 ### With the window minimized or covered
 - Alerts, AI checks, the cameras of a device that finishes signing in, and playback keep
-  working while the window is minimized or fully covered by other windows. All of that
-  used to wait until the window was shown again.
+  working while the window is minimized, fully covered by other windows or on another
+  workspace. All of that used to wait until the window was shown again. A pan/tilt move
+  or talk that was being held stops when the window goes out of sight.
 - When the window comes back after ten seconds or more, the log notes how long it was out
   of sight and how much video and sound arrived meanwhile.
 
