@@ -74,6 +74,8 @@ OPTIONS:
                              (account, video, display, alerts or about)
     --open-panel <TAB>       Developer aid: open the right panel on this tab
                              (alerts or tune)
+    --test-minimize <A:B>    Developer aid: minimize the window A seconds after start and
+                             bring it back B seconds later
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
     --screenshot-after <S>   [default: 5]
 
@@ -98,6 +100,8 @@ struct Args {
     open_settings: Option<settings_ui::Section>,
     open_panel: Option<app::RightTab>,
     test_drag: Option<String>,
+    /// Seconds until the window is minimized, then until it is brought back.
+    test_minimize: Option<(f32, f32)>,
     screenshot: Option<PathBuf>,
     screenshot_after: f32,
 }
@@ -132,6 +136,7 @@ fn parse_args() -> Result<Args> {
         open_settings: None,
         open_panel: None,
         test_drag: None,
+        test_minimize: None,
         screenshot: None,
         screenshot_after: 5.0,
     };
@@ -184,6 +189,14 @@ fn parse_args() -> Result<Args> {
                 );
             }
             "--test-drag" => a.test_drag = Some(val()?),
+            "--test-minimize" => {
+                let v = val()?;
+                let parsed = v
+                    .split_once(':')
+                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                a.test_minimize =
+                    Some(parsed.with_context(|| format!("--test-minimize wants A:B, got {v}"))?);
+            }
             "--screenshot" => a.screenshot = Some(PathBuf::from(val()?)),
             "--screenshot-after" => a.screenshot_after = val()?.parse()?,
             "-h" | "--help" => {
@@ -309,6 +322,20 @@ fn main() -> Result<()> {
             render::VideoRenderer::install(&rs);
             let ctx = cc.egui_ctx.clone();
             let repaint: pipeline::Repaint = Arc::new(move || ctx.request_repaint());
+            // `--test-minimize`: from a thread of its own, so it works whatever the app
+            // does (or doesn't do) while its window is hidden.
+            if let Some((after, hold)) = args.test_minimize {
+                let ctx = cc.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let root = egui::ViewportId::ROOT;
+                    std::thread::sleep(Duration::from_secs_f32(after));
+                    eprintln!("test minimize: minimizing");
+                    ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(true));
+                    std::thread::sleep(Duration::from_secs_f32(hold));
+                    eprintln!("test minimize: bringing the window back");
+                    ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(false));
+                });
+            }
 
             let last: Option<login::Remembered> = cc
                 .storage
