@@ -314,8 +314,9 @@ impl Merger {
 
     /// "Always watch" saw movement start (`active`) or end on camera `key` at device-local
     /// time `now`. It opens an event like a motion start, with a burst, but sends no Motion
-    /// edge: the watch only triggers checks. For a camera whose labels are nvrlink's
-    /// (`Nvrlink` or `Either`); `Camera` and `Both` ignore it.
+    /// edge: the watch only triggers checks. A start is taken for a camera whose labels are
+    /// nvrlink's (`Nvrlink` or `Either`); `Camera` and `Both` ignore it. An end is applied
+    /// to an existing event in every mode.
     pub fn on_watch(
         &mut self,
         key: &str,
@@ -325,7 +326,14 @@ impl Merger {
         now: i64,
     ) -> Vec<Action> {
         let mut out = Vec::new();
-        if !matches!(mode, Mode::Nvrlink | Mode::Either) {
+        // Only a start is gated on the mode. The mode is recomputed per frame and reads
+        // `Camera` for a moment while the model reloads, so an end must still reach an
+        // event the watch opened, or it would stay open for good.
+        let ours = matches!(mode, Mode::Nvrlink | Mode::Either);
+        if active && !ours {
+            return out;
+        }
+        if !active && self.cams.get(key).is_none_or(|c| c.event.is_none()) {
             return out;
         }
         let cam = self.cams.entry(key.to_owned()).or_default();
@@ -985,5 +993,18 @@ mod tests {
             r.watch(mode, true, 100);
             assert!(r.bursts.is_empty() && r.emitted.is_empty() && !r.m.has_events());
         }
+    }
+
+    #[test]
+    fn a_watch_end_closes_the_event_even_while_the_mode_reads_camera() {
+        let mut r = Rig::new();
+        r.watch(Mode::Nvrlink, true, 100);
+        r.verdict(1, found(&[Person]));
+        r.watch(Mode::Camera, false, 110);
+        assert_eq!(r.alerts()[0].end, Some(110));
+        for now in 111..200 {
+            r.tick(now);
+        }
+        assert!(!r.m.has_events(), "the event closed after its tail");
     }
 }

@@ -31,6 +31,9 @@ pub const MAX_WATCH_PER_DEVICE: usize = 4;
 const SAMPLE_EVERY: Duration = Duration::from_millis(200);
 /// How long the CPU figure averages over.
 const CPU_WINDOW: Duration = Duration::from_secs(3);
+/// Without a new picture this long, movement counts as ended: the stream stalled and its
+/// end would otherwise never come.
+const STALL_AFTER: Duration = Duration::from_secs(4);
 /// Wait before a stopped headless watch tile is started again.
 const RESTART_AFTER: Duration = Duration::from_secs(5);
 /// Ids of headless watch tiles; apart from the labeler's headless ids (1 << 33) and real ones.
@@ -183,6 +186,10 @@ struct Sampler {
     background: Background,
     gate: MotionGate,
     began: Instant,
+    /// Whether the last verdict was "movement" (its end is still owed).
+    active: bool,
+    /// When the last picture arrived.
+    last_frame: Instant,
 }
 
 impl Sampler {
@@ -191,7 +198,25 @@ impl Sampler {
             background: Background::new(),
             gate: MotionGate::new(),
             began: Instant::now(),
+            active: false,
+            last_frame: Instant::now(),
         }
+    }
+
+    /// Starts the model over (the picture source changed). `Some(false)` when movement was
+    /// open: its end must be sent now, since the old source will never deliver it.
+    fn restart(&mut self) -> Option<bool> {
+        let was_active = self.active;
+        *self = Self::new();
+        was_active.then_some(false)
+    }
+
+    /// `Some(false)` when movement is open but no picture came for [`STALL_AFTER`] before
+    /// `now`; the model starts over, as the stream may resume on a different scene.
+    fn stalled(&mut self, now: Instant) -> Option<bool> {
+        (self.active && now.duration_since(self.last_frame) >= STALL_AFTER)
+            .then(|| self.restart())
+            .flatten()
     }
 
     /// One picture's verdict: `Some(true)` movement began, `Some(false)` it ended.
@@ -202,9 +227,14 @@ impl Sampler {
             frame.width as usize,
             Cow::Borrowed(&frame.y),
         );
+        self.last_frame = Instant::now();
         let changed = self.background.update(&luma);
         let t_ms = self.began.elapsed().as_millis() as i64;
-        self.gate.feed(changed, t_ms)
+        let verdict = self.gate.feed(changed, t_ms);
+        if let Some(start) = verdict {
+            self.active = start;
+        }
+        verdict
     }
 }
 
@@ -224,15 +254,17 @@ async fn watch_task(
     let mut seen = 0;
     let (mut busy, mut window) = (Duration::ZERO, Instant::now());
     let (mut tile_id, mut next_try) = (first_tile, Instant::now());
-    let mut active = false;
+    let send = |active: bool| {
+        let _ = tx.send(Moved {
+            key: key.clone(),
+            active,
+        });
+        repaint();
+    };
     loop {
         if c.cancel.load(Ordering::Relaxed) {
-            if active {
-                let _ = tx.send(Moved {
-                    key: key.clone(),
-                    active: false,
-                });
-                repaint();
+            if sampler.restart().is_some() {
+                send(false);
             }
             return;
         }
@@ -267,9 +299,13 @@ async fn watch_task(
             .as_ref()
             .is_none_or(|(t, _)| source.as_ref().is_none_or(|s| !Arc::ptr_eq(s, t)))
         {
-            // A different picture source (or none): start the model over.
+            // A different picture source (or none): start the model over, and end movement
+            // the old source can no longer end.
             tapped = source.as_ref().map(|t| (t.clone(), t.tap()));
-            sampler = Sampler::new();
+            if sampler.restart().is_some() {
+                log::info!("watch: motion end on {key} (picture source changed)");
+                send(false);
+            }
             seen = 0;
         }
         let began = Instant::now();
@@ -279,17 +315,15 @@ async fn watch_task(
         {
             seen = seq;
             if let Some(start) = sampler.feed(&frame) {
-                active = start;
                 log::info!(
                     "watch: motion {} on {key}",
                     if start { "start" } else { "end" }
                 );
-                let _ = tx.send(Moved {
-                    key: key.clone(),
-                    active: start,
-                });
-                repaint();
+                send(start);
             }
+        } else if sampler.stalled(Instant::now()).is_some() {
+            log::info!("watch: motion end on {key} (no pictures)");
+            send(false);
         }
         busy += began.elapsed();
         if window.elapsed() >= CPU_WINDOW {
@@ -388,5 +422,36 @@ mod tests {
             started |= s.feed(&frame_with_square(10 + i * 12, 20)) == Some(true);
         }
         assert!(started, "a square moving across starts a motion");
+    }
+
+    /// A sampler with movement open.
+    fn moving_sampler() -> Sampler {
+        let mut s = Sampler::new();
+        for _ in 0..10 {
+            s.feed(&frame_with_square(10, 0));
+        }
+        for i in 0..6 {
+            s.feed(&frame_with_square(10 + i * 12, 20));
+        }
+        assert!(s.active, "movement is open");
+        s
+    }
+
+    #[test]
+    fn a_source_change_in_the_middle_of_movement_delivers_the_end() {
+        let mut s = moving_sampler();
+        assert_eq!(s.restart(), Some(false));
+        assert!(!s.active, "nothing owed after the restart");
+        assert_eq!(s.restart(), None, "an idle sampler owes no end");
+    }
+
+    #[test]
+    fn a_stalled_stream_ends_the_movement_once() {
+        let mut s = moving_sampler();
+        let soon = s.last_frame + STALL_AFTER / 2;
+        assert_eq!(s.stalled(soon), None, "a short gap is fine");
+        let late = s.last_frame + STALL_AFTER;
+        assert_eq!(s.stalled(late), Some(false));
+        assert_eq!(s.stalled(late), None, "the end is sent only once");
     }
 }
