@@ -24,8 +24,9 @@ struct Entry {
     watch: Option<Arc<Tile>>,
     /// Fetches running.
     fetches: usize,
-    /// The latest fetch's tile (it may be winding down).
-    last_fetch: Option<Arc<Tile>>,
+    /// Tiles of fetches that may still be up or winding down. A claim only adds to it, so
+    /// one that is dropped unused loses nothing a later claim must wait for.
+    fetch_tiles: Vec<Arc<Tile>>,
 }
 
 /// Shared by the watcher and the labeler; clones refer to the same gate.
@@ -78,13 +79,17 @@ impl Streams {
         if let Some(t) = e.watch.as_ref().filter(|t| !t.stopped()) {
             return Claim::Reuse(t.clone());
         }
+        e.fetch_tiles.retain(|t| !finished(t));
+        // The watch's tile stays recorded: a claim that comes to nothing must not make
+        // a later one forget to wait for its decoder.
         let wait = e
             .watch
-            .take()
-            .into_iter()
-            .chain(e.last_fetch.replace(fetch.clone()))
+            .iter()
             .filter(|t| !finished(t))
+            .chain(&e.fetch_tiles)
+            .cloned()
             .collect();
+        e.fetch_tiles.push(fetch.clone());
         e.fetches += 1;
         Claim::Own {
             guard: FetchGuard {
@@ -102,7 +107,8 @@ impl Streams {
     pub fn start_watch(&self, key: &str, make: impl FnOnce() -> Arc<Tile>) -> Option<Arc<Tile>> {
         let mut map = self.lock();
         let e = map.entry(key.to_owned()).or_default();
-        if e.fetches > 0 || e.last_fetch.as_ref().is_some_and(|t| !finished(t)) {
+        e.fetch_tiles.retain(|t| !finished(t));
+        if e.fetches > 0 || !e.fetch_tiles.is_empty() {
             return None;
         }
         let tile = make();
@@ -169,6 +175,23 @@ mod tests {
         );
         fetch.set_decoders_for_test(0);
         assert!(s.start_watch("a/ch0", || tile(1)).is_some());
+    }
+
+    #[test]
+    fn a_claim_dropped_unused_leaves_the_wait_for_the_watchs_tile_intact() {
+        let s = Streams::default();
+        let watch = s.start_watch("a/ch0", || tile(1)).unwrap();
+        watch.set_decoders_for_test(1);
+        watch.stop();
+        // A claim that never starts (no fetch slot): its guard goes at once.
+        drop(s.claim_fetch("a/ch0", &tile(2)));
+        let Claim::Own { wait, .. } = s.claim_fetch("a/ch0", &tile(3)) else {
+            panic!("the watch tile stopped");
+        };
+        assert!(
+            wait.iter().any(|t| Arc::ptr_eq(t, &watch)),
+            "still waits for it"
+        );
     }
 
     #[test]

@@ -487,6 +487,15 @@ async fn gone_all(tiles: &[Arc<Tile>], limit: Duration) -> bool {
     true
 }
 
+/// How a fetch gets its slot.
+enum SlotPlan {
+    /// Not a headless fetch: none needed.
+    None,
+    Held(Slot),
+    /// None free now but one is about to be: wait for it in the task.
+    Wait(Arc<AtomicUsize>),
+}
+
 /// One headless fetch slot of a device, given back when dropped.
 struct Slot(Arc<AtomicUsize>);
 
@@ -498,6 +507,22 @@ impl Slot {
             return None;
         }
         Some(Slot(counter.clone()))
+    }
+}
+
+impl Slot {
+    /// Like [`Slot::take`], but polls for up to `limit` for one to free up.
+    async fn wait(counter: &Arc<AtomicUsize>, limit: Duration) -> Option<Slot> {
+        let began = Instant::now();
+        loop {
+            if let Some(slot) = Slot::take(counter) {
+                return Some(slot);
+            }
+            if began.elapsed() >= limit {
+                return None;
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 }
 
@@ -971,7 +996,8 @@ impl Labeler {
 
     /// An event's check needs the camera's stream, so a "Test now" that fetches its own is
     /// cancelled (told to the Tune tab), not left to make the event wait and fail as busy.
-    fn cancel_headless_test(&mut self, key: &str) {
+    /// Returns whether one was cancelled (its slot is about to be freed).
+    fn cancel_headless_test(&mut self, key: &str) -> bool {
         if self.tests.get(key).is_some_and(|t| t.headless)
             && let Some(old) = self.tests.remove(key)
         {
@@ -980,7 +1006,9 @@ impl Labeler {
                 key.to_owned(),
                 TestState::Failed("cancelled by an event".into()),
             );
+            return true;
         }
+        false
     }
 
     fn launch(&mut self, burst: Burst, test: bool) {
@@ -1003,29 +1031,32 @@ impl Labeler {
             return self.answer(key, event, test, "the model isn't ready");
         };
         let (epoch, shared) = (w.epoch, w.shared.clone());
+        // A slot held now, or the device's counter to wait on in the task (a cancelled test
+        // is freeing one).
         let (tile, slot, guard, via, launch) = match source {
             None => return self.answer(key, event, test, "no video"),
-            Some(FrameSource::Tile(t)) => (t, None, None, "tile tap", None),
+            Some(FrameSource::Tile(t)) => (t, SlotPlan::None, None, "tile tap", None),
             Some(FrameSource::Headless(opts)) => {
                 self.next_headless += 1;
                 let fresh = Tile::new(HEADLESS_TILE_ID + self.next_headless, key.clone());
                 match self.streams.claim_fetch(&key, &fresh) {
                     // The watch streams this camera already: read its tile.
-                    Claim::Reuse(t) => (t, None, None, "watch tile", None),
+                    Claim::Reuse(t) => (t, SlotPlan::None, None, "watch tile", None),
                     Claim::Own { guard, wait } => {
-                        if !test {
-                            // Before taking a slot: the test's own may be the last one.
-                            self.cancel_headless_test(&key);
-                        }
+                        // The test's own slot may be the last one: it is freed once the
+                        // test's task notices, so wait for it in the task.
+                        let freeing = !test && self.cancel_headless_test(&key);
                         let prefix = key.rsplit_once('/').map_or(key.as_str(), |(p, _)| p);
                         let counter = self.fetches.entry(prefix.to_owned()).or_default();
-                        // Returning drops the guard, which stops `fresh`.
-                        let Some(slot) = Slot::take(counter) else {
-                            return self.answer(key, event, test, "busy");
+                        let slot = match Slot::take(counter) {
+                            Some(s) => SlotPlan::Held(s),
+                            None if freeing => SlotPlan::Wait(counter.clone()),
+                            // Returning drops the guard, which stops `fresh`.
+                            None => return self.answer(key, event, test, "busy"),
                         };
                         (
                             fresh,
-                            Some(slot),
+                            slot,
                             Some(guard),
                             "headless sub-stream",
                             Some((opts, wait)),
@@ -1053,8 +1084,26 @@ impl Labeler {
         let repaint = self.repaint.clone();
         let rt = self.rt.clone();
         self.rt.spawn(async move {
-            let _slot = slot;
             let _guard = guard;
+            let _slot = match slot {
+                SlotPlan::Held(s) => Some(s),
+                SlotPlan::None => None,
+                SlotPlan::Wait(counter) => match Slot::wait(&counter, PREVIOUS_GONE).await {
+                    Some(s) => Some(s),
+                    None => {
+                        let _ = tx.send(Msg::Done {
+                            epoch,
+                            key,
+                            event,
+                            result: Err("busy".into()),
+                            ms: 0,
+                            via,
+                            test,
+                        });
+                        return repaint();
+                    }
+                },
+            };
             if let Some((opts, wait)) = launch {
                 if !gone_all(&wait, PREVIOUS_GONE).await {
                     let _ = tx.send(Msg::Done {
@@ -1067,6 +1116,9 @@ impl Labeler {
                         test,
                     });
                     return repaint();
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
                 }
                 // Never drawn: no repaint per frame.
                 let quiet: Repaint = Arc::new(|| {});
@@ -1632,6 +1684,7 @@ mod tests {
 
     fn labeler() -> (tokio::runtime::Runtime, Labeler) {
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap();
         let repaint: Repaint = Arc::new(|| {});
@@ -1811,6 +1864,47 @@ mod tests {
         );
         assert!(l.tests.is_empty());
         assert!(l.inflight["a/ch0"].headless, "the event runs");
+    }
+
+    #[test]
+    fn an_event_gets_the_slot_its_cancelled_test_frees() {
+        let (rt, mut l) = worker_labeler();
+        l.test(
+            "a/ch0".into(),
+            headless_source(),
+            CheckConfig::preset(Preset::Normal),
+        );
+        // The device's other slot: another camera's check.
+        let counter = l.fetches["a"].clone();
+        let other = Slot::take(&counter).expect("the second slot");
+        assert!(Slot::take(&counter).is_none(), "the device is at its limit");
+        l.start(event_burst(headless_source()));
+        assert!(l.failed.is_empty(), "not answered busy at once");
+        assert!(l.inflight["a/ch0"].headless, "the event is under way");
+        // The event task must not touch the network once it has its slot.
+        l.inflight["a/ch0"].cancel.store(true, Ordering::Relaxed);
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let busy =
+            l.rx.try_iter()
+                .any(|m| matches!(m, Msg::Done { result: Err(w), .. } if w == "busy"));
+        assert!(
+            !busy,
+            "the event waited for the test's slot instead of failing"
+        );
+        drop(other);
+        assert_eq!(counter.load(Ordering::Relaxed), 0, "every slot given back");
+    }
+
+    #[test]
+    fn an_event_is_still_busy_when_no_cancelled_test_frees_a_slot() {
+        let (_rt, mut l) = worker_labeler();
+        let counter = l.fetches.entry("a".into()).or_default().clone();
+        let (_x, _y) = (Slot::take(&counter), Slot::take(&counter));
+        l.start(event_burst(headless_source()));
+        assert!(l.inflight.is_empty(), "answered at once, nothing in flight");
+        assert_eq!(l.failed, vec![("a/ch0".to_owned(), 1, "busy")]);
     }
 
     #[test]
