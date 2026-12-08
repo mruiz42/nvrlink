@@ -61,6 +61,12 @@
 
 ### Packaging
 - AUR: `xdg-desktop-portal` is an optional dependency, for the "Load model file…" dialog.
+- **App icon** in the window, the macOS Dock and Finder, the Windows .exe and the Linux
+  menu (AUR packages install it into the hicolor theme).
+- The README is now a short user guide with offline screenshots; build and developer
+  notes moved to DEVELOPMENT.md; new SECURITY.md, CONTRIBUTING.md and a bug-report
+  template. Release archives include SECURITY.md.
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659).
 
 ## 0.5.2 (2026-12-04)
 
