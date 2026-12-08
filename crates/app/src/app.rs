@@ -1529,11 +1529,11 @@ impl App {
         self.inject_fake_edge(&mut edges);
         let now = crate::clock::now_display();
         let mut actions = self.labeler.poll();
-        self.just_judged.clear();
-        for e in self.labeler.take_evidence() {
+        let judged = self.labeler.take_evidence();
+        for e in &judged {
             self.evidence.record(e.clone());
-            self.just_judged.insert(e.key.clone(), e);
         }
+        self.just_judged = judged_by_event(judged);
         for (prefix, e) in edges {
             let key = format!("{prefix}ch{}", e.channel);
             if !self.channels.iter().any(|c| c.key == key) {
@@ -3863,10 +3863,21 @@ fn retry_button(ui: &egui::Ui, id: Id, center: egui::Pos2, label: &str) -> bool 
     resp.clicked()
 }
 
-/// Overlay text on video: a translucent rounded backing keeps it legible on any picture.
 /// How long a check's boxes stay on its tile, and how much of that they fade out in.
 const BOXES_SHOWN: Duration = Duration::from_secs(10);
 const BOXES_FADE: Duration = Duration::from_secs(3);
+
+/// The latest check of each camera that judged an event. A "Test now" check is left out:
+/// it is shown on the Tune tab, but must never be attached to a real alert.
+fn judged_by_event(
+    checks: Vec<Arc<crate::evidence::Evidence>>,
+) -> HashMap<ChannelKey, Arc<crate::evidence::Evidence>> {
+    checks
+        .into_iter()
+        .filter(|e| !e.test && e.event.is_some())
+        .map(|e| (e.key.clone(), e))
+        .collect()
+}
 
 /// Opacity (0..=1) of a check's boxes `age` after it was judged; 0 once they are gone.
 fn boxes_opacity(age: Duration) -> f32 {
@@ -3916,6 +3927,7 @@ fn watch_full(labels: &crate::settings::Labels, key: &str) -> bool {
         >= crate::watch::MAX_WATCH_PER_DEVICE
 }
 
+/// Overlay text on video: a translucent rounded backing keeps it legible on any picture.
 fn overlay_text(
     p: &egui::Painter,
     pos: egui::Pos2,
@@ -4719,6 +4731,27 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_test_check_is_never_offered_to_an_alert() {
+        use crate::evidence::Evidence;
+        let check = |event: Option<u64>| {
+            std::sync::Arc::new(Evidence {
+                key: "a/ch0".into(),
+                event,
+                test: event.is_none(),
+                at: std::time::Instant::now(),
+                wall: 0,
+                via: "test",
+                total_ms: 1,
+                report: Default::default(),
+                picture: None,
+            })
+        };
+        let judged = super::judged_by_event(vec![check(Some(4)), check(None)]);
+        assert_eq!(judged["a/ch0"].event, Some(4), "the test didn't replace it");
+        assert!(super::judged_by_event(vec![check(None)]).is_empty());
+    }
+
     #[test]
     fn detection_boxes_fade_out_over_ten_seconds() {
         use super::boxes_opacity;
