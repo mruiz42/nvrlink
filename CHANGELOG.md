@@ -55,6 +55,13 @@
   Always show or Never show. Talk set to Always show on a camera that offered no
   two-way audio says so when pressed.
 
+### Playback
+- A click on the timeline, or on an event, right after picking another day stays where
+  you clicked. It used to jump to the day's first recording, usually midnight, once that
+  day's list had loaded (#24).
+- Playing past midnight, the timeline and the calendar move on to the new day, and the
+  time under the controls shows the playhead's own date.
+
 ### Probe
 - `nvrlink-probe abilities` lists the PTZ and two-way-audio ability entries, the preset
   count and the talk reply per channel; the default run prints each channel's `aitype`.

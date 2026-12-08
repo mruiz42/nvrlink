@@ -576,6 +576,7 @@ impl Playback {
     pub fn report_position(&mut self, pos: Option<i64>) {
         match pos {
             Some(p) => {
+                self.follow_day(p);
                 self.last_pos = Some(p);
                 self.last_seen = Some((p, Instant::now()));
             }
@@ -584,12 +585,47 @@ impl Playback {
         }
     }
 
+    /// Playback ran from the day shown into another one (past midnight, or on to a next
+    /// recording days later): the timeline and the calendar go with it. Before this the
+    /// playhead left the timeline and the readout kept the old date, so the time seemed
+    /// to fall back to 00:00. A day picked in the calendar while playback is on another
+    /// one stays as picked.
+    fn follow_day(&mut self, pos: i64) {
+        let from = Day::from_local(self.last_seen.map_or(self.playhead, |(p, _)| p));
+        let to = Day::from_local(pos);
+        if to == from || self.day != Some(from) {
+            return;
+        }
+        self.day = Some(to);
+        if self.month == Some(from.first_of_month()) {
+            self.month = Some(to.first_of_month());
+        }
+        // A zoomed-in timeline moves to where the playhead is now.
+        let (start, len) = self.view;
+        let into = (pos - to.start()) as f32;
+        if !(start..=start + len).contains(&into) {
+            self.view.0 = (into - len * 0.1).clamp(0.0, 86_400.0 - len);
+        }
+    }
+
+    /// A day was picked in the calendar: show it now, and play from its first recording
+    /// once its list has loaded (see `update`).
+    fn pick_day(&mut self, day: Day) {
+        self.day = Some(day);
+        self.pending_day = Some(day);
+        self.notice = None;
+    }
+
     /// Seek, unless a previous seek is still loading: then remember `t` and apply it when
     /// video arrives (see [`Playback::settle`]).
     pub fn seek(&mut self, t: i64) {
         // Moving the playhead by hand leaves the selected event behind (`select` sets it
         // again after seeking).
         self.selected = None;
+        // It also replaces the jump to a just-picked day's first recording. That jump
+        // waits for the day's list, which takes a while with several cameras; left in
+        // place, it took playback back to the start of the day seconds after this seek.
+        self.pending_day = None;
         if self.is_seeking() {
             self.pending_seek = Some(t);
             return;
@@ -1036,10 +1072,7 @@ impl Playback {
                         p.circle_filled(rect.center_bottom() - vec2(0.0, 2.5), 1.6, ACCENT);
                     }
                     if resp.clicked() {
-                        // Show the day now; jump to its first recording once listed.
-                        self.day = Some(day);
-                        self.pending_day = Some(day);
-                        self.notice = None;
+                        self.pick_day(day);
                     }
                     if (u32::from(first) + u32::from(d)) % 7 == 0 {
                         ui.end_row();
@@ -1334,7 +1367,11 @@ impl Playback {
                 }
             }
             ui.separator();
-            if let Some(d) = self.day {
+            if self.day.is_some() {
+                // The playhead's own date, which isn't always the day shown: another day
+                // may have been picked in the calendar (still loading, or without
+                // recordings) while playback carries on where it was.
+                let d = Day::from_local(pos);
                 ui.strong(format!(
                     "{} {} {}  {}",
                     d.day,
@@ -1757,6 +1794,85 @@ mod tests {
         assert!(!pb.busy());
         let rows: Vec<_> = keys.iter().map(|k| (k.clone(), k.clone())).collect();
         assert!(pb.items(&rows).len() >= 2);
+    }
+
+    /// A playback on the scripted day (footage all of today and yesterday), with today
+    /// and yesterday.
+    fn scripted_playback() -> (tokio::runtime::Runtime, Playback, Day, Day) {
+        let (rt, mut pb) = idle_playback();
+        pb.seed_demo(&["cam-a".to_string()]);
+        let today = pb.day.expect("seeded day");
+        (rt, pb, today, today.add_days(-1))
+    }
+
+    /// Mark `day`'s list as still being fetched, or as arrived.
+    fn set_loading(pb: &Playback, day: Day, loading: bool) {
+        let tag = format!("day {day:?}");
+        let mut s = pb.shared.lock().unwrap();
+        if loading {
+            s.loading.insert(tag);
+        } else {
+            s.loading.remove(&tag);
+        }
+    }
+
+    #[test]
+    fn a_picked_day_plays_from_its_first_recording_once_listed() {
+        let (rt, mut pb, _, yesterday) = scripted_playback();
+        let repaint: pipeline::Repaint = Arc::new(|| {});
+        let before = pb.playhead;
+        set_loading(&pb, yesterday, true);
+        pb.pick_day(yesterday);
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        assert_eq!(pb.day, Some(yesterday), "the day shows at once");
+        assert_eq!(pb.playhead, before, "playback waits for the list");
+        set_loading(&pb, yesterday, false);
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        assert_eq!(pb.playhead, yesterday.start());
+    }
+
+    #[test]
+    fn a_seek_made_while_a_picked_day_loads_is_not_undone() {
+        let (rt, mut pb, _, yesterday) = scripted_playback();
+        let repaint: pipeline::Repaint = Arc::new(|| {});
+        set_loading(&pb, yesterday, true);
+        pb.pick_day(yesterday);
+        // A click on the timeline at 14:00 before the day's list has arrived.
+        let clicked = yesterday.start() + 14 * 3600;
+        pb.seek(clicked);
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        // The list arrives: playback stays at the click, not back at 00:00.
+        set_loading(&pb, yesterday, false);
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        assert_eq!(pb.playhead, clicked);
+        assert_eq!(pb.position(), clicked);
+        assert_eq!(pb.day, Some(yesterday));
+    }
+
+    #[test]
+    fn the_timeline_follows_playback_past_midnight() {
+        let (_rt, mut pb, today, yesterday) = scripted_playback();
+        pb.seek(yesterday.start() + 86_390);
+        pb.report_position(Some(yesterday.start() + 86_395));
+        assert_eq!(pb.day, Some(yesterday));
+        pb.report_position(Some(today.start() + 2));
+        assert_eq!(pb.day, Some(today));
+        assert_eq!(pb.month, Some(today.first_of_month()));
+        // The (zoomed) timeline shows the playhead again.
+        let (start, len) = pb.view;
+        assert!((start..=start + len).contains(&2.0), "view {:?}", pb.view);
+    }
+
+    #[test]
+    fn a_day_picked_in_the_calendar_stays_while_playback_passes_midnight() {
+        let (_rt, mut pb, today, yesterday) = scripted_playback();
+        pb.seek(yesterday.start() + 86_390);
+        pb.report_position(Some(yesterday.start() + 86_395));
+        let picked = today.add_days(-5);
+        set_loading(&pb, picked, true);
+        pb.pick_day(picked);
+        pb.report_position(Some(today.start() + 2));
+        assert_eq!(pb.day, Some(picked));
     }
 
     #[test]
