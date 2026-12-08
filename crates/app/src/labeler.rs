@@ -405,7 +405,8 @@ fn assemble(began: Instant, ring: Vec<(Instant, Arc<Frame>)>, live: Vec<Shot>) -
             let age = began.checked_duration_since(at)?;
             let same = first.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame));
             (age <= PREROLL_MAX_AGE && !same).then(|| Shot {
-                t_ms: -(age.as_millis() as i64),
+                // Strictly negative: a frame under 1 ms old must not look live (t_ms 0).
+                t_ms: -((age.as_millis() as i64).max(1)),
                 frame,
             })
         })
@@ -1384,6 +1385,15 @@ mod tests {
         let shots = assemble(began, ring, live);
         let times: Vec<_> = shots.iter().map(|s| s.t_ms).collect();
         assert_eq!(times, [-1500, -1000, -500, 0, 500]);
+    }
+
+    #[test]
+    fn a_pre_event_frame_under_a_millisecond_old_is_still_before_the_event() {
+        let began = Instant::now();
+        let ring = vec![pre(began, 0, &frame(1))];
+        let shots = assemble(began, ring, vec![shot(0, 9)]);
+        let times: Vec<_> = shots.iter().map(|s| s.t_ms).collect();
+        assert_eq!(times, [-1, 0], "never 0, which means live");
     }
 
     #[test]
