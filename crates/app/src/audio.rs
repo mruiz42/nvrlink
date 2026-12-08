@@ -31,6 +31,8 @@ struct Shared {
     volume: AtomicU32,
     /// The feed whose packets play; older feeds' packets are dropped.
     feed: AtomicU64,
+    /// Camera sound packets handed to the output so far.
+    packets: AtomicU64,
 }
 
 /// Handle to the sound output; cheap to clone.
@@ -56,11 +58,14 @@ impl Feed {
         if self.shared.feed.load(Ordering::Relaxed) != self.id {
             return;
         }
-        let _ = self.tx.try_send(Cmd::Packet {
+        let sent = self.tx.try_send(Cmd::Packet {
             feed: self.id,
             codec,
             data,
         });
+        if sent.is_ok() {
+            self.shared.packets.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -71,6 +76,7 @@ impl Audio {
             shared: Arc::new(Shared {
                 volume: AtomicU32::new(1.0f32.to_bits()),
                 feed: AtomicU64::new(0),
+                packets: AtomicU64::new(0),
             }),
             health,
         }
@@ -102,6 +108,11 @@ impl Audio {
     /// Play the alert chime at `volume` (0–1).
     pub fn chime(&self, volume: f32) {
         self.send(Cmd::Chime(volume.clamp(0.0, 1.0)));
+    }
+
+    /// Camera sound packets handed to the output since the app started.
+    pub fn packets(&self) -> u64 {
+        self.shared.packets.load(Ordering::Relaxed)
     }
 
     /// Camera volume (0–1).
@@ -329,6 +340,7 @@ mod tests {
             shared: Arc::new(Shared {
                 volume: AtomicU32::new(0.5f32.to_bits()),
                 feed: AtomicU64::new(0),
+                packets: AtomicU64::new(0),
             }),
         };
         (s, ring)

@@ -62,6 +62,13 @@
 - Playing past midnight, the timeline and the calendar move on to the new day, and the
   time under the controls shows the playhead's own date.
 
+### With the window minimized or covered
+- Alerts, AI checks, the cameras of a device that finishes signing in, and playback keep
+  working while the window is minimized or fully covered by other windows. All of that
+  used to wait until the window was shown again.
+- When the window comes back after ten seconds or more, the log notes how long it was out
+  of sight and how much video and sound arrived meanwhile.
+
 ### Probe
 - `nvrlink-probe abilities` lists the PTZ and two-way-audio ability entries, the preset
   count and the talk reply per channel; the default run prints each channel's `aitype`.
