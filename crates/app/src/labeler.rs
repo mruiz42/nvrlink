@@ -44,6 +44,7 @@ use crate::layout::ChannelKey;
 use crate::pipeline::{self, HEADLESS_HANDLE_BASE, LiveOpts, Repaint, Source, Tile};
 use crate::playback::Kind;
 use crate::settings::{Alerts, Labels, Mode, Sensitivity};
+use crate::streams::{Claim, Streams};
 
 /// Jobs waiting for the detector.
 const QUEUE: usize = 4;
@@ -474,13 +475,15 @@ async fn gone(tile: &Tile, limit: Duration) -> bool {
     true
 }
 
-/// Stops a headless tile however its capture ends (also when the runtime drops the task).
-struct StopOnDrop(Arc<Tile>);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.stop();
+/// Waits up to `limit` in all for every tile of `tiles` to be gone.
+async fn gone_all(tiles: &[Arc<Tile>], limit: Duration) -> bool {
+    let began = Instant::now();
+    for t in tiles {
+        if !gone(t, limit.saturating_sub(began.elapsed())).await {
+            return false;
+        }
     }
+    true
 }
 
 /// One headless fetch slot of a device, given back when dropped.
@@ -537,6 +540,8 @@ struct Worker {
 struct Inflight {
     event: u64,
     cancel: Arc<AtomicBool>,
+    /// Fetching its own stream (not reading a tile).
+    headless: bool,
 }
 
 /// Where a camera's "Test now" stands, until its result arrives as evidence.
@@ -564,9 +569,9 @@ pub struct Labeler {
     inflight: HashMap<ChannelKey, Inflight>,
     /// Headless fetches running per device (its key prefix).
     fetches: HashMap<String, Arc<AtomicUsize>>,
-    /// The latest headless tile of each camera: a new fetch waits for it to be gone, since
-    /// both use the same preview handle and the old one's stop would end the new stream.
-    headless: HashMap<ChannelKey, Arc<Tile>>,
+    /// Who streams a camera's headless handle: a new fetch waits for the old tile to be gone
+    /// (the old one's stop would end the new stream), and reads the watch's tile if it runs.
+    streams: Streams,
     /// Failed verdicts that need no epoch: no worker, nothing to capture, or a burst
     /// cancelled when the worker stopped. Handed to the merger by the next [`Labeler::poll`].
     failed: Vec<(ChannelKey, u64, &'static str)>,
@@ -583,7 +588,7 @@ pub struct Labeler {
 }
 
 impl Labeler {
-    pub fn new(rt: tokio::runtime::Handle, repaint: Repaint) -> Self {
+    pub fn new(rt: tokio::runtime::Handle, repaint: Repaint, streams: Streams) -> Self {
         let (tx, rx) = channel();
         Self {
             rt,
@@ -598,7 +603,7 @@ impl Labeler {
             next_headless: 0,
             inflight: HashMap::new(),
             fetches: HashMap::new(),
-            headless: HashMap::new(),
+            streams,
             failed: Vec::new(),
             tests: HashMap::new(),
             test_states: HashMap::new(),
@@ -692,7 +697,7 @@ impl Labeler {
         });
         self.test_states.retain(|key, _| !key.starts_with(prefix));
         self.merger.forget(prefix);
-        self.headless.retain(|key, _| !key.starts_with(prefix));
+        self.streams.forget(prefix);
         self.failed.retain(|(key, ..)| !key.starts_with(prefix));
     }
 
@@ -963,6 +968,20 @@ impl Labeler {
         self.launch(burst, true);
     }
 
+    /// An event's check needs the camera's stream, so a "Test now" that fetches its own is
+    /// cancelled (told to the Tune tab), not left to make the event wait and fail as busy.
+    fn cancel_headless_test(&mut self, key: &str) {
+        if self.tests.get(key).is_some_and(|t| t.headless)
+            && let Some(old) = self.tests.remove(key)
+        {
+            old.cancel.store(true, Ordering::Relaxed);
+            self.test_states.insert(
+                key.to_owned(),
+                TestState::Failed("cancelled by an event".into()),
+            );
+        }
+    }
+
     fn launch(&mut self, burst: Burst, test: bool) {
         let Burst {
             key,
@@ -983,28 +1002,38 @@ impl Labeler {
             return self.answer(key, event, test, "the model isn't ready");
         };
         let (epoch, shared) = (w.epoch, w.shared.clone());
-        let (tile, slot, via, headless, launch) = match source {
+        let (tile, slot, guard, via, launch) = match source {
             None => return self.answer(key, event, test, "no video"),
-            Some(FrameSource::Tile(t)) => (t, None, "tile tap", false, None),
+            Some(FrameSource::Tile(t)) => (t, None, None, "tile tap", None),
             Some(FrameSource::Headless(opts)) => {
-                let prefix = key.rsplit_once('/').map_or(key.as_str(), |(p, _)| p);
-                let counter = self.fetches.entry(prefix.to_owned()).or_default();
-                let Some(slot) = Slot::take(counter) else {
-                    return self.answer(key, event, test, "busy");
-                };
                 self.next_headless += 1;
-                let tile = Tile::new(HEADLESS_TILE_ID + self.next_headless, key.clone());
-                // Started by the capture task once the camera's previous headless tile is gone.
-                let previous = self.headless.insert(key.clone(), tile.clone());
-                (
-                    tile,
-                    Some(slot),
-                    "headless sub-stream",
-                    true,
-                    Some((opts, previous)),
-                )
+                let fresh = Tile::new(HEADLESS_TILE_ID + self.next_headless, key.clone());
+                match self.streams.claim_fetch(&key, &fresh) {
+                    // The watch streams this camera already: read its tile.
+                    Claim::Reuse(t) => (t, None, None, "watch tile", None),
+                    Claim::Own { guard, wait } => {
+                        if !test {
+                            // Before taking a slot: the test's own may be the last one.
+                            self.cancel_headless_test(&key);
+                        }
+                        let prefix = key.rsplit_once('/').map_or(key.as_str(), |(p, _)| p);
+                        let counter = self.fetches.entry(prefix.to_owned()).or_default();
+                        // Returning drops the guard, which stops `fresh`.
+                        let Some(slot) = Slot::take(counter) else {
+                            return self.answer(key, event, test, "busy");
+                        };
+                        (
+                            fresh,
+                            Some(slot),
+                            Some(guard),
+                            "headless sub-stream",
+                            Some((opts, wait)),
+                        )
+                    }
+                }
             }
         };
+        let headless = guard.is_some();
         let table = if test {
             self.test_states.insert(key.clone(), TestState::Running);
             &mut self.tests
@@ -1016,6 +1045,7 @@ impl Labeler {
             Inflight {
                 event,
                 cancel: cancel.clone(),
+                headless,
             },
         );
         let tx = self.tx.clone();
@@ -1023,11 +1053,9 @@ impl Labeler {
         let rt = self.rt.clone();
         self.rt.spawn(async move {
             let _slot = slot;
-            let _stop = headless.then(|| StopOnDrop(tile.clone()));
-            if let Some((opts, previous)) = launch {
-                if let Some(old) = previous
-                    && !gone(&old, PREVIOUS_GONE).await
-                {
+            let _guard = guard;
+            if let Some((opts, wait)) = launch {
+                if !gone_all(&wait, PREVIOUS_GONE).await {
                     let _ = tx.send(Msg::Done {
                         epoch,
                         key,
@@ -1502,6 +1530,7 @@ mod tests {
             Inflight {
                 event: 7,
                 cancel: cancel.clone(),
+                headless: false,
             },
         );
         (rt, l, cancel)
@@ -1525,6 +1554,7 @@ mod tests {
             Inflight {
                 event: 3,
                 cancel: Arc::new(AtomicBool::new(false)),
+                headless: false,
             },
         );
         l.tx.send(Msg::Done {
@@ -1558,6 +1588,7 @@ mod tests {
             Inflight {
                 event: 1,
                 cancel: cancel.clone(),
+                headless: false,
             },
         );
         l.test_states.insert("a/ch0".into(), TestState::Running);
@@ -1594,7 +1625,7 @@ mod tests {
             .build()
             .unwrap();
         let repaint: Repaint = Arc::new(|| {});
-        let l = Labeler::new(rt.handle().clone(), repaint);
+        let l = Labeler::new(rt.handle().clone(), repaint, Streams::default());
         (rt, l)
     }
 
@@ -1662,6 +1693,7 @@ mod tests {
             Inflight {
                 event,
                 cancel: Arc::new(AtomicBool::new(false)),
+                headless: false,
             },
         );
         l.fail_worker("gone".into());
@@ -1689,6 +1721,86 @@ mod tests {
             old.stop();
             assert!(waiting.await.unwrap());
         });
+    }
+
+    fn headless_source() -> Option<FrameSource> {
+        let live = LiveOpts {
+            // TEST-NET-1: nothing answers here, and the spawned tasks never run anyway.
+            host: "192.0.2.1".parse().unwrap(),
+            port: 9,
+            user: "admin".into(),
+            password: Arc::new("not-a-real-password".into()),
+            channel: 0,
+            stream: StreamKind::Sub,
+            handle: None,
+            guard: pipeline::LoginGuard::new(false),
+        };
+        Some(FrameSource::Headless(headless_opts(&live, StreamKind::Sub)))
+    }
+
+    fn worker_labeler() -> (tokio::runtime::Runtime, Labeler) {
+        let (rt, mut l) = labeler();
+        l.worker = Some(Worker {
+            epoch: 1,
+            shared: Shared::new(),
+        });
+        (rt, l)
+    }
+
+    fn event_burst(source: Option<FrameSource>) -> Burst {
+        Burst {
+            key: "a/ch0".into(),
+            event: 1,
+            source,
+            cfg: CheckConfig::preset(Preset::Normal),
+        }
+    }
+
+    #[test]
+    fn a_check_reads_the_watchs_tile_instead_of_a_second_stream() {
+        let (_rt, mut l) = worker_labeler();
+        let watch = l
+            .streams
+            .start_watch("a/ch0", || Tile::new(1, "a/ch0".into()))
+            .unwrap();
+        l.start(event_burst(headless_source()));
+        assert!(!l.inflight["a/ch0"].headless, "no fetch of its own");
+        assert!(!watch.stopped(), "the watch's tile is left alone");
+        assert!(l.fetches.values().all(|c| c.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn the_watch_starts_no_tile_while_a_check_fetches_the_camera() {
+        let (_rt, mut l) = worker_labeler();
+        l.start(event_burst(headless_source()));
+        assert!(l.inflight["a/ch0"].headless);
+        let tile = || Tile::new(9, "a/ch0".into());
+        assert!(
+            l.streams.start_watch("a/ch0", tile).is_none(),
+            "fetch running"
+        );
+        l.forget_device("a/");
+        assert!(l.streams.start_watch("a/ch0", tile).is_some());
+    }
+
+    #[test]
+    fn an_events_fetch_cancels_a_test_that_fetches_the_same_camera() {
+        let (_rt, mut l) = worker_labeler();
+        l.test(
+            "a/ch0".into(),
+            headless_source(),
+            CheckConfig::preset(Preset::Normal),
+        );
+        let test_cancel = l.tests["a/ch0"].cancel.clone();
+        assert_eq!(l.test_state("a/ch0"), Some(&TestState::Running));
+        l.start(event_burst(headless_source()));
+        assert!(test_cancel.load(Ordering::Relaxed), "the test gave way");
+        assert_eq!(
+            l.test_state("a/ch0"),
+            Some(&TestState::Failed("cancelled by an event".into()))
+        );
+        assert!(l.tests.is_empty());
+        assert!(l.inflight["a/ch0"].headless, "the event runs");
     }
 
     #[test]

@@ -26,6 +26,7 @@ mod render;
 mod settings;
 mod settings_ui;
 mod snapshot;
+mod streams;
 mod talk;
 mod tune_ui;
 mod watch;

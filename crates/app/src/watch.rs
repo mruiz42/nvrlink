@@ -9,7 +9,8 @@
 //! The picture comes from the camera's running tile when there is one (a tap on its decoder:
 //! no extra stream), else from a long-lived headless sub-stream tile that this module starts
 //! and stops. That tile is also what a check of the camera reads from (see
-//! [`Watcher::tile`]), so the recorder never sees two streams on one preview handle.
+//! [`Watcher::tile`]), and [`Streams`] keeps the watch's tile and a check's own fetch from
+//! ever running together, so the recorder never sees two streams on one preview handle.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ use video::HwMode;
 
 use crate::layout::ChannelKey;
 use crate::pipeline::{self, LiveOpts, Repaint, Source, Tile};
+use crate::streams::Streams;
 
 /// Most cameras watched per device (a recorder serves few streams).
 pub const MAX_WATCH_PER_DEVICE: usize = 4;
@@ -79,18 +81,21 @@ pub struct Watcher {
     repaint: Repaint,
     tx: Sender<Moved>,
     rx: Receiver<Moved>,
+    streams: Streams,
     tasks: HashMap<ChannelKey, Arc<Control>>,
     next_tile: u64,
 }
 
 impl Watcher {
-    pub fn new(rt: tokio::runtime::Handle, repaint: Repaint) -> Self {
+    /// `streams` is shared with the labeler, so the two never stream one camera at once.
+    pub fn new(rt: tokio::runtime::Handle, repaint: Repaint, streams: Streams) -> Self {
         let (tx, rx) = channel();
         Self {
             rt,
             repaint,
             tx,
             rx,
+            streams,
             tasks: HashMap::new(),
             next_tile: 0,
         }
@@ -125,8 +130,9 @@ impl Watcher {
             self.next_tile += 1;
             let first_tile = WATCH_TILE_ID + self.next_tile * 1000;
             let (tx, repaint, rt) = (self.tx.clone(), self.repaint.clone(), self.rt.clone());
+            let streams = self.streams.clone();
             self.rt
-                .spawn(watch_task(w.key, c, first_tile, tx, repaint, rt));
+                .spawn(watch_task(w.key, c, first_tile, tx, repaint, rt, streams));
         }
     }
 
@@ -246,6 +252,7 @@ async fn watch_task(
     tx: Sender<Moved>,
     repaint: Repaint,
     rt: tokio::runtime::Handle,
+    streams: Streams,
 ) {
     let _stop = StopOnDrop(c.clone());
     let mut sampler = Sampler::new();
@@ -279,15 +286,23 @@ async fn watch_task(
             let mut own = lock(&c.own);
             if own.as_ref().is_none_or(|t| t.stopped()) && Instant::now() >= next_try {
                 *own = None;
-                if let Some(opts) = lock(&c.headless).clone() {
-                    let tile = Tile::new(tile_id, key.clone());
-                    tile_id += 1;
-                    // Never drawn: no repaint per frame.
-                    let quiet: Repaint = Arc::new(|| {});
-                    pipeline::spawn(tile.clone(), Source::Live(opts), HwMode::Off, quiet, &rt);
-                    *own = Some(tile);
+                match lock(&c.headless).clone() {
+                    None => next_try = Instant::now() + RESTART_AFTER,
+                    Some(opts) => {
+                        // A check's fetch of this camera in flight (or winding down) holds
+                        // the stream: ask again next sample, never start a second one.
+                        let started = streams.start_watch(&key, || Tile::new(tile_id, key.clone()));
+                        if let Some(tile) = started {
+                            tile_id += 1;
+                            // Never drawn: no repaint per frame.
+                            let quiet: Repaint = Arc::new(|| {});
+                            let source = Source::Live(opts);
+                            pipeline::spawn(tile.clone(), source, HwMode::Off, quiet, &rt);
+                            *own = Some(tile);
+                            next_try = Instant::now() + RESTART_AFTER;
+                        }
+                    }
                 }
-                next_try = Instant::now() + RESTART_AFTER;
             }
             own.clone()
         };
@@ -349,7 +364,7 @@ mod tests {
             .build()
             .unwrap();
         let repaint: Repaint = Arc::new(|| {});
-        let w = Watcher::new(rt.handle().clone(), repaint);
+        let w = Watcher::new(rt.handle().clone(), repaint, Streams::default());
         (rt, w)
     }
 

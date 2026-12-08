@@ -258,6 +258,11 @@ impl Tile {
     pub fn decoder_done(&self) -> bool {
         self.decoders.load(Ordering::Acquire) == 0
     }
+    /// Pretends `n` decode threads run, for tests of what waits on [`Tile::decoder_done`].
+    #[cfg(test)]
+    pub fn set_decoders_for_test(&self, n: usize) {
+        self.decoders.store(n, Ordering::Release);
+    }
     /// Starts handing out this tile's decoded frames to a capture (the AI labels, #11). The
     /// frame is the decoder's own `Arc`, so nothing is copied; while no tap exists the decoder
     /// does no extra work. Dropping the [`Tap`] ends it.

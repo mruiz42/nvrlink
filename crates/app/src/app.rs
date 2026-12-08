@@ -655,8 +655,14 @@ fn control_shown(mode: ControlMode, detected: bool) -> bool {
 impl App {
     pub fn new(init: Init) -> Self {
         let next_id = init.channels.len() as u64;
-        let labeler = Labeler::new(init.rt.handle().clone(), init.repaint.clone());
-        let watcher = crate::watch::Watcher::new(init.rt.handle().clone(), init.repaint.clone());
+        let streams = crate::streams::Streams::default();
+        let labeler = Labeler::new(
+            init.rt.handle().clone(),
+            init.repaint.clone(),
+            streams.clone(),
+        );
+        let watcher =
+            crate::watch::Watcher::new(init.rt.handle().clone(), init.repaint.clone(), streams);
         let mut app = Self {
             login: init.login,
             remembered: None,
