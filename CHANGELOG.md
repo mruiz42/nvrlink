@@ -61,6 +61,12 @@
   day's list had loaded (#24).
 - Playing past midnight, the timeline and the calendar move on to the new day, and the
   time under the controls shows the playhead's own date.
+- **Playback opens on the camera you were watching:** the one on screen in single view,
+  else the outlined one on the page you're on, else the first camera on that page. It
+  used to open the camera clicked last, even one on another page.
+- **The event list follows the time you pick:** a click on the timeline, or ±30 s,
+  scrolls the list to the nearest event. Stepping with ↑ / ↓ to an event that is off
+  screen now scrolls to it too.
 
 ### With the window minimized or covered
 - Alerts, AI checks, the cameras of a device that finishes signing in, and playback keep
