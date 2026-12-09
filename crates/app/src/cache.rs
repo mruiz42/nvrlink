@@ -1,0 +1,1232 @@
+//! nvrlink's own on-disk store of event clips, kept apart from the clips the user saves.
+//!
+//! One file per clip, holding the recorder's frames as they were sent, each with its Unix
+//! time. The store is least-recently-used within a fixed cap and deletes only files it wrote
+//! itself. See `openspec/changes/event-reel-2/design.md` for the decisions behind it.
+
+// Nothing calls the cache until event-reel-3 fills it and plays from it; that change removes
+// this allow.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bc::bc_protocol::StreamKind;
+use video::{AudioCodec, Codec};
+
+use crate::layout::ChannelKey;
+
+/// Where the cache lives, per operating system. A separate type from `cfg!` so every branch
+/// can be tested on any machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Os {
+    Mac,
+    Windows,
+    Other,
+}
+
+impl Os {
+    const THIS: Os = if cfg!(target_os = "macos") {
+        Os::Mac
+    } else if cfg!(windows) {
+        Os::Windows
+    } else {
+        Os::Other
+    };
+}
+
+/// The folder for cached clips under the operating system's cache location, or `None` with
+/// no usable base (no home folder, or a relative path). `~/Library/Caches/nvrlink/event-clips`
+/// (macOS), `%LOCALAPPDATA%\nvrlink\cache\event-clips` (Windows), `$XDG_CACHE_HOME/nvrlink/
+/// event-clips` or `~/.cache/nvrlink/event-clips` (elsewhere).
+pub fn cache_dir() -> Option<PathBuf> {
+    cache_dir_from(Os::THIS, |k| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    })
+}
+
+fn cache_dir_from(os: Os, env: impl Fn(&str) -> Option<PathBuf>) -> Option<PathBuf> {
+    // A relative base would put the cache wherever the app happened to start.
+    let abs = |k: &str| env(k).filter(|p| p.is_absolute());
+    let dir = match os {
+        Os::Mac => abs("HOME")?.join("Library/Caches/nvrlink"),
+        Os::Windows => abs("LOCALAPPDATA")?.join("nvrlink").join("cache"),
+        Os::Other => abs("XDG_CACHE_HOME")
+            .or_else(|| abs("HOME").map(|h| h.join(".cache")))?
+            .join("nvrlink"),
+    };
+    Some(dir.join("event-clips"))
+}
+
+// ---- The record file --------------------------------------------------------------------
+//
+// Little-endian. Header: magic, version `u16`, stream tag `u8`, camera key length `u16` and its
+// UTF-8 bytes. Then records, each: kind `u8` (1 video, 2 audio), codec `u8`, flags `u8` (bit 0:
+// key frame), time `i64` (Unix ms), length `u32`, payload. Payloads are the recorder's bytes
+// untouched, so a cached frame becomes an `Au` with no conversion.
+
+const MAGIC: &[u8; 8] = b"NVRCLIP\0";
+const VERSION: u16 = 1;
+/// A record longer than this is corruption, not a frame; reading stops instead of allocating it.
+const MAX_RECORD: u32 = 16 * 1024 * 1024;
+const RECORD_HEAD: usize = 15;
+const KIND_VIDEO: u8 = 1;
+const KIND_AUDIO: u8 = 2;
+const FLAG_KEY: u8 = 1;
+
+/// Which camera and stream a clip is of. The camera is a `ChannelKey` (`host:port/chN`), so two
+/// devices with the same channel number stay apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClipKey {
+    pub camera: ChannelKey,
+    pub stream: StreamKind,
+}
+
+/// What a record holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Media {
+    /// An Annex-B access unit.
+    Video { codec: Codec, key: bool },
+    /// One camera audio packet (AAC ADTS frame, or one ADPCM block).
+    Audio(AudioCodec),
+}
+
+/// One frame or sound packet and the Unix time (ms) it was recorded. Audio carries the time of
+/// the video it came with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub media: Media,
+    pub unix_ms: i64,
+    pub data: Vec<u8>,
+}
+
+fn invalid(what: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+fn stream_tag(s: StreamKind) -> u8 {
+    match s {
+        StreamKind::Main => 0,
+        StreamKind::Sub => 1,
+        StreamKind::Extern => 2,
+    }
+}
+
+fn stream_from_tag(t: u8) -> Option<StreamKind> {
+    match t {
+        0 => Some(StreamKind::Main),
+        1 => Some(StreamKind::Sub),
+        2 => Some(StreamKind::Extern),
+        _ => None,
+    }
+}
+
+/// The stream's part of a file name.
+fn stream_word(s: StreamKind) -> &'static str {
+    match s {
+        StreamKind::Main => "hd",
+        StreamKind::Sub => "sd",
+        StreamKind::Extern => "ext",
+    }
+}
+
+fn stream_from_word(w: &str) -> Option<StreamKind> {
+    [StreamKind::Main, StreamKind::Sub, StreamKind::Extern]
+        .into_iter()
+        .find(|s| stream_word(*s) == w)
+}
+
+/// 64-bit FNV-1a of the camera key as 16 lower-case hex digits: the camera's part of a file
+/// name, so no address or camera name is ever on disk in a file name or in a log line.
+fn camera_hash(camera: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in camera.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn write_header(w: &mut impl Write, key: &ClipKey) -> io::Result<()> {
+    let camera = key.camera.as_bytes();
+    let len = u16::try_from(camera.len()).map_err(|_| invalid("camera key too long"))?;
+    w.write_all(MAGIC)?;
+    w.write_all(&VERSION.to_le_bytes())?;
+    w.write_all(&[stream_tag(key.stream)])?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(camera)
+}
+
+/// What the start of a file says about it.
+#[derive(Debug, PartialEq, Eq)]
+enum Probe {
+    /// One of ours, of the current version.
+    Ours(ClipKey),
+    /// Starts with our magic but is another version of the format.
+    OtherVersion,
+    /// Not a file the cache wrote (too short, or the magic is missing).
+    NotOurs,
+}
+
+fn read_exact_or_none(r: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
+    match r.read_exact(buf) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn probe(r: &mut impl Read) -> io::Result<Probe> {
+    let mut fixed = [0u8; 8 + 2 + 1 + 2];
+    if !read_exact_or_none(r, &mut fixed)? || &fixed[..8] != MAGIC {
+        return Ok(Probe::NotOurs);
+    }
+    if u16::from_le_bytes([fixed[8], fixed[9]]) != VERSION {
+        return Ok(Probe::OtherVersion);
+    }
+    let Some(stream) = stream_from_tag(fixed[10]) else {
+        return Ok(Probe::NotOurs);
+    };
+    let mut camera = vec![0u8; usize::from(u16::from_le_bytes([fixed[11], fixed[12]]))];
+    if !read_exact_or_none(r, &mut camera)? {
+        return Ok(Probe::NotOurs);
+    }
+    Ok(match String::from_utf8(camera) {
+        Ok(camera) => Probe::Ours(ClipKey { camera, stream }),
+        Err(_) => Probe::NotOurs,
+    })
+}
+
+fn header_len(key: &ClipKey) -> u64 {
+    (8 + 2 + 1 + 2 + key.camera.len()) as u64
+}
+
+fn video_codec_tag(c: Codec) -> u8 {
+    match c {
+        Codec::H264 => 0,
+        Codec::Hevc => 1,
+    }
+}
+
+fn audio_codec_tag(c: AudioCodec) -> u8 {
+    match c {
+        AudioCodec::Aac => 0,
+        AudioCodec::Adpcm => 1,
+    }
+}
+
+fn write_record(w: &mut impl Write, media: Media, unix_ms: i64, data: &[u8]) -> io::Result<()> {
+    let len = u32::try_from(data.len())
+        .ok()
+        .filter(|n| *n <= MAX_RECORD)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "record too long"))?;
+    let (kind, codec, flags) = match media {
+        Media::Video { codec, key } => (KIND_VIDEO, video_codec_tag(codec), u8::from(key)),
+        Media::Audio(codec) => (KIND_AUDIO, audio_codec_tag(codec), 0),
+    };
+    w.write_all(&[kind, codec, flags])?;
+    w.write_all(&unix_ms.to_le_bytes())?;
+    w.write_all(&len.to_le_bytes())?;
+    w.write_all(data)
+}
+
+/// A record's fixed part, read before its payload.
+struct Head {
+    media: Media,
+    unix_ms: i64,
+    len: u32,
+}
+
+/// The next record's head, or `None` at the end of the clip (also when the file is cut short).
+fn read_head(r: &mut impl Read) -> io::Result<Option<Head>> {
+    let mut b = [0u8; RECORD_HEAD];
+    if !read_exact_or_none(r, &mut b)? {
+        return Ok(None);
+    }
+    let media = match (b[0], b[1]) {
+        (KIND_VIDEO, 0) => Media::Video {
+            codec: Codec::H264,
+            key: b[2] & FLAG_KEY != 0,
+        },
+        (KIND_VIDEO, 1) => Media::Video {
+            codec: Codec::Hevc,
+            key: b[2] & FLAG_KEY != 0,
+        },
+        (KIND_AUDIO, 0) => Media::Audio(AudioCodec::Aac),
+        (KIND_AUDIO, 1) => Media::Audio(AudioCodec::Adpcm),
+        (kind, codec) => return Err(invalid(format!("unknown record {kind}/{codec}"))),
+    };
+    let unix_ms = i64::from_le_bytes(b[3..11].try_into().expect("8 bytes"));
+    let len = u32::from_le_bytes(b[11..15].try_into().expect("4 bytes"));
+    if len > MAX_RECORD {
+        return Err(invalid(format!("record of {len} bytes")));
+    }
+    Ok(Some(Head {
+        media,
+        unix_ms,
+        len,
+    }))
+}
+
+/// Reads a clip frame by frame. Generic over the source so the format is tested in memory.
+pub struct Reader<R: Read + Seek> {
+    r: BufReader<R>,
+    key: ClipKey,
+    data_start: u64,
+    /// Set after an error: the rest of the file can't be trusted.
+    done: bool,
+}
+
+impl<R: Read + Seek> Reader<R> {
+    /// Opens a clip from the start. Fails when the source is not a current-version clip.
+    pub fn new(r: R) -> io::Result<Self> {
+        let mut r = BufReader::new(r);
+        let Probe::Ours(key) = probe(&mut r)? else {
+            return Err(invalid("not a clip of this version"));
+        };
+        let data_start = header_len(&key);
+        Ok(Self {
+            r,
+            key,
+            data_start,
+            done: false,
+        })
+    }
+
+    pub fn key(&self) -> &ClipKey {
+        &self.key
+    }
+
+    /// The next frame or sound packet, `Ok(None)` at the end. A clip cut short ends there
+    /// without an error; a record that cannot be real is an error, after which the clip
+    /// reads as ended.
+    pub fn next(&mut self) -> io::Result<Option<Record>> {
+        if self.done {
+            return Ok(None);
+        }
+        let out = self.read_record();
+        if !matches!(out, Ok(Some(_))) {
+            self.done = true;
+        }
+        out
+    }
+
+    fn read_record(&mut self) -> io::Result<Option<Record>> {
+        let Some(head) = read_head(&mut self.r)? else {
+            return Ok(None);
+        };
+        let mut data = vec![0u8; head.len as usize];
+        if !read_exact_or_none(&mut self.r, &mut data)? {
+            return Ok(None);
+        }
+        Ok(Some(Record {
+            media: head.media,
+            unix_ms: head.unix_ms,
+            data,
+        }))
+    }
+
+    /// Moves to the last key frame at or before `unix_ms`, or to the start when there is none.
+    /// The next `next()` returns that key frame.
+    pub fn seek(&mut self, unix_ms: i64) -> io::Result<()> {
+        self.r.seek(SeekFrom::Start(self.data_start))?;
+        self.done = false;
+        let mut best = self.data_start;
+        loop {
+            let at = self.r.stream_position()?;
+            let Some(head) = read_head(&mut self.r)? else {
+                break;
+            };
+            if let Media::Video { key, .. } = head.media {
+                if head.unix_ms > unix_ms {
+                    break;
+                }
+                if key {
+                    best = at;
+                }
+            }
+            self.r.seek_relative(i64::from(head.len))?;
+        }
+        self.r.seek(SeekFrom::Start(best))?;
+        Ok(())
+    }
+}
+
+// ---- File names -------------------------------------------------------------------------
+//
+// Finished: `<camera hash>-<hd|sd|ext>-<first s>-<last s>.nvrclip`.
+// Unfinished: `<camera hash>-<hd|sd|ext>-<pid>-<n>.nvrclip.part`.
+
+const CLIP_EXT: &str = ".nvrclip";
+const PART_EXT: &str = ".nvrclip.part";
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedName {
+    hash: String,
+    stream: StreamKind,
+    /// A finished clip's first and last second; for a `.part` its pid and counter.
+    a: u64,
+    b: u64,
+    part: bool,
+}
+
+/// A canonical number: digits only, no sign, no leading zero, so a name that parses is a
+/// name the cache itself would have written.
+fn canonical_number(s: &str) -> Option<u64> {
+    let n: u64 = s.parse().ok()?;
+    (n.to_string() == s).then_some(n)
+}
+
+/// Parses a file name of exactly one of the two shapes above.
+fn parse_name(name: &str) -> Option<ParsedName> {
+    let (stem, part) = match name.strip_suffix(PART_EXT) {
+        Some(stem) => (stem, true),
+        None => (name.strip_suffix(CLIP_EXT)?, false),
+    };
+    let mut it = stem.split('-');
+    let (hash, stream, a, b) = (it.next()?, it.next()?, it.next()?, it.next()?);
+    if it.next().is_some() {
+        return None;
+    }
+    let hash_ok = hash.len() == 16 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    if !hash_ok {
+        return None;
+    }
+    Some(ParsedName {
+        hash: hash.to_owned(),
+        stream: stream_from_word(stream)?,
+        a: canonical_number(a)?,
+        b: canonical_number(b)?,
+        part,
+    })
+}
+
+fn clip_name(key: &ClipKey, from: i64, to: i64) -> String {
+    format!(
+        "{}-{}-{from}-{to}{CLIP_EXT}",
+        camera_hash(&key.camera),
+        stream_word(key.stream)
+    )
+}
+
+/// A file in the cache folder that passed every check for being the cache's own.
+struct Own {
+    name: ParsedName,
+    /// `None` when it is a clip of another version of the format.
+    key: Option<ClipKey>,
+    size: u64,
+    modified: SystemTime,
+}
+
+/// The four checks before the cache touches a file it did not just create: the name has
+/// exactly one of the two shapes, it is a regular file (not a link, not a folder) directly in
+/// the folder, it starts with our magic, and its camera hash matches the one in its name.
+/// Anything else is not ours and is never deleted or counted.
+fn classify(dir: &Path, file_name: &str) -> Option<Own> {
+    let name = parse_name(file_name)?;
+    let path = dir.join(file_name);
+    // `symlink_metadata` does not follow a link, so a link named like a clip is not a file.
+    let meta = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file())?;
+    let probed = probe(&mut File::open(&path).ok()?).ok()?;
+    let key = match probed {
+        Probe::Ours(key) => {
+            if camera_hash(&key.camera) != name.hash || key.stream != name.stream {
+                return None;
+            }
+            Some(key)
+        }
+        Probe::OtherVersion => None,
+        Probe::NotOurs => return None,
+    };
+    Some(Own {
+        name,
+        key,
+        size: meta.len(),
+        modified: meta.modified().unwrap_or(UNIX_EPOCH),
+    })
+}
+
+/// Deletes a file only after `classify` accepts it.
+fn remove_own(dir: &Path, file_name: &str) -> io::Result<()> {
+    if classify(dir, file_name).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not a file the cache wrote",
+        ));
+    }
+    fs::remove_file(dir.join(file_name))
+}
+
+// ---- The cache --------------------------------------------------------------------------
+
+/// The size the cache keeps to: 5 GB.
+pub const CAP_BYTES: u64 = 5_000_000_000;
+
+/// What became of a finished clip.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The clip is in the cache (or an identical span already was).
+    Kept,
+    /// It was not kept: it has no video, it is over the cap, or the room could not be made
+    /// without deleting a clip in use. Nothing was deleted for it.
+    Refused,
+}
+
+/// Least-recently-used order: when it was last used, then a counter that breaks ties exactly
+/// within a run. After a restart only the file's modified time is known and the counter is 0.
+type Used = (SystemTime, u64);
+
+struct Clip {
+    key: ClipKey,
+    from: i64,
+    to: i64,
+    size: u64,
+    used: Used,
+    /// Readers holding this clip. A pinned clip is never deleted.
+    pins: u32,
+}
+
+#[derive(Default)]
+struct State {
+    /// By file name.
+    clips: HashMap<String, Clip>,
+    total: u64,
+    counter: u64,
+}
+
+impl State {
+    fn stamp(&mut self) -> Used {
+        self.counter += 1;
+        (SystemTime::now(), self.counter)
+    }
+
+    fn forget(&mut self, name: &str) {
+        if let Some(c) = self.clips.remove(name) {
+            self.total -= c.size;
+        }
+    }
+}
+
+struct Inner {
+    dir: PathBuf,
+    cap: u64,
+    state: Mutex<State>,
+    parts: AtomicU64,
+}
+
+/// The on-disk store. Cheap to clone; every clone is the same cache.
+#[derive(Clone)]
+pub struct Cache {
+    inner: Arc<Inner>,
+}
+
+impl Cache {
+    /// Opens the cache at `dir` (created if missing) with a size cap in bytes. Indexes the
+    /// finished clips the cache wrote earlier and removes its unfinished or old-format ones.
+    /// Anything else in `dir` is left alone and not counted.
+    ///
+    /// # Errors
+    /// When `dir` can't be created or listed.
+    pub fn open(dir: &Path, cap: u64) -> io::Result<Cache> {
+        fs::create_dir_all(dir)?;
+        let mut state = State::default();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(own) = classify(dir, &file_name) else {
+                continue;
+            };
+            match own.key {
+                Some(key) if !own.name.part => {
+                    state.total += own.size;
+                    state.clips.insert(
+                        file_name,
+                        Clip {
+                            key,
+                            from: own.name.a as i64,
+                            to: own.name.b as i64,
+                            size: own.size,
+                            used: (own.modified, 0),
+                            pins: 0,
+                        },
+                    );
+                }
+                // Unfinished, or another version: of no use and ours to remove.
+                _ => match remove_own(dir, &file_name) {
+                    Ok(()) => log::debug!("cache: removed leftover {file_name}"),
+                    Err(e) => log::warn!("cache: can't remove leftover {file_name}: {e}"),
+                },
+            }
+        }
+        log::info!(
+            "cache: {} holds {} clips, {} MB",
+            dir.display(),
+            state.clips.len(),
+            state.total / 1_000_000
+        );
+        Ok(Cache {
+            inner: Arc::new(Inner {
+                dir: dir.to_owned(),
+                cap,
+                state: Mutex::new(state),
+                parts: AtomicU64::new(0),
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // The state is consistent between statements, so a panic elsewhere doesn't poison it.
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bytes the cached clips take.
+    pub fn total_bytes(&self) -> u64 {
+        self.lock().total
+    }
+
+    /// Starts a new clip. Nothing is kept until `ClipWriter::finish`.
+    ///
+    /// # Errors
+    /// When the unfinished file can't be created.
+    pub fn writer(&self, key: ClipKey) -> io::Result<ClipWriter> {
+        let n = self.inner.parts.fetch_add(1, Ordering::Relaxed);
+        let name = format!(
+            "{}-{}-{}-{n}{PART_EXT}",
+            camera_hash(&key.camera),
+            stream_word(key.stream),
+            std::process::id()
+        );
+        let path = self.inner.dir.join(name);
+        let mut out = BufWriter::new(File::create(&path)?);
+        if let Err(e) = write_header(&mut out, &key) {
+            drop(out);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(ClipWriter {
+            cache: self.clone(),
+            key,
+            path,
+            out: Some(out),
+            first: None,
+            last: 0,
+        })
+    }
+
+    /// The finished clip of `key` that covers the whole span `from..=to` (Unix seconds), as
+    /// its file name. Of several, the one with the narrowest span, then the lowest name.
+    fn find(state: &State, key: &ClipKey, from: i64, to: i64) -> Option<String> {
+        state
+            .clips
+            .iter()
+            .filter(|(_, c)| c.key == *key && c.from <= from && to <= c.to)
+            .min_by_key(|(n, c)| (c.to - c.from, (*n).clone()))
+            .map(|(n, _)| n.clone())
+    }
+
+    /// Gives a finished `.part` its final name and indexes it, making room first.
+    fn adopt(&self, part: &Path, key: &ClipKey, from: i64, to: i64) -> io::Result<Outcome> {
+        let size = fs::metadata(part)?.len();
+        let name = clip_name(key, from, to);
+        let mut state = self.lock();
+        if state.clips.contains_key(&name) {
+            // The same span is already cached; the new copy adds nothing.
+            return Ok(Outcome::Kept);
+        }
+        fs::rename(part, self.inner.dir.join(&name))?;
+        let used = state.stamp();
+        state.total += size;
+        state.clips.insert(
+            name,
+            Clip {
+                key: key.clone(),
+                from,
+                to,
+                size,
+                used,
+                pins: 0,
+            },
+        );
+        Ok(Outcome::Kept)
+    }
+
+    /// Opens the clip of `key` that covers the span `from..=to` (Unix seconds) for reading.
+    /// Counts as a use, and the clip can't be deleted while the reader lives. `None` on a miss.
+    pub fn open_clip(&self, key: &ClipKey, from: i64, to: i64) -> Option<ClipReader> {
+        let mut state = self.lock();
+        let name = Self::find(&state, key, from, to)?;
+        let path = self.inner.dir.join(&name);
+        let reader = match File::open(&path).and_then(Reader::new) {
+            Ok(r) => r,
+            Err(e) => {
+                // Gone or damaged behind our back: forget it so it isn't offered again.
+                log::warn!("cache: can't open {name}: {e}");
+                state.forget(&name);
+                return None;
+            }
+        };
+        let used = state.stamp();
+        if let Some(clip) = state.clips.get_mut(&name) {
+            clip.used = used;
+            clip.pins += 1;
+        }
+        // The modified time carries the order of use across a restart. Best effort: the
+        // in-memory order is exact either way.
+        if let Err(e) = touch(&path, used.0) {
+            log::warn!("cache: can't mark {name} used: {e}");
+        }
+        Some(ClipReader {
+            reader,
+            cache: self.clone(),
+            name,
+        })
+    }
+
+    /// Whether a clip covers the span `from..=to` (Unix seconds). Does not count as a use.
+    pub fn contains(&self, key: &ClipKey, from: i64, to: i64) -> bool {
+        Self::find(&self.lock(), key, from, to).is_some()
+    }
+}
+
+/// Sets a file's modified time. Opened for writing only because Windows requires it.
+fn touch(path: &Path, when: SystemTime) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .set_modified(when)
+}
+
+/// A clip open for reading. While it lives the clip is not deleted.
+pub struct ClipReader {
+    reader: Reader<File>,
+    cache: Cache,
+    name: String,
+}
+
+impl ClipReader {
+    /// See `Reader::next`.
+    pub fn next(&mut self) -> io::Result<Option<Record>> {
+        self.reader.next()
+    }
+
+    /// See `Reader::seek`.
+    pub fn seek(&mut self, unix_ms: i64) -> io::Result<()> {
+        self.reader.seek(unix_ms)
+    }
+
+    pub fn key(&self) -> &ClipKey {
+        self.reader.key()
+    }
+}
+
+impl Drop for ClipReader {
+    fn drop(&mut self) {
+        if let Some(clip) = self.cache.lock().clips.get_mut(&self.name) {
+            clip.pins -= 1;
+        }
+    }
+}
+
+/// Writes one clip. Dropping it without `finish` removes the unfinished file.
+pub struct ClipWriter {
+    cache: Cache,
+    key: ClipKey,
+    path: PathBuf,
+    /// `None` once the clip has failed or finished.
+    out: Option<BufWriter<File>>,
+    first: Option<i64>,
+    last: i64,
+}
+
+impl ClipWriter {
+    /// Adds a video access unit as the recorder sent it, with its Unix time in ms.
+    ///
+    /// # Errors
+    /// When the time is negative, the data is over 16 MiB, or the write fails. The clip is
+    /// then discarded and later calls fail too.
+    pub fn video(&mut self, codec: Codec, key: bool, unix_ms: i64, data: &[u8]) -> io::Result<()> {
+        if unix_ms < 0 {
+            self.discard();
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative time"));
+        }
+        self.put(Media::Video { codec, key }, unix_ms, data)?;
+        self.first.get_or_insert(unix_ms);
+        self.last = self.last.max(unix_ms);
+        Ok(())
+    }
+
+    /// Adds a camera audio packet as sent, with the Unix time (ms) of the video it came with.
+    ///
+    /// # Errors
+    /// As for `video`.
+    pub fn audio(&mut self, codec: AudioCodec, unix_ms: i64, data: &[u8]) -> io::Result<()> {
+        self.put(Media::Audio(codec), unix_ms, data)
+    }
+
+    fn put(&mut self, media: Media, unix_ms: i64, data: &[u8]) -> io::Result<()> {
+        let Some(out) = self.out.as_mut() else {
+            return Err(io::Error::other("the clip was already discarded"));
+        };
+        let result = write_record(out, media, unix_ms, data);
+        if let Err(e) = &result {
+            log::warn!("cache: write failed, clip discarded: {e}");
+            self.discard();
+        }
+        result
+    }
+
+    /// Closes and removes the unfinished file.
+    fn discard(&mut self) {
+        if self.out.take().is_some()
+            && let Err(e) = fs::remove_file(&self.path)
+        {
+            log::warn!("cache: can't remove the unfinished clip: {e}");
+        }
+    }
+
+    /// Completes the clip: makes room under the cap, then gives it its final name.
+    ///
+    /// # Errors
+    /// When the clip already failed, or the file can't be closed or renamed (it is then gone).
+    pub fn finish(mut self) -> io::Result<Outcome> {
+        let out = self
+            .out
+            .take()
+            .ok_or_else(|| io::Error::other("the clip was already discarded"))?;
+        let flushed = out.into_inner().map_err(io::IntoInnerError::into_error);
+        let result = flushed.and_then(|file| {
+            drop(file);
+            match self.first {
+                Some(first) => {
+                    self.cache
+                        .adopt(&self.path, &self.key, first / 1000, self.last / 1000)
+                }
+                None => Ok(Outcome::Refused),
+            }
+        });
+        if !matches!(result, Ok(Outcome::Kept)) {
+            let _ = fs::remove_file(&self.path);
+        }
+        result
+    }
+}
+
+impl Drop for ClipWriter {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+/// Whether the cache folder and the saved clips folder are clear of each other: not the same
+/// folder, and neither inside the other. Compared after resolving symlinks in the part that
+/// exists, so a link can't hide an overlap.
+pub fn apart(cache: &Path, saved: &Path) -> bool {
+    let (cache, saved) = (resolve(cache), resolve(saved));
+    !(cache.starts_with(&saved) || saved.starts_with(&cache))
+}
+
+/// `path` with `.` and `..` folded away and symlinks resolved as far as the path exists
+/// (neither folder need exist yet).
+fn resolve(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut folded = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                folded.pop();
+            }
+            Component::CurDir => {}
+            c => folded.push(c),
+        }
+    }
+    // Canonicalize the longest existing ancestor and put the rest back.
+    let mut rest = Vec::new();
+    let mut base = folded.as_path();
+    loop {
+        if let Ok(real) = base.canonicalize() {
+            return rest.iter().rev().fold(real, |acc, n| acc.join(n));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_owned());
+                base = parent;
+            }
+            _ => return folded,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_is_the_os_cache_location() {
+        let env = |k: &str| match k {
+            "HOME" => Some(PathBuf::from("/home/u")),
+            "XDG_CACHE_HOME" => Some(PathBuf::from("/xdg")),
+            "LOCALAPPDATA" => Some(PathBuf::from("/local")),
+            _ => None,
+        };
+        let tail = |p: Option<PathBuf>| p.unwrap();
+        assert_eq!(
+            tail(cache_dir_from(Os::Mac, env)),
+            Path::new("/home/u/Library/Caches/nvrlink/event-clips")
+        );
+        assert_eq!(
+            tail(cache_dir_from(Os::Windows, env)),
+            Path::new("/local/nvrlink/cache/event-clips")
+        );
+        assert_eq!(
+            tail(cache_dir_from(Os::Other, env)),
+            Path::new("/xdg/nvrlink/event-clips")
+        );
+        // XDG_CACHE_HOME unset or relative: fall back to ~/.cache.
+        let home_only = |k: &str| (k == "HOME").then(|| PathBuf::from("/home/u"));
+        let relative = |k: &str| match k {
+            "HOME" => Some(PathBuf::from("/home/u")),
+            "XDG_CACHE_HOME" => Some(PathBuf::from("rel")),
+            _ => None,
+        };
+        for e in [&home_only as &dyn Fn(&str) -> Option<PathBuf>, &relative] {
+            assert_eq!(
+                tail(cache_dir_from(Os::Other, e)),
+                Path::new("/home/u/.cache/nvrlink/event-clips")
+            );
+        }
+    }
+
+    fn video(ms: i64, key: bool, data: &[u8]) -> Record {
+        Record {
+            media: Media::Video {
+                codec: Codec::H264,
+                key,
+            },
+            unix_ms: ms,
+            data: data.to_vec(),
+        }
+    }
+
+    fn audio(ms: i64, codec: AudioCodec, data: &[u8]) -> Record {
+        Record {
+            media: Media::Audio(codec),
+            unix_ms: ms,
+            data: data.to_vec(),
+        }
+    }
+
+    fn key(camera: &str, stream: StreamKind) -> ClipKey {
+        ClipKey {
+            camera: camera.into(),
+            stream,
+        }
+    }
+
+    fn encode(key: &ClipKey, recs: &[Record]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_header(&mut out, key).unwrap();
+        for r in recs {
+            write_record(&mut out, r.media, r.unix_ms, &r.data).unwrap();
+        }
+        out
+    }
+
+    fn read_all(r: &mut Reader<io::Cursor<Vec<u8>>>) -> Vec<Record> {
+        std::iter::from_fn(|| r.next().unwrap()).collect()
+    }
+
+    #[test]
+    fn records_come_back_with_their_times() {
+        let k = key("192.0.2.1:9000/ch0", StreamKind::Sub);
+        let recs = vec![
+            video(36_000_000, true, b"\0\0\0\x01key0"),
+            audio(36_000_000, AudioCodec::Aac, b"aac0"),
+            video(36_000_040, false, b"\0\0\0\x01delta"),
+            audio(36_000_040, AudioCodec::Adpcm, b"adpcm"),
+            Record {
+                media: Media::Video {
+                    codec: Codec::Hevc,
+                    key: true,
+                },
+                unix_ms: 36_004_000,
+                data: b"hevc".to_vec(),
+            },
+        ];
+        let mut r = Reader::new(io::Cursor::new(encode(&k, &recs))).unwrap();
+        assert_eq!(r.key(), &k);
+        assert_eq!(read_all(&mut r), recs);
+    }
+
+    #[test]
+    fn reading_from_a_time_starts_at_the_key_frame_before_it() {
+        let k = key("c", StreamKind::Main);
+        let recs = vec![
+            audio(0, AudioCodec::Aac, b"a"),
+            video(0, true, b"k0"),
+            video(2_000, false, b"d"),
+            audio(4_000, AudioCodec::Aac, b"a4"),
+            video(4_000, true, b"k4"),
+            video(5_000, false, b"d5"),
+            video(8_000, true, b"k8"),
+        ];
+        let mut r = Reader::new(io::Cursor::new(encode(&k, &recs))).unwrap();
+        r.seek(5_000).unwrap();
+        assert_eq!(r.next().unwrap().unwrap().data, b"k4");
+        // Exactly on a key frame lands on it; before the first key frame lands on the start.
+        r.seek(8_000).unwrap();
+        assert_eq!(r.next().unwrap().unwrap().data, b"k8");
+        r.seek(-1).unwrap();
+        assert_eq!(r.next().unwrap().unwrap().data, b"a");
+        // Seeking again after reading to the end works.
+        while r.next().unwrap().is_some() {}
+        r.seek(4_500).unwrap();
+        assert_eq!(r.next().unwrap().unwrap().data, b"k4");
+    }
+
+    #[test]
+    fn a_clip_cut_short_ends_without_an_error() {
+        let k = key("c", StreamKind::Main);
+        let full = encode(&k, &[video(0, true, b"first"), video(40, false, b"second")]);
+        // Cut inside the second record's payload, then inside its head.
+        for cut in [full.len() - 2, full.len() - 6 - RECORD_HEAD + 3] {
+            let mut r = Reader::new(io::Cursor::new(full[..cut].to_vec())).unwrap();
+            assert_eq!(read_all(&mut r), [video(0, true, b"first")]);
+            r.seek(10).unwrap();
+            assert_eq!(r.next().unwrap().unwrap().data, b"first");
+        }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_real_stops_the_read() {
+        let k = key("c", StreamKind::Main);
+        let mut bytes = encode(&k, &[video(0, true, b"ok")]);
+        let mut bad = Vec::new();
+        write_record(&mut bad, video(40, false, b"x").media, 40, b"x").unwrap();
+        bad[11..15].copy_from_slice(&(MAX_RECORD + 1).to_le_bytes());
+        bytes.extend(bad);
+        write_record(&mut bytes, video(80, false, b"after").media, 80, b"after").unwrap();
+        let mut r = Reader::new(io::Cursor::new(bytes)).unwrap();
+        assert_eq!(r.next().unwrap().unwrap().data, b"ok");
+        assert!(r.next().is_err());
+        assert!(
+            r.next().unwrap().is_none(),
+            "nothing after the bad record is trusted"
+        );
+        // The writer refuses what the reader would refuse.
+        let big = video(0, true, &vec![0; MAX_RECORD as usize + 1]);
+        assert!(write_record(&mut Vec::new(), big.media, 0, &big.data).is_err());
+    }
+
+    #[test]
+    fn only_a_clip_of_this_version_opens() {
+        let mut v2 = encode(&key("c", StreamKind::Main), &[]);
+        v2[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(probe(&mut v2.as_slice()).unwrap(), Probe::OtherVersion);
+        assert!(Reader::new(io::Cursor::new(v2)).is_err());
+        assert_eq!(
+            probe(&mut &b"not a clip at all"[..]).unwrap(),
+            Probe::NotOurs
+        );
+        assert_eq!(probe(&mut &b"NVRC"[..]).unwrap(), Probe::NotOurs);
+    }
+
+    #[test]
+    fn names_use_a_stable_hash_and_stream_words() {
+        // FNV-1a 64 test vector: the empty string hashes to the offset basis.
+        assert_eq!(camera_hash(""), "cbf29ce484222325");
+        assert_eq!(camera_hash("a"), "af63dc4c8601ec8c");
+        assert_ne!(
+            camera_hash("192.0.2.1:9000/ch0"),
+            camera_hash("192.0.2.2:9000/ch0")
+        );
+        for s in [StreamKind::Main, StreamKind::Sub, StreamKind::Extern] {
+            assert_eq!(stream_from_word(stream_word(s)), Some(s));
+            assert_eq!(stream_from_tag(stream_tag(s)), Some(s));
+        }
+    }
+
+    /// A folder of its own under the system temp folder, removed afterwards.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            let dir =
+                std::env::temp_dir().join(format!("nvrlink-cache-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut v: Vec<_> = fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const CAM: &str = "192.0.2.1:9000/ch1";
+
+    fn hd(camera: &str) -> ClipKey {
+        key(camera, StreamKind::Main)
+    }
+
+    /// Adds a clip of two video frames, at `from` and `to` seconds, each with `pad` bytes.
+    fn put(cache: &Cache, k: &ClipKey, from: i64, to: i64, pad: usize) -> Outcome {
+        let mut w = cache.writer(k.clone()).unwrap();
+        w.video(Codec::H264, true, from * 1000, &vec![7; pad])
+            .unwrap();
+        w.video(Codec::H264, false, to * 1000, &vec![7; pad])
+            .unwrap();
+        w.finish().unwrap()
+    }
+
+    #[test]
+    fn a_clip_is_found_by_camera_stream_and_span() {
+        let dir = Scratch::new("find");
+        let cache = Cache::open(&dir.0, 10_000).unwrap();
+        // 10:00:00 to 10:02:00.
+        assert_eq!(put(&cache, &hd(CAM), 36_000, 36_120, 10), Outcome::Kept);
+        assert!(cache.contains(&hd(CAM), 36_030, 36_090), "inside");
+        assert!(cache.contains(&hd(CAM), 36_000, 36_120), "exactly the clip");
+        assert!(
+            !cache.contains(&hd(CAM), 36_060, 36_180),
+            "reaches past the end"
+        );
+        assert!(
+            !cache.contains(&hd(CAM), 35_990, 36_060),
+            "starts before it"
+        );
+        assert!(
+            !cache.contains(&hd("192.0.2.1:9000/ch2"), 36_030, 36_090),
+            "another camera"
+        );
+        assert!(
+            !cache.contains(&key(CAM, StreamKind::Sub), 36_030, 36_090),
+            "another stream"
+        );
+        // The same channel number on another device.
+        assert!(!cache.contains(&hd("192.0.2.2:9000/ch1"), 36_030, 36_090));
+    }
+
+    #[test]
+    fn a_clip_that_is_not_finished_is_never_offered_and_leaves_nothing() {
+        let dir = Scratch::new("unfinished");
+        let cache = Cache::open(&dir.0, 10_000).unwrap();
+        // Dropped without finish: the app closed or the fill was cancelled.
+        let mut w = cache.writer(hd(CAM)).unwrap();
+        w.video(Codec::H264, true, 36_000_000, b"x").unwrap();
+        assert_eq!(dir.names().len(), 1, "the unfinished file exists meanwhile");
+        drop(w);
+        assert!(dir.names().is_empty());
+        assert!(!cache.contains(&hd(CAM), 36_000, 36_000));
+        // A write that fails part of the way: a record too long to be real.
+        let mut w = cache.writer(hd(CAM)).unwrap();
+        w.video(Codec::H264, true, 36_000_000, b"x").unwrap();
+        let big = vec![0; MAX_RECORD as usize + 1];
+        assert!(w.video(Codec::H264, false, 36_001_000, &big).is_err());
+        assert!(dir.names().is_empty(), "the part that was written is gone");
+        assert!(
+            w.video(Codec::H264, false, 36_002_000, b"y").is_err(),
+            "later writes fail too"
+        );
+        assert!(w.finish().is_err());
+        assert!(!cache.contains(&hd(CAM), 36_000, 36_000));
+        assert!(dir.names().is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn a_clip_without_video_is_not_kept() {
+        let dir = Scratch::new("novideo");
+        let cache = Cache::open(&dir.0, 10_000).unwrap();
+        let mut w = cache.writer(hd(CAM)).unwrap();
+        w.audio(AudioCodec::Aac, 36_000_000, b"a").unwrap();
+        assert_eq!(w.finish().unwrap(), Outcome::Refused);
+        assert!(dir.names().is_empty());
+    }
+
+    #[test]
+    fn opening_a_clip_marks_it_used_and_contains_does_not() {
+        let dir = Scratch::new("used");
+        let cache = Cache::open(&dir.0, 10_000).unwrap();
+        let k = hd(CAM);
+        let mut w = cache.writer(k.clone()).unwrap();
+        w.video(Codec::H264, true, 36_000_500, b"key").unwrap();
+        w.audio(AudioCodec::Adpcm, 36_000_500, b"snd").unwrap();
+        w.video(Codec::H264, false, 36_001_500, b"delta").unwrap();
+        w.finish().unwrap();
+        let file = dir.0.join(dir.names().remove(0));
+        let long_ago = UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        touch(&file, long_ago).unwrap();
+        let modified = || fs::metadata(&file).unwrap().modified().unwrap();
+
+        assert!(cache.contains(&k, 36_000, 36_001));
+        assert_eq!(modified(), long_ago, "checking is not using");
+
+        let mut r = cache.open_clip(&k, 36_000, 36_001).expect("a hit");
+        assert!(modified() > long_ago, "opening is using");
+        assert_eq!(r.key(), &k);
+        r.seek(36_001_000).unwrap();
+        let got: Vec<_> = std::iter::from_fn(|| r.next().unwrap()).collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], video(36_000_500, true, b"key"));
+        assert_eq!(got[1], audio(36_000_500, AudioCodec::Adpcm, b"snd"));
+        assert_eq!(got[2], video(36_001_500, false, b"delta"));
+        assert!(
+            cache.open_clip(&k, 36_000, 36_100).is_none(),
+            "a miss opens nothing"
+        );
+    }
+
+    #[test]
+    fn the_cache_never_overlaps_the_saved_clips() {
+        let p = Path::new;
+        assert!(!apart(p("/m/nvrlink"), p("/m/nvrlink")), "the same folder");
+        assert!(
+            !apart(p("/m/nvrlink/cache"), p("/m/nvrlink")),
+            "cache inside saved"
+        );
+        assert!(!apart(p("/m"), p("/m/nvrlink")), "saved inside cache");
+        assert!(
+            !apart(p("/m/nvrlink/"), p("/m/nvrlink/../nvrlink")),
+            "same, spelled differently"
+        );
+        assert!(
+            apart(p("/c/nvrlink/event-clips"), p("/m/nvrlink")),
+            "siblings"
+        );
+        // A name that merely starts with the other's name is not inside it.
+        assert!(apart(p("/m/nvrlink-cache"), p("/m/nvrlink")));
+    }
+
+    #[test]
+    fn no_folder_without_a_usable_base() {
+        for os in [Os::Mac, Os::Windows, Os::Other] {
+            assert!(cache_dir_from(os, |_| None).is_none());
+            assert!(cache_dir_from(os, |_| Some(PathBuf::from("rel"))).is_none());
+        }
+    }
+}
