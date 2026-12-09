@@ -5,8 +5,10 @@
 //! itself. See `openspec/changes/event-reel-2/design.md` for the decisions behind it.
 
 // Nothing calls the cache until event-reel-3 fills it and plays from it; that change removes
-// this allow.
-#![cfg_attr(not(test), allow(dead_code))]
+// this allow. It is not limited to non-test builds: `open_default` and `cache_dir` read the
+// real environment, so no test calls them (their logic is tested through `open_apart_from` and
+// `cache_dir_from`).
+#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -638,20 +640,26 @@ impl Cache {
             .map(|(n, _)| n.clone())
     }
 
-    /// Gives a finished `.part` its final name and indexes it, making room first.
+    /// Gives a finished `.part` its final name and indexes it, making room under the cap
+    /// first. The caller removes the `.part` unless this returns `Kept`.
     fn adopt(&self, part: &Path, key: &ClipKey, from: i64, to: i64) -> io::Result<Outcome> {
         let size = fs::metadata(part)?.len();
         let name = clip_name(key, from, to);
         let mut state = self.lock();
         if state.clips.contains_key(&name) {
             // The same span is already cached; the new copy adds nothing.
+            fs::remove_file(part)?;
             return Ok(Outcome::Kept);
+        }
+        if !self.make_room(&mut state, size) {
+            log::debug!("cache: no room for {name} ({size} bytes)");
+            return Ok(Outcome::Refused);
         }
         fs::rename(part, self.inner.dir.join(&name))?;
         let used = state.stamp();
         state.total += size;
         state.clips.insert(
-            name,
+            name.clone(),
             Clip {
                 key: key.clone(),
                 from,
@@ -661,7 +669,46 @@ impl Cache {
                 pins: 0,
             },
         );
+        log::debug!("cache: kept {name} ({size} bytes)");
         Ok(Outcome::Kept)
+    }
+
+    /// Deletes the least recently used clips that are not in use until `size` more bytes fit
+    /// under the cap. Returns whether they do. When the clips that may go would not free
+    /// enough, deletes nothing.
+    fn make_room(&self, state: &mut State, size: u64) -> bool {
+        if size > self.inner.cap {
+            return false;
+        }
+        let need = (state.total + size).saturating_sub(self.inner.cap);
+        if need == 0 {
+            return true;
+        }
+        let mut idle: Vec<_> = state.clips.iter().filter(|(_, c)| c.pins == 0).collect();
+        idle.sort_by(|(an, a), (bn, b)| (a.used, an).cmp(&(b.used, bn)));
+        let mut freed = 0;
+        let mut victims = Vec::new();
+        for (name, clip) in idle {
+            if freed >= need {
+                break;
+            }
+            freed += clip.size;
+            victims.push(name.clone());
+        }
+        if freed < need {
+            return false;
+        }
+        for name in victims {
+            match remove_own(&self.inner.dir, &name) {
+                Ok(()) => {
+                    state.forget(&name);
+                    log::debug!("cache: evicted {name}");
+                }
+                Err(e) => log::warn!("cache: can't delete {name}: {e}"),
+            }
+        }
+        // A delete that failed leaves its bytes counted.
+        state.total + size <= self.inner.cap
     }
 
     /// Opens the clip of `key` that covers the span `from..=to` (Unix seconds) for reading.
@@ -738,6 +785,35 @@ impl Drop for ClipReader {
         if let Some(clip) = self.cache.lock().clips.get_mut(&self.name) {
             clip.pins -= 1;
         }
+    }
+}
+
+/// Opens the cache at `dir` under `CAP_BYTES`, unless there is no folder or it overlaps the
+/// folder of the saved clips (see `apart`): then there is no cache.
+fn open_apart_from(dir: Option<PathBuf>, saved: &Path, cap: u64) -> Option<Cache> {
+    let Some(dir) = dir else {
+        log::warn!("cache: no cache folder for this user; event clips will not be kept");
+        return None;
+    };
+    if !apart(&dir, saved) {
+        log::warn!("cache: the cache folder overlaps the saved clips folder; no cache is kept");
+        return None;
+    }
+    match Cache::open(&dir, cap) {
+        Ok(cache) => Some(cache),
+        Err(e) => {
+            log::warn!("cache: can't open {}: {e}", dir.display());
+            None
+        }
+    }
+}
+
+impl Cache {
+    /// The cache in its place under the operating system's cache folder, with the 5 GB cap.
+    /// `None` (with a warning) when there is no such folder, it overlaps the folder of the
+    /// clips the user saves, or it can't be opened: every lookup then misses.
+    pub fn open_default() -> Option<Cache> {
+        open_apart_from(cache_dir(), &crate::fetch::clips_dir(), CAP_BYTES)
     }
 }
 
@@ -1159,6 +1235,17 @@ mod tests {
     }
 
     #[test]
+    fn the_same_span_added_twice_is_kept_once() {
+        let dir = Scratch::new("twice");
+        let cache = Cache::open(&dir.0, 10_000).unwrap();
+        put(&cache, &hd(CAM), 36_000, 36_010, 10);
+        let total = cache.total_bytes();
+        assert_eq!(put(&cache, &hd(CAM), 36_000, 36_010, 10), Outcome::Kept);
+        assert_eq!(cache.total_bytes(), total);
+        assert_eq!(dir.names().len(), 1, "no leftover part");
+    }
+
+    #[test]
     fn a_clip_without_video_is_not_kept() {
         let dir = Scratch::new("novideo");
         let cache = Cache::open(&dir.0, 10_000).unwrap();
@@ -1199,6 +1286,238 @@ mod tests {
             cache.open_clip(&k, 36_000, 36_100).is_none(),
             "a miss opens nothing"
         );
+    }
+
+    fn cam(n: u32) -> ClipKey {
+        hd(&format!("192.0.2.1:9000/ch{n}"))
+    }
+
+    /// A cache that holds exactly two clips of `put(.., 100)`, with clips 1 and 2 in it.
+    fn full_of_two(name: &str) -> (Scratch, Cache) {
+        let dir = Scratch::new(name);
+        let probe = Cache::open(&dir.0, 10_000).unwrap();
+        put(&probe, &cam(0), 36_000, 36_010, 100);
+        let one = probe.total_bytes();
+        fs::remove_dir_all(&dir.0).unwrap();
+        let cache = Cache::open(&dir.0, 2 * one + one / 2).unwrap();
+        assert_eq!(put(&cache, &cam(1), 36_000, 36_010, 100), Outcome::Kept);
+        assert_eq!(put(&cache, &cam(2), 36_000, 36_010, 100), Outcome::Kept);
+        assert_eq!(cache.total_bytes(), 2 * one);
+        (dir, cache)
+    }
+
+    fn held(cache: &Cache) -> Vec<u32> {
+        (1..=3)
+            .filter(|n| cache.contains(&cam(*n), 36_000, 36_010))
+            .collect()
+    }
+
+    #[test]
+    fn the_cap_deletes_the_least_recently_used() {
+        let (dir, cache) = full_of_two("lru");
+        assert_eq!(put(&cache, &cam(3), 36_000, 36_010, 100), Outcome::Kept);
+        assert_eq!(held(&cache), [2, 3], "the oldest went, the rest stayed");
+        assert_eq!(dir.names().len(), 2);
+
+        // A clip read again is kept over an older one.
+        let (_dir, cache) = full_of_two("lru-read");
+        drop(cache.open_clip(&cam(1), 36_000, 36_010).unwrap());
+        put(&cache, &cam(3), 36_000, 36_010, 100);
+        assert_eq!(held(&cache), [1, 3]);
+
+        // Only checking for it does not keep it.
+        let (_dir, cache) = full_of_two("lru-contains");
+        assert!(cache.contains(&cam(1), 36_000, 36_010));
+        put(&cache, &cam(3), 36_000, 36_010, 100);
+        assert_eq!(held(&cache), [2, 3]);
+    }
+
+    #[test]
+    fn a_clip_over_the_cap_is_refused_and_nothing_goes_for_it() {
+        let (dir, cache) = full_of_two("toobig");
+        assert_eq!(
+            put(&cache, &cam(3), 36_000, 36_010, 10_000),
+            Outcome::Refused
+        );
+        assert_eq!(held(&cache), [1, 2]);
+        assert_eq!(dir.names().len(), 2, "and no part of it is left");
+    }
+
+    #[test]
+    fn a_clip_in_use_is_passed_over() {
+        let (dir, cache) = full_of_two("pinned");
+        // Clip 2 is read from, and held; clip 1 is then used after it. So 2 is the least
+        // recently used, and is in use.
+        let held_2 = cache.open_clip(&cam(2), 36_000, 36_010).unwrap();
+        drop(cache.open_clip(&cam(1), 36_000, 36_010).unwrap());
+        assert_eq!(put(&cache, &cam(3), 36_000, 36_010, 100), Outcome::Kept);
+        assert_eq!(
+            held(&cache),
+            [2, 3],
+            "the next least recently used went instead"
+        );
+
+        // With every clip that could go in use, the new one is refused and nothing goes.
+        let held_3 = cache.open_clip(&cam(3), 36_000, 36_010).unwrap();
+        assert_eq!(put(&cache, &cam(1), 36_000, 36_010, 100), Outcome::Refused);
+        assert_eq!(held(&cache), [2, 3]);
+        assert_eq!(dir.names().len(), 2);
+        // Let go, and there is room again.
+        drop((held_2, held_3));
+        assert_eq!(put(&cache, &cam(1), 36_000, 36_010, 100), Outcome::Kept);
+    }
+
+    /// Writes a file in the shape of a cached clip's name, with `bytes` in it.
+    fn lookalike(dir: &Scratch, k: &ClipKey, from: i64, to: i64, bytes: &[u8]) -> PathBuf {
+        let path = dir.0.join(clip_name(k, from, to));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn only_the_caches_own_files_are_deleted() {
+        let (dir, cache) = full_of_two("own");
+        let total = cache.total_bytes();
+        drop(cache);
+        // Things the cache did not write: a stranger's file, our name with no magic, our name
+        // with a foreign camera hash, a folder named like a clip, and a link named like one.
+        let stranger = dir.0.join("holiday.mp4");
+        fs::write(&stranger, vec![1u8; 5_000]).unwrap();
+        let no_magic = lookalike(&dir, &cam(5), 36_000, 36_010, &vec![2u8; 5_000]);
+        let mut wrong_hash = encode(&cam(6), &[]);
+        wrong_hash.extend([3u8; 5_000]);
+        let borrowed = lookalike(&dir, &cam(7), 36_000, 36_010, &wrong_hash);
+        let folder = dir.0.join(clip_name(&cam(8), 36_000, 36_010));
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inner.txt"), b"keep").unwrap();
+        let nested = folder.join(clip_name(&cam(9), 36_000, 36_010));
+        fs::write(&nested, encode(&cam(9), &[])).unwrap();
+        #[cfg(unix)]
+        let link = {
+            let target = dir.0.join("elsewhere.dat");
+            fs::write(&target, encode(&cam(10), &[video(0, true, b"x")])).unwrap();
+            let link = dir.0.join(clip_name(&cam(10), 36_000, 36_010));
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            link
+        };
+        // `borrowed` has our magic but its camera hash is not the one in its name.
+        fs::rename(&borrowed, dir.0.join(clip_name(&cam(7), 36_000, 36_010))).unwrap();
+
+        let cache = Cache::open(&dir.0, total).unwrap();
+        assert_eq!(
+            cache.total_bytes(),
+            total,
+            "none of those count toward the cap"
+        );
+        // Making room evicts clips 1 and 2 in turn and never goes near the others.
+        assert_eq!(put(&cache, &cam(3), 36_000, 36_010, 100), Outcome::Kept);
+        assert_eq!(put(&cache, &cam(4), 36_000, 36_010, 100), Outcome::Kept);
+        assert_eq!(held(&cache), [3], "1 and 2 were evicted");
+        assert!(stranger.is_file() && no_magic.is_file() && borrowed.is_file());
+        assert_eq!(fs::read(&no_magic).unwrap(), vec![2u8; 5_000]);
+        assert!(folder.join("inner.txt").is_file() && nested.is_file());
+        #[cfg(unix)]
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // And the cache refuses to delete them even when asked to by name.
+        for f in [&no_magic, &borrowed, &folder] {
+            let name = f.file_name().unwrap().to_str().unwrap();
+            assert!(remove_own(&dir.0, name).is_err(), "{name}");
+        }
+        assert!(no_magic.is_file() && borrowed.is_file() && folder.is_dir());
+    }
+
+    #[test]
+    fn leftovers_of_the_cache_are_removed_at_open() {
+        let dir = Scratch::new("leftover");
+        let k = hd(CAM);
+        // An unfinished clip of ours, and a finished one of another version of the format.
+        let part = dir
+            .0
+            .join(format!("{}-hd-1-0{PART_EXT}", camera_hash(&k.camera)));
+        fs::write(&part, encode(&k, &[video(0, true, b"x")])).unwrap();
+        let mut other = encode(&k, &[]);
+        other[8..10].copy_from_slice(&9u16.to_le_bytes());
+        let old = lookalike(&dir, &k, 36_000, 36_010, &other);
+        // A part-shaped file that is not ours stays.
+        let alien = dir.0.join(format!("{}-sd-1-0{PART_EXT}", camera_hash("z")));
+        fs::write(&alien, b"mine").unwrap();
+        let cache = Cache::open(&dir.0, 10_000).unwrap();
+        assert!(!part.exists() && !old.exists());
+        assert!(alien.is_file());
+        assert!(!cache.contains(&k, 36_000, 36_010));
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn clips_and_their_order_survive_a_restart() {
+        let (dir, cache) = full_of_two("restart");
+        let total = cache.total_bytes();
+        // Clip 1 was read after clip 2: say so in the files' times, not by sleeping.
+        let file = |n: u32| dir.0.join(clip_name(&cam(n), 36_000, 36_010));
+        let at = |s| UNIX_EPOCH + std::time::Duration::from_secs(s);
+        touch(&file(2), at(2_000_000)).unwrap();
+        touch(&file(1), at(3_000_000)).unwrap();
+        drop(cache);
+        // An unfinished clip was left behind when the app closed.
+        let part = dir
+            .0
+            .join(format!("{}-hd-1-0{PART_EXT}", camera_hash(&cam(1).camera)));
+        fs::write(&part, encode(&cam(1), &[video(0, true, b"x")])).unwrap();
+
+        let cache = Cache::open(&dir.0, total).unwrap();
+        assert!(!part.exists(), "removed, and never found");
+        assert_eq!(held(&cache), [1, 2], "finished clips are found");
+        assert_eq!(cache.total_bytes(), total, "and their sizes count");
+        assert_eq!(put(&cache, &cam(3), 36_000, 36_010, 100), Outcome::Kept);
+        assert_eq!(held(&cache), [1, 3], "the one used first goes first");
+        // Restarting again keeps what is left.
+        drop(cache);
+        let cache = Cache::open(&dir.0, total).unwrap();
+        assert_eq!(held(&cache), [1, 3]);
+    }
+
+    #[test]
+    fn no_cache_where_the_saved_clips_are() {
+        let dir = Scratch::new("saved");
+        let saved = dir.0.join("Movies/nvrlink");
+        fs::create_dir_all(&saved).unwrap();
+        fs::write(saved.join("clip.mp4"), b"mine").unwrap();
+        let before = || {
+            let mut v: Vec<_> = walk(&saved);
+            v.sort();
+            v
+        };
+        let was = before();
+        // Inside the saved clips, the same folder, and the saved clips inside the cache.
+        for cache_dir in [saved.join("event-clips"), saved.clone(), dir.0.clone()] {
+            assert!(open_apart_from(Some(cache_dir.clone()), &saved, 1_000).is_none());
+            assert_eq!(before(), was, "nothing written or deleted in {cache_dir:?}");
+        }
+        assert!(!saved.join("event-clips").exists());
+        assert!(open_apart_from(None, &saved, 1_000).is_none(), "no folder");
+        // A folder clear of it works.
+        let own = dir.0.join("Caches/nvrlink/event-clips");
+        let cache = open_apart_from(Some(own.clone()), &saved, 1_000).expect("clear of it");
+        put(&cache, &cam(1), 36_000, 36_010, 10);
+        assert!(own.is_dir());
+        assert_eq!(before(), was);
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            }
+            out.push(p);
+        }
+        out
     }
 
     #[test]
