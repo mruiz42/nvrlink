@@ -206,6 +206,9 @@ pub struct Playback {
     selected: Option<(ChannelKey, i64)>,
     /// Scroll the event list to the selection on the next frame.
     scroll_to_selected: bool,
+    /// Scroll the event list to the event nearest this time on the next frame (set by a
+    /// seek, so the list keeps up with a time picked on the timeline).
+    scroll_near: Option<i64>,
     /// Where to start once the device clock is known (instead of five minutes ago).
     start_at: Option<i64>,
     /// A camera whose event was just picked: the app shows it alone (taken each frame).
@@ -229,6 +232,26 @@ pub struct Item {
     pub start: i64,
     pub end: i64,
     pub kind: Kind,
+}
+
+/// The item nearest `t`: one that covers it, else the one whose start or end is closest
+/// (the later one on a tie). None for an empty list.
+fn nearest(items: &[Item], t: i64) -> Option<usize> {
+    // Items are newest first, so on a tie `min_by_key` keeps the later one.
+    items
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, i)| {
+            let end = i.end.max(i.start);
+            if t < i.start {
+                i.start - t
+            } else if t > end {
+                t - end
+            } else {
+                0
+            }
+        })
+        .map(|(n, _)| n)
 }
 
 /// Events of the shown kinds on the given cameras (key, name), newest first. Events of the
@@ -380,6 +403,7 @@ impl Playback {
             show: [true; 4],
             selected: None,
             scroll_to_selected: false,
+            scroll_near: None,
             start_at: None,
             choosing_start: None,
             focus_request: None,
@@ -629,6 +653,7 @@ impl Playback {
         // waits for the day's list, which takes a while with several cameras; left in
         // place, it took playback back to the start of the day seconds after this seek.
         self.pending_day = None;
+        self.scroll_near = Some(t);
         if self.is_seeking() {
             self.pending_seek = Some(t);
             return;
@@ -1273,66 +1298,74 @@ impl Playback {
             .iter()
             .position(|i| (i.start - 2..=i.end.max(i.start + 3)).contains(&pos));
         let current = items.iter().position(|i| self.is_selected(i)).or(playing);
-        let scroll = std::mem::take(&mut self.scroll_to_selected);
+        let near = self.scroll_near.take();
+        let scroll_to = if std::mem::take(&mut self.scroll_to_selected) {
+            current
+        } else {
+            near.and_then(|t| nearest(&items, t))
+        };
         let row_h = 36.0;
         let mut clicked = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, items.len(), |ui, range| {
-                for i in range {
-                    let it = &items[i];
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                    let p = ui.painter();
-                    let selected = current == Some(i);
-                    if selected {
-                        p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.35));
-                    } else if resp.hovered() {
-                        p.rect_filled(rect, 4.0, Color32::from_white_alpha(12));
-                    }
-                    p.rect_filled(
-                        Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(4.0, row_h - 12.0)),
-                        2.0,
-                        it.kind.color(),
-                    );
-                    p.text(
-                        rect.min + vec2(16.0, 4.0),
-                        Align2::LEFT_TOP,
-                        format!("{}  {}", hms(it.start), it.kind.label()),
-                        FontId::proportional(13.0),
-                        Color32::from_gray(225),
-                    );
-                    let dur = (it.end - it.start).max(1);
-                    p.text(
-                        rect.min + vec2(16.0, 20.0),
-                        Align2::LEFT_TOP,
-                        format!("{} · {}", it.camera, duration(dur)),
-                        FontId::proportional(11.5),
-                        Color32::from_gray(150),
-                    );
-                    if resp.clicked() {
-                        clicked = Some(it.clone());
-                    }
-                    if selected && scroll {
-                        resp.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    resp.context_menu(|ui| {
-                        if ui
-                            .button("Save clip")
-                            .on_hover_text("This event in HD, with 5 s either side")
-                            .clicked()
-                        {
-                            self.request_clip(
-                                Some(it.key.clone()),
-                                it.start - 5,
-                                it.end.max(it.start) + 5,
-                            );
-                            ui.close();
-                        }
-                    });
-                    resp.on_hover_cursor(CursorIcon::PointingHand);
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(i) = scroll_to {
+            // `show_rows` lays out only the rows on screen, so a row further down cannot
+            // scroll itself into view: set the offset that centres row `i` instead.
+            let step = row_h + ui.spacing().item_spacing.y;
+            let view = ui.available_height();
+            area = area.vertical_scroll_offset((i as f32 * step - (view - row_h) / 2.0).max(0.0));
+        }
+        area.show_rows(ui, row_h, items.len(), |ui, range| {
+            for i in range {
+                let it = &items[i];
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                let p = ui.painter();
+                let selected = current == Some(i);
+                if selected {
+                    p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.35));
+                } else if resp.hovered() {
+                    p.rect_filled(rect, 4.0, Color32::from_white_alpha(12));
                 }
-            });
+                p.rect_filled(
+                    Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(4.0, row_h - 12.0)),
+                    2.0,
+                    it.kind.color(),
+                );
+                p.text(
+                    rect.min + vec2(16.0, 4.0),
+                    Align2::LEFT_TOP,
+                    format!("{}  {}", hms(it.start), it.kind.label()),
+                    FontId::proportional(13.0),
+                    Color32::from_gray(225),
+                );
+                let dur = (it.end - it.start).max(1);
+                p.text(
+                    rect.min + vec2(16.0, 20.0),
+                    Align2::LEFT_TOP,
+                    format!("{} · {}", it.camera, duration(dur)),
+                    FontId::proportional(11.5),
+                    Color32::from_gray(150),
+                );
+                if resp.clicked() {
+                    clicked = Some(it.clone());
+                }
+                resp.context_menu(|ui| {
+                    if ui
+                        .button("Save clip")
+                        .on_hover_text("This event in HD, with 5 s either side")
+                        .clicked()
+                    {
+                        self.request_clip(
+                            Some(it.key.clone()),
+                            it.start - 5,
+                            it.end.max(it.start) + 5,
+                        );
+                        ui.close();
+                    }
+                });
+                resp.on_hover_cursor(CursorIcon::PointingHand);
+            }
+        });
         if let Some(it) = clicked {
             self.select(&it);
         }
@@ -2029,6 +2062,40 @@ mod tests {
             pb.started, before,
             "the clock only restarts when video arrives"
         );
+    }
+
+    #[test]
+    fn the_list_scrolls_to_the_event_nearest_a_picked_time() {
+        let at = |start, end| Item {
+            key: "192.0.2.10:9000/ch1".into(),
+            camera: "Camera".into(),
+            kind: Kind::Motion,
+            start,
+            end,
+        };
+        // Newest first, as the list shows them.
+        let items = [at(9_000, 9_060), at(5_000, 5_010), at(1_000, 1_100)];
+        assert_eq!(nearest(&items, 5_005), Some(1), "inside an event");
+        assert_eq!(
+            nearest(&items, 6_000),
+            Some(1),
+            "after one, long before the next"
+        );
+        assert_eq!(nearest(&items, 8_900), Some(0), "just before one");
+        assert_eq!(nearest(&items, 20), Some(2), "before the first of the day");
+        assert_eq!(
+            nearest(&items, 3_050),
+            Some(1),
+            "a tie goes to the later event"
+        );
+        assert_eq!(nearest(&[], 5_000), None);
+    }
+
+    #[test]
+    fn a_seek_asks_the_list_to_scroll_to_that_time() {
+        let (_rt, mut pb) = idle_playback();
+        pb.seek(5_000);
+        assert_eq!(pb.scroll_near, Some(5_000));
     }
 
     #[test]
