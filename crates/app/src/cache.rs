@@ -10,13 +10,13 @@
 // `cache_dir_from`).
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bc::bc_protocol::StreamKind;
 use video::{AudioCodec, Codec};
@@ -192,11 +192,10 @@ fn probe(r: &mut impl Read) -> io::Result<Probe> {
     const FIXED: usize = 8 + 2 + 1 + 2;
     let mut fixed = Vec::with_capacity(FIXED);
     r.take(FIXED as u64).read_to_end(&mut fixed)?;
-    let expected: Vec<u8> = [&MAGIC[..], &VERSION.to_le_bytes()[..]].concat();
     if fixed.len() < FIXED {
-        // Short: ours only if it is an unbroken start of our magic and version.
-        let n = fixed.len().min(expected.len());
-        return Ok(if fixed[..n] == expected[..n] {
+        // Short: ours if it starts with our magic, as far as it goes, whatever follows.
+        let n = fixed.len().min(MAGIC.len());
+        return Ok(if fixed[..n] == MAGIC[..n] {
             Probe::Truncated
         } else {
             Probe::NotOurs
@@ -451,42 +450,60 @@ struct Own {
 /// exactly one of the two shapes, it is a regular file (not a link, not a folder) directly in
 /// the folder, it starts with our magic, and its camera hash matches the one in its name.
 /// Anything else is not ours and is never deleted or counted.
-fn classify(dir: &Path, file_name: &str) -> Option<Own> {
-    let name = parse_name(file_name)?;
+///
+/// `Ok(None)` is for a file that is missing, or was read and is genuinely not ours. A failure
+/// to look or read (no file handles left, no permission) is an error instead, so that a
+/// passing problem is never taken for "not ours".
+fn classify(dir: &Path, file_name: &str) -> io::Result<Option<Own>> {
+    let not_found = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    let Some(name) = parse_name(file_name) else {
+        return Ok(None);
+    };
     let path = dir.join(file_name);
     // `symlink_metadata` does not follow a link, so a link named like a clip is not a file.
-    let meta = fs::symlink_metadata(&path)
-        .ok()
-        .filter(|m| m.file_type().is_file())?;
-    let probed = probe(&mut File::open(&path).ok()?).ok()?;
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Ok(_) => return Ok(None),
+        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let probed = match File::open(&path).and_then(|mut f| probe(&mut f)) {
+        Ok(p) => p,
+        Err(e) if not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let key = match probed {
         // A header cut short is only credible on an unfinished clip.
         Probe::Truncated if name.part => None,
-        Probe::Truncated => return None,
+        Probe::Truncated => return Ok(None),
         Probe::Ours(key) => {
             if camera_hash(&key.camera) != name.hash || key.stream != name.stream {
-                return None;
+                return Ok(None);
             }
             Some(key)
         }
         Probe::OtherVersion => None,
-        Probe::NotOurs => return None,
+        Probe::NotOurs => return Ok(None),
     };
-    Some(Own {
+    Ok(Some(Own {
         name,
         key,
         size: meta.len(),
         modified: meta.modified().unwrap_or(UNIX_EPOCH),
-    })
+    }))
 }
 
 /// How long an unfinished clip must go untouched before the next start treats it as left over.
 const STALE_PART: Duration = Duration::from_secs(10 * 60);
 
+/// How often skipped unfinished clips are looked at again.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
 fn is_stale(modified: SystemTime) -> bool {
     SystemTime::now()
         .duration_since(modified)
-        .is_ok_and(|age| age > STALE_PART)
+        // A modified time in the future (the clock was set back) is no sign of a live writer.
+        .map_or(true, |age| age > STALE_PART)
 }
 
 /// What `remove_own` did.
@@ -508,7 +525,7 @@ fn remove_own(dir: &Path, file_name: &str) -> io::Result<Removed> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Removed::Gone),
         _ => {}
     }
-    if classify(dir, file_name).is_none() {
+    if classify(dir, file_name)?.is_none() {
         return Ok(Removed::NotOurs);
     }
     match fs::remove_file(dir.join(file_name)) {
@@ -522,6 +539,18 @@ fn remove_own(dir: &Path, file_name: &str) -> io::Result<Removed> {
 
 /// The size the cache keeps to: 5 GB.
 pub const CAP_BYTES: u64 = 5_000_000_000;
+
+/// What `Cache::reserve` decided.
+enum Reserved {
+    /// The same clip is already in the index or being completed.
+    Duplicate,
+    /// The name's file is still being deleted for another clip.
+    Taken,
+    /// Over the cap, or only clips in use could make room.
+    NoRoom,
+    /// Booked; these clips left the index and their files are to be deleted.
+    Victims(Vec<(String, Clip)>),
+}
 
 /// What became of a finished clip.
 #[derive(Debug, PartialEq, Eq)]
@@ -553,6 +582,15 @@ struct State {
     clips: HashMap<String, Clip>,
     total: u64,
     counter: u64,
+    /// Final names booked by clips being completed. A second clip of the same name is not
+    /// completed alongside.
+    pending: HashSet<String>,
+    /// Names of victims booked for deletion whose files may still exist.
+    deleting: HashSet<String>,
+    /// Unfinished clips of another process that open found too fresh to remove.
+    skipped: Vec<String>,
+    /// When `skipped` was last looked at; `None` means due now.
+    swept: Option<Instant>,
 }
 
 impl State {
@@ -599,8 +637,13 @@ impl Cache {
             let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let Some(own) = classify(dir, &file_name) else {
-                continue;
+            let own = match classify(dir, &file_name) {
+                Ok(Some(own)) => own,
+                Ok(None) => continue,
+                Err(e) => {
+                    log::warn!("cache: can't look at {file_name}: {e}");
+                    continue;
+                }
             };
             match own.key {
                 Some(key) if !own.name.part => {
@@ -619,7 +662,7 @@ impl Cache {
                 }
                 // An unfinished clip may be another running nvrlink's: a live writer keeps
                 // touching it, so only a long-untouched one is a leftover.
-                _ if own.name.part && !is_stale(own.modified) => {}
+                _ if own.name.part && !is_stale(own.modified) => state.skipped.push(file_name),
                 // Unfinished, or another version: of no use and ours to remove.
                 _ => match remove_own(dir, &file_name) {
                     Ok(Removed::Done) => log::debug!("cache: removed leftover {file_name}"),
@@ -628,6 +671,7 @@ impl Cache {
                 },
             }
         }
+        state.swept = Some(Instant::now());
         log::info!(
             "cache: {} holds {} clips, {} MB",
             dir.display(),
@@ -652,6 +696,37 @@ impl Cache {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Looks again, at most once a minute, at unfinished clips of other processes that open
+    /// found too fresh, and removes those that have since gone stale.
+    fn sweep_leftovers(&self) {
+        let names = {
+            let mut state = self.lock();
+            let due = state.swept.is_none_or(|t| t.elapsed() >= SWEEP_EVERY);
+            if state.skipped.is_empty() || !due {
+                return;
+            }
+            state.swept = Some(Instant::now());
+            std::mem::take(&mut state.skipped)
+        };
+        let mut still_live = Vec::new();
+        for name in names {
+            match classify(&self.inner.dir, &name) {
+                Ok(Some(own)) if !is_stale(own.modified) => still_live.push(name),
+                Ok(Some(_)) => match remove_own(&self.inner.dir, &name) {
+                    Ok(Removed::Done) => log::debug!("cache: removed leftover {name}"),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("cache: can't remove leftover {name}: {e}"),
+                },
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("cache: can't look at {name}: {e}");
+                    still_live.push(name);
+                }
+            }
+        }
+        self.lock().skipped.extend(still_live);
+    }
+
     /// The bytes the cached clips take.
     pub fn total_bytes(&self) -> u64 {
         self.lock().total
@@ -662,6 +737,7 @@ impl Cache {
     /// # Errors
     /// When the unfinished file can't be created.
     pub fn writer(&self, key: ClipKey) -> io::Result<ClipWriter> {
+        self.sweep_leftovers();
         let (path, file) = self.create_part(&key)?;
         let mut out = BufWriter::new(file);
         // Flushed at once, so a crash leaves a header the next start recognises as ours.
@@ -726,14 +802,10 @@ impl Cache {
     /// the new clip's bytes are counted before the files are deleted and renamed, so a
     /// concurrent `contains` from the UI never waits on the disk.
     fn adopt(&self, part: &Path, key: &ClipKey, from: i64, to: i64) -> io::Result<Outcome> {
+        self.sweep_leftovers();
         let size = fs::metadata(part)?.len();
         let name = clip_name(key, from, to);
         let dest = self.inner.dir.join(&name);
-        if self.lock().clips.contains_key(&name) {
-            // The same span is already cached; the new copy adds nothing.
-            fs::remove_file(part)?;
-            return Ok(Outcome::Kept);
-        }
         // Something is at the final name that the cache does not know: not ours to replace.
         match fs::symlink_metadata(&dest) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -741,76 +813,137 @@ impl Cache {
                 log::warn!("cache: can't check {name}: {e}");
                 return Ok(Outcome::Refused);
             }
+            Ok(_) if self.lock().clips.contains_key(&name) => return self.already_cached(part),
             Ok(_) => {
                 log::warn!("cache: {name} is taken by a file the cache did not write");
                 return Ok(Outcome::Refused);
             }
         }
-        let Some(victims) = self.reserve(size) else {
-            log::debug!("cache: no room for {name} ({size} bytes)");
-            return Ok(Outcome::Refused);
+        let victims = match self.reserve(&name, size) {
+            Reserved::Duplicate => return self.already_cached(part),
+            Reserved::Taken | Reserved::NoRoom => {
+                log::debug!("cache: no room for {name} ({size} bytes)");
+                return Ok(Outcome::Refused);
+            }
+            Reserved::Victims(v) => v,
         };
         let failed = self.delete_victims(victims);
         if !failed.is_empty() {
-            self.unreserve(size, failed);
+            self.unreserve(&name, size, failed);
             return Ok(Outcome::Refused);
         }
-        if let Err(e) = fs::rename(part, &dest) {
-            self.unreserve(size, Vec::new());
-            return Err(e);
+        match self.place(part, &dest) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.unreserve(&name, size, Vec::new());
+                return Ok(Outcome::Refused);
+            }
+            Err(e) => {
+                self.unreserve(&name, size, Vec::new());
+                return Err(e);
+            }
         }
         let mut state = self.lock();
+        state.pending.remove(&name);
         let used = state.stamp();
-        state.clips.insert(
-            name.clone(),
-            Clip {
-                key: key.clone(),
-                from,
-                to,
-                size,
-                used,
-                pins: 0,
-            },
-        );
+        let clip = Clip {
+            key: key.clone(),
+            from,
+            to,
+            size,
+            used,
+            pins: 0,
+        };
+        // Nothing should be indexed under a pending name; if it is, keep the books right.
+        if let Some(old) = state.clips.insert(name.clone(), clip) {
+            state.total -= old.size;
+            if let Some(c) = state.clips.get_mut(&name) {
+                c.pins = old.pins;
+            }
+        }
         log::debug!("cache: kept {name} ({size} bytes)");
         Ok(Outcome::Kept)
     }
 
-    /// Books `size` bytes for a new clip. Picks the least recently used clips that are not in
-    /// use until it fits under the cap, takes them out of the index and returns them for
-    /// deletion. `None`, with nothing changed, when it is over the cap or the clips that may
-    /// go would not free enough.
-    fn reserve(&self, size: u64) -> Option<Vec<(String, Clip)>> {
+    /// The same span is already cached or on its way; the new copy adds nothing.
+    fn already_cached(&self, part: &Path) -> io::Result<Outcome> {
+        fs::remove_file(part)?;
+        Ok(Outcome::Kept)
+    }
+
+    /// Gives the finished `part` its final name without replacing anything: a hard link fails
+    /// when the name exists, where a rename would silently overwrite. Returns `false` when
+    /// the name was taken. Where hard links are not supported, falls back to checking and
+    /// renaming, which leaves a small gap.
+    fn place(&self, part: &Path, dest: &Path) -> io::Result<bool> {
+        match fs::hard_link(part, dest) {
+            Ok(()) => {
+                if let Err(e) = fs::remove_file(part) {
+                    // The clip is in place; the extra name goes at the next start.
+                    log::warn!("cache: can't remove the unfinished name: {e}");
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                log::warn!("cache: the final name was taken just now");
+                Ok(false)
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                if fs::symlink_metadata(dest).is_ok() {
+                    return Ok(false);
+                }
+                fs::rename(part, dest).map(|()| true)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Books `size` bytes and the final `name` for a new clip. Picks the least recently used
+    /// clips that are not in use until it fits under the cap, takes them out of the index and
+    /// returns them for deletion. Nothing changes unless it returns `Victims`.
+    fn reserve(&self, name: &str, size: u64) -> Reserved {
         if size > self.inner.cap {
-            return None;
+            return Reserved::NoRoom;
         }
         let mut state = self.lock();
+        if state.clips.contains_key(name) || state.pending.contains(name) {
+            return Reserved::Duplicate;
+        }
+        // Its file may still be waiting to be deleted as another clip's victim.
+        if state.deleting.contains(name) {
+            return Reserved::Taken;
+        }
         let need = (state.total + size).saturating_sub(self.inner.cap);
         let mut idle: Vec<_> = state.clips.iter().filter(|(_, c)| c.pins == 0).collect();
         idle.sort_by(|(an, a), (bn, b)| (a.used, an).cmp(&(b.used, bn)));
         let mut freed = 0;
         let mut names = Vec::new();
-        for (name, clip) in idle {
+        for (victim, clip) in idle {
             if freed >= need {
                 break;
             }
             freed += clip.size;
-            names.push(name.clone());
+            names.push(victim.clone());
         }
         if freed < need {
-            return None;
+            return Reserved::NoRoom;
         }
-        let victims = names
+        let victims: Vec<_> = names
             .into_iter()
             .filter_map(|n| state.forget(&n).map(|c| (n, c)))
             .collect();
+        state
+            .deleting
+            .extend(victims.iter().map(|(n, _)| n.clone()));
+        state.pending.insert(name.to_owned());
         state.total += size;
-        Some(victims)
+        Reserved::Victims(victims)
     }
 
     /// Deletes the victims' files. A file already gone, or no longer one of ours, is just
     /// dropped from the books. Returns the victims whose delete failed.
     fn delete_victims(&self, victims: Vec<(String, Clip)>) -> Vec<(String, Clip)> {
+        let names: Vec<_> = victims.iter().map(|(n, _)| n.clone()).collect();
         let mut failed = Vec::new();
         for (name, clip) in victims {
             match remove_own(&self.inner.dir, &name) {
@@ -823,12 +956,19 @@ impl Cache {
                 }
             }
         }
+        let mut state = self.lock();
+        for name in names {
+            state.deleting.remove(&name);
+        }
+        drop(state);
         failed
     }
 
-    /// Gives back a booking: the new clip's bytes, and clips that could not be deleted.
-    fn unreserve(&self, size: u64, failed: Vec<(String, Clip)>) {
+    /// Gives back a booking: the new clip's bytes and name, and clips that could not be
+    /// deleted.
+    fn unreserve(&self, name: &str, size: u64, failed: Vec<(String, Clip)>) {
         let mut state = self.lock();
+        state.pending.remove(name);
         state.total -= size;
         for (name, clip) in failed {
             state.total += clip.size;
@@ -854,15 +994,7 @@ impl Cache {
             Ok(r) => r,
             Err(e) => {
                 log::warn!("cache: can't open {name}: {e}");
-                let mut state = self.lock();
-                if let Some(clip) = state.clips.get_mut(&name) {
-                    clip.pins = clip.pins.saturating_sub(1);
-                    // Forget it only when it is really gone (not for a passing error) and
-                    // nobody else is reading it.
-                    if e.kind() == io::ErrorKind::NotFound && clip.pins == 0 {
-                        state.forget(&name);
-                    }
-                }
+                self.give_up_on(&name, &e);
                 return None;
             }
         };
@@ -876,6 +1008,31 @@ impl Cache {
             cache: self.clone(),
             name,
         })
+    }
+
+    /// After a failed open: forgets a clip whose file is gone or damaged (and removes the
+    /// damaged file when it is still recognisably ours), unless someone else is reading it.
+    /// A passing I/O error forgets nothing.
+    fn give_up_on(&self, name: &str, error: &io::Error) {
+        let gone = error.kind() == io::ErrorKind::NotFound;
+        let damaged = error.kind() == io::ErrorKind::InvalidData;
+        let mut state = self.lock();
+        let Some(clip) = state.clips.get_mut(name) else {
+            return;
+        };
+        clip.pins = clip.pins.saturating_sub(1);
+        if !(gone || damaged) || clip.pins > 0 {
+            return;
+        }
+        state.forget(name);
+        drop(state);
+        if damaged {
+            match remove_own(&self.inner.dir, name) {
+                Ok(Removed::Done) => log::debug!("cache: removed damaged {name}"),
+                Ok(_) => {}
+                Err(e) => log::warn!("cache: can't remove damaged {name}: {e}"),
+            }
+        }
     }
 
     /// Whether a clip covers the span `from..=to` (Unix seconds). Does not count as a use.
@@ -1258,6 +1415,8 @@ mod tests {
         assert_eq!(probe(&mut &b"NVRC"[..]).unwrap(), Probe::Truncated);
         assert_eq!(probe(&mut &b""[..]).unwrap(), Probe::Truncated);
         assert_eq!(probe(&mut &b"NVRX"[..]).unwrap(), Probe::NotOurs);
+        // Whole magic, then whatever: still the start of one of ours.
+        assert_eq!(probe(&mut &b"NVRCLIP\0\x07"[..]).unwrap(), Probe::Truncated);
         let whole = encode(&key("c", StreamKind::Main), &[]);
         assert_eq!(
             probe(&mut &whole[..whole.len() - 1]).unwrap(),
@@ -1383,9 +1542,19 @@ mod tests {
     fn the_same_span_added_twice_is_kept_once() {
         let dir = Scratch::new("twice");
         let cache = Cache::open(&dir.0, 10_000).unwrap();
-        put(&cache, &hd(CAM), 36_000, 36_010, 10);
+        // Two fills of one event running at once, finishing one after the other.
+        let k = hd(CAM);
+        let (mut a, mut b) = (
+            cache.writer(k.clone()).unwrap(),
+            cache.writer(k.clone()).unwrap(),
+        );
+        for w in [&mut a, &mut b] {
+            w.video(Codec::H264, true, 36_000_000, &[7; 10]).unwrap();
+            w.video(Codec::H264, false, 36_010_000, &[7; 10]).unwrap();
+        }
+        assert_eq!(a.finish().unwrap(), Outcome::Kept);
         let total = cache.total_bytes();
-        assert_eq!(put(&cache, &hd(CAM), 36_000, 36_010, 10), Outcome::Kept);
+        assert_eq!(b.finish().unwrap(), Outcome::Kept);
         assert_eq!(cache.total_bytes(), total);
         assert_eq!(dir.names().len(), 1, "no leftover part");
     }
@@ -1765,6 +1934,79 @@ mod tests {
         // The counts stay sound: dropping a pin never goes below zero.
         assert!(cache.open_clip(&cam(1), 36_000, 36_010).is_none());
         assert!(!cache.contains(&cam(1), 36_000, 36_010));
+    }
+
+    #[test]
+    fn a_damaged_clip_is_forgotten_and_removed_when_it_is_ours() {
+        let (dir, cache) = full_of_two("damaged");
+        let file = |n: u32| dir.0.join(clip_name(&cam(n), 36_000, 36_010));
+        // Another version of the format: still recognisably ours.
+        let mut bytes = fs::read(file(1)).unwrap();
+        bytes[8..10].copy_from_slice(&9u16.to_le_bytes());
+        fs::write(file(1), bytes).unwrap();
+        assert!(cache.open_clip(&cam(1), 36_000, 36_010).is_none());
+        assert!(!cache.contains(&cam(1), 36_000, 36_010));
+        assert!(!file(1).exists());
+        // With the magic gone it is no longer provably ours: forgotten, but left alone.
+        fs::write(file(2), vec![0u8; 400]).unwrap();
+        assert!(cache.open_clip(&cam(2), 36_000, 36_010).is_none());
+        assert!(!cache.contains(&cam(2), 36_000, 36_010));
+        assert!(file(2).exists());
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_mistaken_for_a_stranger() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, cache) = full_of_two("unreadable");
+        let file = |n: u32| dir.0.join(clip_name(&cam(n), 36_000, 36_010));
+        for n in [1, 2] {
+            fs::set_permissions(file(n), fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if File::open(file(1)).is_ok() {
+            return; // running as root: permissions do not apply
+        }
+        assert!(classify(&dir.0, &file(1).file_name().unwrap().to_string_lossy()).is_err());
+        let total = cache.total_bytes();
+        // Neither can be deleted for the room, so the new clip is refused and they stay booked.
+        assert_eq!(put(&cache, &cam(3), 36_000, 36_010, 100), Outcome::Refused);
+        assert_eq!(held(&cache), [1, 2]);
+        assert_eq!(cache.total_bytes(), total);
+        for n in [1, 2] {
+            fs::set_permissions(file(n), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_part_too_fresh_at_open_is_removed_later_once_it_is_stale() {
+        let dir = Scratch::new("sweep");
+        let k = hd(CAM);
+        let part = dir
+            .0
+            .join(format!("{}-hd-1-0{PART_EXT}", camera_hash(&k.camera)));
+        fs::write(&part, encode(&k, &[video(0, true, b"x")])).unwrap();
+        let cache = Cache::open(&dir.0, 10_000).unwrap();
+        assert!(part.exists(), "fresh at open: possibly another process's");
+        // Not looked at again within the minute, even when stale.
+        age(&part);
+        put(&cache, &cam(1), 36_000, 36_010, 10);
+        assert!(part.exists());
+        // A minute on: still fresh is kept, stale goes.
+        cache.lock().swept = None;
+        touch(&part, SystemTime::now()).unwrap();
+        put(&cache, &cam(2), 36_000, 36_010, 10);
+        assert!(part.exists());
+        age(&part);
+        cache.lock().swept = None;
+        put(&cache, &cam(3), 36_000, 36_010, 10);
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn a_modified_time_in_the_future_is_stale() {
+        assert!(is_stale(SystemTime::now() + Duration::from_secs(3_600)));
+        assert!(!is_stale(SystemTime::now()));
     }
 
     #[test]
