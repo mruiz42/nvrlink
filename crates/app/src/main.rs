@@ -4,6 +4,7 @@ mod alerts;
 mod app;
 mod audio;
 mod cache;
+mod changelog;
 mod clips;
 mod clock;
 mod creds;
@@ -72,7 +73,8 @@ OPTIONS:
     --test-drag <FROM>TO>    Developer aid: script a mouse drag 2.5 s after start
                              (FROM/TO: slot:N, cam:N, bell:N or sidebar; FROM alone hovers)
     --open-settings <SECTION> Developer aid: start on the Settings page
-                             (account, video, display, alerts or about)
+                             (account, video, display, alerts, labels, whats-new
+                             or about)
     --open-panel <TAB>       Developer aid: open the right panel on this tab
                              (alerts or tune)
     --test-minimize <A:B>    Developer aid: minimize the window A seconds after start and
