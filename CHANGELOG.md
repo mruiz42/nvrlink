@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.1 (unreleased)
+## 0.6.1 (2026-12-11)
 
 ### What's new
 - **⚙ Settings → What's new** lists what changed in each version, newest first. The
