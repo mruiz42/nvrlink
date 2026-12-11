@@ -75,6 +75,8 @@ pub struct Context<'a> {
     pub models: ModelsView,
     /// What each camera last reported about PTZ and talk, by camera key.
     pub detected: &'a std::collections::HashMap<String, Detected>,
+    /// The cameras "Always watch" looks at, with what each costs in cores (0.05 = 5 %).
+    pub watched: Vec<(String, f32)>,
 }
 
 /// What a camera last said it can do (None: not asked yet).
@@ -972,6 +974,92 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
             ui,
             "Low reports only clear, well-lit objects. High also reports small, far or dim \
              ones, and more false alarms. A camera can have its own under Alerts.",
+        );
+    });
+
+    group(ui, |ui| {
+        ui.label(RichText::new("Always watch").size(14.0));
+        if cx.watched.is_empty() {
+            help(
+                ui,
+                "No camera is watched. Turn it on per camera in the Tune AI tab of the \
+                 right panel, for cameras whose own motion detection misses things.",
+            );
+        } else {
+            let total: f32 = cx.watched.iter().map(|(_, c)| c).sum();
+            ui.label(format!(
+                "{} camera{}, {} of one core",
+                cx.watched.len(),
+                if cx.watched.len() == 1 { "" } else { "s" },
+                crate::tune_ui::percent_of_core(total)
+            ));
+            for (name, cpu) in &cx.watched {
+                help(
+                    ui,
+                    &format!("{name}: {}", crate::tune_ui::percent_of_core(*cpu)),
+                );
+            }
+            help(
+                ui,
+                "Watching a camera that isn't on screen opens one more sub-stream on its \
+                 recorder. A camera already shown costs only the comparison.",
+            );
+        }
+    });
+
+    group(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("CPU threads for the detector");
+            let auto = detect::auto_threads();
+            let text = match l.threads {
+                0 => format!("Auto ({auto})"),
+                n => n.to_string(),
+            };
+            egui::ComboBox::from_id_salt("detector-threads")
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut l.threads, 0, format!("Auto ({auto})"));
+                    for n in 1..=crate::settings::MAX_THREADS {
+                        ui.selectable_value(&mut l.threads, n, n.to_string());
+                    }
+                });
+        });
+        help(
+            ui,
+            "More threads make each check faster and use more of the processor while it \
+             runs. Auto uses half the cores, at most 4. The speed shows as ms per frame \
+             next to the model above.",
+        );
+    });
+
+    group(ui, |ui| {
+        toggle(
+            ui,
+            &mut l.pre_event,
+            "Look at the moments before an alert",
+            "Keeps the last second or so of each camera that uses nvrlink's labels, so a \
+             check can see what came into view before the alert. Uses a little memory.",
+        );
+        toggle(
+            ui,
+            &mut l.hd_crops,
+            "Look closer at small moving objects",
+            "Also checks crops of small moving areas at the video's own resolution, which \
+             finds far-away people and cars. A bit more work per check.",
+        );
+        toggle(
+            ui,
+            &mut l.log_checks,
+            "Write every check to the log file",
+            "One line per check and one per picture with boxes, so a verdict can be explained \
+             afterwards. Starts with \"check cam=\".",
+        );
+        toggle(
+            ui,
+            &mut l.show_boxes,
+            "Show detection boxes on tiles",
+            "Draws what the last check saw on the camera's tile for ten seconds: solid \
+             boxes for what counted, grey dashed ones for what didn't, with the reason.",
         );
     });
 

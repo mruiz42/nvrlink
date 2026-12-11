@@ -73,19 +73,37 @@ pub fn file_name(camera: &str, local_secs: i64) -> String {
 
 /// Write `frame` to `path` as a PNG, creating the folder if needed.
 pub fn save(frame: &Frame, path: &Path) -> Result<()> {
+    save_rgb(&to_rgb(frame), frame.width, frame.height, path)
+}
+
+/// Write `width` x `height` RGB bytes to `path` as a PNG, creating the folder if needed.
+///
+/// # Errors
+/// When `rgb` isn't `width * height * 3` bytes, or the folder or file can't be written.
+pub fn save_rgb(rgb: &[u8], width: u32, height: u32, path: &Path) -> Result<()> {
+    anyhow::ensure!(
+        rgb.len() as u64 == u64::from(width) * u64::from(height) * 3,
+        "the picture's size doesn't match its pixels"
+    );
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let file =
         std::fs::File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), frame.width, frame.height);
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), width, height);
     enc.set_color(png::ColorType::Rgb);
     enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header().context("writing the PNG")?;
-    w.write_image_data(&to_rgb(frame))
-        .context("writing the PNG")?;
+    w.write_image_data(rgb).context("writing the PNG")?;
     w.finish().context("writing the PNG")?;
     Ok(())
+}
+
+/// The name of a saved detection picture: a snapshot's name with " detection" before ".png".
+pub fn detection_file_name(camera: &str, local_secs: i64) -> String {
+    let name = file_name(camera, local_secs);
+    let stem = name.strip_suffix(".png").unwrap_or(&name);
+    format!("{stem} detection.png")
 }
 
 /// A path in `dir` for `name` that doesn't exist yet ("… (2).png" when it does).
@@ -128,6 +146,35 @@ pub fn reveal(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn save_rgb_round_trips_through_the_png_decoder() {
+        let dir = std::env::temp_dir().join(format!("nvrlink-save-rgb-{}", std::process::id()));
+        let path = dir.join("sub").join("pic.png");
+        let rgb: Vec<u8> = (0..4 * 2 * 3).map(|i| i as u8 * 9).collect();
+        super::save_rgb(&rgb, 4, 2, &path).unwrap();
+        let mut reader =
+            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
+                .read_info()
+                .unwrap();
+        let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (4, 2));
+        assert_eq!(buf[..rgb.len()], rgb[..]);
+        assert!(
+            super::save_rgb(&rgb[..5], 4, 2, &path).is_err(),
+            "wrong size"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_detection_picture_is_named_like_a_snapshot_plus_detection() {
+        assert_eq!(
+            super::detection_file_name("Front Door", 0),
+            super::file_name("Front Door", 0).replace(".png", " detection.png")
+        );
+    }
+
     use super::*;
     use video::ColorSpace;
 

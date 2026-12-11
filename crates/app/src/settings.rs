@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 
+use detect::{CheckConfig, Preset};
 use serde::{Deserialize, Serialize};
 
 use crate::layout::ChannelKey;
@@ -120,6 +121,116 @@ pub struct Labels {
     pub sources: HashMap<ChannelKey, LabelSource>,
     /// Cameras with their own sensitivity (missing = the shared one).
     pub camera_sensitivity: HashMap<ChannelKey, Sensitivity>,
+    /// Draw what the last check found on the camera's tile (kept boxes and rejected ones).
+    pub show_boxes: bool,
+    /// Write every check to the log file (`nvrlink::checks`).
+    pub log_checks: bool,
+    /// Keep the last few frames of cameras using nvrlink's labels, so a check can look at
+    /// the moments before the alert.
+    pub pre_event: bool,
+    /// CPU threads for the detector; 0 = Auto (half the cores, 1 to 4).
+    pub threads: u8,
+    /// Let a check also look at crops of small moving regions at the frame's own resolution.
+    pub hd_crops: bool,
+    /// Cameras with hand-set limits (missing = the camera's preset).
+    pub custom: HashMap<ChannelKey, Tuning>,
+    /// Cameras always watched, not only on a motion alert (only `true` is stored).
+    pub watch: HashMap<ChannelKey, bool>,
+    /// Which stream a camera's checks read when nothing is on screen (missing = Sub).
+    pub check_stream: HashMap<ChannelKey, CheckStream>,
+}
+
+/// Most detector threads the setting offers (tract stops gaining well before this).
+pub const MAX_THREADS: u8 = 8;
+
+/// Which stream a check reads from a camera that isn't being shown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CheckStream {
+    #[default]
+    Sub,
+    Main,
+}
+
+/// How a class of object is judged, as the Tune AI tab edits it.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClassTuning {
+    /// Least detection score.
+    pub score: f32,
+    /// Least box height, in percent of the picture height.
+    pub min_size_pct: f32,
+}
+
+/// A camera's hand-set limits.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tuning {
+    pub person: ClassTuning,
+    pub vehicle: ClassTuning,
+    pub animal: ClassTuning,
+    /// How far an object must move to count as moving, in box heights.
+    pub movement: f32,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self::from_preset(Sensitivity::default())
+    }
+}
+
+/// The range each Tune AI slider allows.
+pub const SCORE_RANGE: std::ops::RangeInclusive<f32> = 0.30..=0.95;
+pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=50.0;
+pub const MOVEMENT_RANGE: std::ops::RangeInclusive<f32> = 0.05..=2.0;
+
+impl Tuning {
+    /// The limits `preset` stands for, so Custom starts out equal to it.
+    pub fn from_preset(p: Sensitivity) -> Self {
+        let cfg = CheckConfig::preset(match p {
+            Sensitivity::Low => Preset::Low,
+            Sensitivity::Normal => Preset::Normal,
+            Sensitivity::High => Preset::High,
+        });
+        let class = |label: detect::Label| {
+            let r = cfg.rules[label as usize];
+            ClassTuning {
+                score: r.score,
+                min_size_pct: r.min_size * 100.0,
+            }
+        };
+        Self {
+            person: class(detect::Label::Person),
+            vehicle: class(detect::Label::Vehicle),
+            animal: class(detect::Label::Animal),
+            movement: match cfg.movement {
+                detect::Movement::Track(t) => t.min_shift,
+                // Not the preset's way of judging movement: the box-height shift Normal uses.
+                detect::Movement::Luma { .. } => 0.3,
+            },
+        }
+    }
+
+    /// Every value inside its slider's range. A value that isn't a number (a hand-edited
+    /// file) falls back to `preset`'s.
+    pub fn clamped(self, preset: Sensitivity) -> Self {
+        let base = Self::from_preset(preset);
+        let fix = |v: f32, fallback: f32, range: &std::ops::RangeInclusive<f32>| {
+            if v.is_finite() {
+                v.clamp(*range.start(), *range.end())
+            } else {
+                fallback
+            }
+        };
+        let class = |c: ClassTuning, b: ClassTuning| ClassTuning {
+            score: fix(c.score, b.score, &SCORE_RANGE),
+            min_size_pct: fix(c.min_size_pct, b.min_size_pct, &SIZE_RANGE),
+        };
+        Self {
+            person: class(self.person, base.person),
+            vehicle: class(self.vehicle, base.vehicle),
+            animal: class(self.animal, base.animal),
+            movement: fix(self.movement, base.movement, &MOVEMENT_RANGE),
+        }
+    }
 }
 
 impl Default for Labels {
@@ -130,6 +241,14 @@ impl Default for Labels {
             sensitivity: Sensitivity::Normal,
             sources: HashMap::new(),
             camera_sensitivity: HashMap::new(),
+            show_boxes: false,
+            log_checks: true,
+            pre_event: true,
+            threads: 0,
+            hd_crops: true,
+            custom: HashMap::new(),
+            watch: HashMap::new(),
+            check_stream: HashMap::new(),
         }
     }
 }
@@ -163,6 +282,57 @@ impl Labels {
             Some(s) => self.camera_sensitivity.insert(key.to_owned(), s),
             None => self.camera_sensitivity.remove(key),
         };
+    }
+
+    /// Threads the detector uses: the setting, or what Auto means on this computer.
+    pub fn detector_threads(&self) -> usize {
+        match self.threads {
+            0 => detect::auto_threads(),
+            n => usize::from(n.min(MAX_THREADS)),
+        }
+    }
+
+    /// The camera's hand-set limits, kept inside the sliders' ranges; `None` when it
+    /// follows its preset.
+    pub fn tuning_for(&self, key: &str) -> Option<Tuning> {
+        self.custom
+            .get(key)
+            .map(|t| t.clamped(self.sensitivity_for(key)))
+    }
+
+    /// Give the camera hand-set limits, or (`None`) make it follow its preset again.
+    pub fn set_custom(&mut self, key: &str, t: Option<Tuning>) {
+        match t {
+            Some(t) => self.custom.insert(key.to_owned(), t),
+            None => self.custom.remove(key),
+        };
+    }
+
+    /// Whether the camera is watched all the time.
+    pub fn watching(&self, key: &str) -> bool {
+        self.watch.get(key).copied().unwrap_or(false)
+    }
+
+    pub fn set_watch(&mut self, key: &str, on: bool) {
+        if on {
+            self.watch.insert(key.to_owned(), true);
+        } else {
+            self.watch.remove(key);
+        }
+    }
+
+    /// The stream the camera's checks read when it isn't on screen.
+    pub fn check_stream_for(&self, key: &str) -> CheckStream {
+        self.check_stream.get(key).copied().unwrap_or_default()
+    }
+
+    /// Choose the stream; the default (Sub) removes the entry.
+    pub fn set_check_stream(&mut self, key: &str, s: CheckStream) {
+        if s == CheckStream::default() {
+            self.check_stream.remove(key);
+        } else {
+            self.check_stream.insert(key.to_owned(), s);
+        }
     }
 
     /// The mode for an event on `key`, given the channel's built-in AI and whether the
@@ -582,5 +752,75 @@ mod tests {
         // Settings saved before `controls` existed (0.5.x, early 0.6.0 builds) have none.
         let old: Settings = serde_json::from_str(r#"{"labels": {"enabled": true}}"#).unwrap();
         assert_eq!(old.controls, Controls::default());
+    }
+
+    #[test]
+    fn settings_of_0_6_0_load_with_the_new_label_defaults() {
+        // Only the `labels` fields 0.6.0 wrote.
+        let old: Settings = serde_json::from_str(
+            r#"{"labels": {"enabled": true, "model": "accurate", "sensitivity": "High",
+                "sources": {"a/ch0": "Nvrlink"}, "camera_sensitivity": {"a/ch1": "Low"}}}"#,
+        )
+        .unwrap();
+        let l = &old.labels;
+        assert!(l.enabled && l.sensitivity == Sensitivity::High);
+        assert_eq!(l.source_for("a/ch0"), LabelSource::Nvrlink);
+        assert!(!l.show_boxes && l.log_checks && l.pre_event && l.hd_crops);
+        assert!(l.custom.is_empty() && l.watch.is_empty() && l.check_stream.is_empty());
+    }
+
+    #[test]
+    fn tuning_watch_and_check_stream_round_trip() {
+        let mut s = Settings::default();
+        let mut t = Tuning::from_preset(Sensitivity::Low);
+        t.person.score = 0.8;
+        s.labels.set_custom("a/ch0", Some(t));
+        s.labels.set_watch("a/ch0", true);
+        s.labels.set_check_stream("a/ch0", CheckStream::Main);
+        let text = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.labels.tuning_for("a/ch0").unwrap().person.score, 0.8);
+        assert!(back.labels.watching("a/ch0") && !back.labels.watching("a/ch1"));
+        assert_eq!(back.labels.check_stream_for("a/ch0"), CheckStream::Main);
+        // Defaults leave no entry behind.
+        s.labels.set_custom("a/ch0", None);
+        s.labels.set_watch("a/ch0", false);
+        s.labels.set_check_stream("a/ch0", CheckStream::Sub);
+        assert_eq!(s.labels, Labels::default());
+    }
+
+    #[test]
+    fn tuning_is_clamped_and_a_nan_falls_back_to_the_preset() {
+        let preset = Tuning::from_preset(Sensitivity::Normal);
+        let mut t = preset;
+        t.person.score = 7.0;
+        t.vehicle.score = -1.0;
+        t.animal.min_size_pct = 1000.0;
+        t.person.min_size_pct = 0.0;
+        t.movement = 99.0;
+        let c = t.clamped(Sensitivity::Normal);
+        assert_eq!((c.person.score, c.vehicle.score), (0.95, 0.30));
+        assert_eq!((c.animal.min_size_pct, c.person.min_size_pct), (50.0, 0.5));
+        assert_eq!(c.movement, 2.0);
+        t.person.score = f32::NAN;
+        t.movement = f32::INFINITY;
+        t.vehicle.min_size_pct = f32::NAN;
+        let c = t.clamped(Sensitivity::Normal);
+        assert_eq!(c.person.score, preset.person.score);
+        assert_eq!(c.vehicle.min_size_pct, preset.vehicle.min_size_pct);
+        assert_eq!(c.movement, preset.movement);
+        // A value in range is left alone.
+        assert_eq!(preset.clamped(Sensitivity::Normal), preset);
+    }
+
+    #[test]
+    fn detector_threads_follow_the_setting_and_auto_stays_small() {
+        let mut l = Labels::default();
+        assert!((1..=4).contains(&l.detector_threads()), "Auto");
+        l.threads = 3;
+        assert_eq!(l.detector_threads(), 3);
+        l.threads = 200; // a hand-edited file
+        assert_eq!(l.detector_threads(), usize::from(MAX_THREADS));
     }
 }

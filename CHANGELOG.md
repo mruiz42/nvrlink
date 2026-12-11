@@ -22,6 +22,30 @@
   Automatic uses nvrlink for cameras that report no AI (msg 199 `aitype`).
 - Repeated motion is re-checked every 10 s, at most 6 times per event.
 
+### AI labels you can trust
+- **See why.** Turn on ⚙ Settings → AI labels → *Show detection boxes on tiles*: a tile
+  draws the last check for ten seconds, solid boxes for what counted and grey dashed ones
+  for what didn't, with the reason. Alerts nvrlink labelled show a picture of what it saw;
+  click it to enlarge, list the boxes and **Save PNG**. Every check is also written to the
+  log file (`check cam=…`, one line per picture with its boxes); switchable.
+- **Tune AI** tab next to Alerts: per camera Low / Normal / High or **Custom** (score,
+  smallest size and movement needed, per person / vehicle / animal), the labels that count,
+  the stream checks use off screen, and **Test now**, which checks the camera on the spot.
+- **Fewer false alerts, fewer misses.** Objects are followed from frame to frame, so a
+  parked car whose brightness changes (infrared switching, auto-exposure) no longer counts
+  as moving. People, vehicles and animals have their own score and size limits. Checks see
+  the last second before the alert and look closer at small moving areas at the video's own
+  resolution (far-away people). On the offline evaluation scenes (synthetic, Standard
+  model) 0.6.0's rules scored 3 correct, 3 false and 3 missed (precision 50 %, recall 50 %);
+  now 5 correct, 0 false and 1 missed (precision 100 %, recall 83 %).
+- **Always watch** (per camera, Tune AI): for cameras whose own motion trigger misses,
+  nvrlink watches the picture for movement itself, 5 times a second, and starts a check;
+  it never raises a plain motion alert. At most 4 cameras per device; the cost is shown.
+- **CPU threads for the detector** (⚙ Settings → AI labels): Auto uses half the cores, at
+  most 4; a check takes less than half the time on 4 threads.
+- Checks capture a frame every half second (up to 5, plus up to 3 from before the
+  alert) instead of 3 one second apart.
+
 ### Pan/tilt and talk
 - On NVR channels, the pan/tilt pad and the talk button appear only when the recorder
   lists them for that channel. Recorders list PTZ once for the whole device and answer

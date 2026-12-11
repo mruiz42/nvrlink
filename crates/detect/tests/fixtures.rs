@@ -422,3 +422,89 @@ fn large_main_stream_frames_map_boxes_back_to_frame_pixels() {
         }
     });
 }
+
+#[test]
+fn a_crop_finds_a_distant_person_the_whole_frame_pass_loses() {
+    // The car park pasted at native scale into the middle of a 2560x1440 grey canvas (the
+    // person is then about 80 px tall, as in a wide main-stream view). One 640 pass sees the
+    // frame at a quarter of that size; a 320 px crop at the person's place sees it at 2x.
+    let tile = Fixture::load("carpark.png");
+    let (cw, ch) = (2560usize, 1440usize);
+    let (ox, oy) = (1000usize, 500usize);
+    let mut rgb = vec![114u8; cw * ch * 3];
+    for y in 0..tile.height as usize {
+        let src = y * tile.width as usize * 3;
+        let dst = ((oy + y) * cw + ox) * 3;
+        rgb[dst..dst + tile.width as usize * 3]
+            .copy_from_slice(&tile.rgb[src..src + tile.width as usize * 3]);
+    }
+    let canvas = Fixture {
+        width: cw as u32,
+        height: ch as u32,
+        rgb,
+    };
+    // The person stood at x 230..256, y 35..115 of the tile; crop 320x320 around it.
+    let (px, py) = (ox + 243, oy + 75);
+    let region = [
+        (px - 160) as u32,
+        (py - 160) as u32,
+        (px + 160) as u32,
+        (py + 160) as u32,
+    ];
+    for_each_model(|name, d| {
+        let found = detect::detect_region(d, &canvas.image(), region).unwrap();
+        expect(name, "canvas crop", &found, Label::Person, 0.50);
+        let p = found.iter().find(|d| d.label == Label::Person).unwrap();
+        let (cx, cy) = ((p.bbox[0] + p.bbox[2]) / 2.0, (p.bbox[1] + p.bbox[3]) / 2.0);
+        assert!(
+            (px as f32 - 40.0..px as f32 + 40.0).contains(&cx)
+                && (py as f32 - 40.0..py as f32 + 40.0).contains(&cy),
+            "{name}: person centre ({cx}, {cy}), wanted near ({px}, {py})"
+        );
+    });
+}
+
+/// Mean milliseconds per `detect` over 5 runs after one warm-up, run with `n` threads.
+fn ms_per_frame(d: &Detector, fx: &Fixture, n: usize) -> f64 {
+    detect::with_threads(n, || {
+        d.detect(&fx.image()).expect("warm-up");
+        let began = std::time::Instant::now();
+        for _ in 0..5 {
+            d.detect(&fx.image()).expect("detect");
+        }
+        began.elapsed().as_secs_f64() * 1000.0 / 5.0
+    })
+}
+
+#[test]
+fn threads_change_the_speed_not_the_detections() {
+    let fx = Fixture::load("carpark.png");
+    for_each_model(|name, d| {
+        let one = detect::with_threads(1, || d.detect(&fx.image()).unwrap());
+        let four = detect::with_threads(4, || d.detect(&fx.image()).unwrap());
+        assert_eq!(
+            one.len(),
+            four.len(),
+            "{name}: [{}] vs [{}]",
+            summary(&one),
+            summary(&four)
+        );
+        for (a, b) in one.iter().zip(&four) {
+            assert_eq!((a.label, a.class), (b.label, b.class), "{name}");
+            assert!(
+                (a.score - b.score).abs() < 1e-3,
+                "{name}: {} vs {}",
+                a.score,
+                b.score
+            );
+        }
+        // Timings only mean something in a release build (debug tract is 10x slower).
+        if !cfg!(debug_assertions) {
+            eprintln!(
+                "{name}: {:.0} ms/frame on 1 thread, {:.0} ms on 4",
+                ms_per_frame(d, &fx, 1),
+                ms_per_frame(d, &fx, 4)
+            );
+        }
+    });
+}

@@ -2,7 +2,7 @@
 //! port-9000 protocol) feeding access units to a decode thread, which publishes the
 //! latest decoded frame for its tile.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -43,6 +43,8 @@ pub struct TileStatus {
     pub backend: Option<&'static str>,
     pub res: Option<(u32, u32)>,
     pub fps: f32,
+    /// Seconds spent decoding per second (0.1 = a tenth of one core), updated with `fps`.
+    pub decode_load: f32,
     /// Playback: device-local time (seconds, see `clock`) of the newest frame.
     pub pos: Option<i64>,
     /// What the device agreed to at login.
@@ -105,6 +107,63 @@ pub struct Tile {
     tap_wanted: AtomicUsize,
     /// Frames stored into `tap` so far (numbers them).
     tap_seq: AtomicU64,
+    /// The last few frames, half a second apart, kept for the AI labels' "before the
+    /// event" pictures. Filled only while `preroll_on`.
+    preroll: Mutex<PreRoll>,
+    preroll_on: AtomicBool,
+}
+
+/// Frames kept in a tile's pre-event ring.
+pub const PREROLL_FRAMES: usize = 3;
+/// Least time between two kept pre-event frames.
+pub const PREROLL_STEP: Duration = Duration::from_millis(500);
+/// Most bytes a tile's pre-event ring holds (a 4K frame alone is 12 MB, so 4K cameras keep
+/// one).
+pub const PREROLL_BYTES: usize = 24_000_000;
+
+/// Bytes of a decoded frame's pixel data.
+pub fn frame_bytes(f: &Frame) -> usize {
+    f.y.len() + f.uv.len()
+}
+
+/// The newest few frames at least [`PREROLL_STEP`] apart, within [`PREROLL_FRAMES`] and
+/// [`PREROLL_BYTES`]. Pure (the clock is passed in) so it is unit tested. The newest frame
+/// is always kept, even if alone it is over the byte cap.
+#[derive(Default)]
+pub struct PreRoll {
+    frames: VecDeque<(Instant, Arc<Frame>)>,
+    bytes: usize,
+}
+
+impl PreRoll {
+    /// Offers a decoded frame seen at `now`; kept if the last kept one is old enough.
+    pub fn offer(&mut self, now: Instant, frame: &Arc<Frame>) {
+        if let Some((last, _)) = self.frames.back()
+            && now.saturating_duration_since(*last) < PREROLL_STEP
+        {
+            return;
+        }
+        self.bytes += frame_bytes(frame);
+        self.frames.push_back((now, frame.clone()));
+        while self.frames.len() > PREROLL_FRAMES
+            || (self.bytes > PREROLL_BYTES && self.frames.len() > 1)
+        {
+            if let Some((_, old)) = self.frames.pop_front() {
+                self.bytes -= frame_bytes(&old);
+            }
+        }
+    }
+
+    /// The kept frames, oldest first.
+    pub fn frames(&self) -> Vec<(Instant, Arc<Frame>)> {
+        self.frames.iter().cloned().collect()
+    }
+
+    /// Drops everything (the ring was turned off).
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.bytes = 0;
+    }
 }
 
 impl Tile {
@@ -127,6 +186,8 @@ impl Tile {
             tap: Mutex::new(None),
             tap_wanted: AtomicUsize::new(0),
             tap_seq: AtomicU64::new(0),
+            preroll: Mutex::new(PreRoll::default()),
+            preroll_on: AtomicBool::new(false),
         })
     }
     /// Make this camera heard (`Some`) or not.
@@ -197,6 +258,11 @@ impl Tile {
     pub fn decoder_done(&self) -> bool {
         self.decoders.load(Ordering::Acquire) == 0
     }
+    /// Pretends `n` decode threads run, for tests of what waits on [`Tile::decoder_done`].
+    #[cfg(test)]
+    pub fn set_decoders_for_test(&self, n: usize) {
+        self.decoders.store(n, Ordering::Release);
+    }
     /// Starts handing out this tile's decoded frames to a capture (the AI labels, #11). The
     /// frame is the decoder's own `Arc`, so nothing is copied; while no tap exists the decoder
     /// does no extra work. Dropping the [`Tap`] ends it.
@@ -217,6 +283,27 @@ impl Tile {
         if self.tap_wanted.load(Ordering::Acquire) > 0 {
             let seq = self.tap_seq.fetch_add(1, Ordering::AcqRel) + 1;
             *slot = Some((seq, frame.clone()));
+        }
+    }
+    /// Turns the pre-event ring on or off; turning it off frees its frames. Cheap when
+    /// unchanged, so it can be called every UI frame.
+    pub fn set_preroll(&self, on: bool) {
+        if self.preroll_on.swap(on, Ordering::AcqRel) && !on {
+            lock(&self.preroll).clear();
+        }
+    }
+    /// The kept pre-event frames with the time each was decoded, oldest first.
+    pub fn preroll(&self) -> Vec<(Instant, Arc<Frame>)> {
+        lock(&self.preroll).frames()
+    }
+    /// The decoder's side of [`Tile::set_preroll`]. The flag is re-read under the ring's
+    /// lock, which `set_preroll(false)` also takes to clear, so no frame lands after a clear.
+    fn offer_preroll(&self, frame: &Arc<Frame>) {
+        if self.preroll_on.load(Ordering::Acquire) {
+            let mut ring = lock(&self.preroll);
+            if self.preroll_on.load(Ordering::Acquire) {
+                ring.offer(Instant::now(), frame);
+            }
         }
     }
     /// The newest frame not yet handed to the renderer, if any.
@@ -740,6 +827,7 @@ fn decode_loop(
     let mut seen_key = false;
     let mut errors = 0u32;
     let (mut fps_frames, mut fps_t0) = (0u32, Instant::now());
+    let mut decode_busy = Duration::ZERO;
     // Playback position of frames not shown yet, by timestamp (see `Au::pos`).
     let mut positions: HashMap<i64, i64> = HashMap::new();
     // Fell behind the clock: drop frames until a key frame near it (the reader starts
@@ -798,7 +886,10 @@ fn decode_loop(
         }
         let d = dec.as_mut().unwrap();
         lock(&tile.status).codec = Some(d.codec().name());
-        match d.decode(&au.data, au.pts_us) {
+        let decode_began = Instant::now();
+        let decoded = d.decode(&au.data, au.pts_us);
+        decode_busy += decode_began.elapsed();
+        match decoded {
             Ok(frames) => {
                 errors = 0;
                 for f in frames {
@@ -807,6 +898,8 @@ fn decode_loop(
                     let mut s = lock(&tile.status);
                     if el >= Duration::from_secs(1) {
                         s.fps = fps_frames as f32 / el.as_secs_f32();
+                        s.decode_load = decode_busy.as_secs_f32() / el.as_secs_f32();
+                        decode_busy = Duration::ZERO;
                         log::debug!("tile {} {}: {:.1} fps", tile.id, tile.name, s.fps);
                         (fps_frames, fps_t0) = (0, Instant::now());
                     }
@@ -849,6 +942,7 @@ fn decode_loop(
                     }
                     let f = Arc::new(f);
                     tile.offer_tap(&f);
+                    tile.offer_preroll(&f);
                     *lock(&tile.latest) = Some(f);
                     repaint();
                 }
@@ -1867,6 +1961,69 @@ mod tests {
         drop(second);
         tile.offer_tap(&f);
         assert!(lock(&tile.tap).is_none(), "nothing stored with no tap");
+    }
+
+    fn sized(w: u32, h: u32) -> Arc<Frame> {
+        Arc::new(Frame {
+            width: w,
+            height: h,
+            y: vec![0; (w * h) as usize],
+            uv: vec![128; (w * h / 2) as usize],
+            color: video::ColorSpace::Bt709,
+            full_range: false,
+            pts_us: None,
+            hw: false,
+        })
+    }
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn preroll_keeps_frames_half_a_second_apart_and_three_at_most() {
+        let t0 = Instant::now();
+        let mut ring = PreRoll::default();
+        let frames: Vec<_> = (0..12).map(|_| sized(4, 4)).collect();
+        // 200 ms apart: those at 0, 600, 1200 and 1800 ms are kept, the first then dropped.
+        for (i, f) in frames.iter().enumerate() {
+            ring.offer(t0 + ms(i as u64 * 200), f);
+        }
+        let kept = ring.frames();
+        assert_eq!(kept.len(), PREROLL_FRAMES);
+        let times: Vec<_> = kept.iter().map(|(t, _)| (*t - t0).as_millis()).collect();
+        assert_eq!(times, [600, 1200, 1800], "oldest dropped, spacing >= 0.5 s");
+        assert!(Arc::ptr_eq(&kept[2].1, &frames[9]));
+    }
+
+    #[test]
+    fn preroll_byte_cap_keeps_one_4k_frame() {
+        let t0 = Instant::now();
+        let mut ring = PreRoll::default();
+        for i in 0..3 {
+            ring.offer(t0 + ms(i * 600), &sized(3840, 2160));
+        }
+        assert_eq!(ring.frames().len(), 1, "two 4K frames exceed 24 MB");
+        let mut hd = PreRoll::default();
+        for i in 0..3 {
+            hd.offer(t0 + ms(i * 600), &sized(1920, 1080));
+        }
+        assert_eq!(hd.frames().len(), 3, "three 1080p frames are 9 MB");
+    }
+
+    #[test]
+    fn turning_the_preroll_off_clears_it() {
+        let tile = Tile::new(1, "test".into());
+        let f = sized(4, 4);
+        tile.offer_preroll(&f);
+        assert!(tile.preroll().is_empty(), "off: nothing kept");
+        tile.set_preroll(true);
+        tile.offer_preroll(&f);
+        assert_eq!(tile.preroll().len(), 1);
+        tile.set_preroll(false);
+        assert!(tile.preroll().is_empty());
+        tile.offer_preroll(&f);
+        assert!(tile.preroll().is_empty());
     }
 
     /// Decode threads that take frames and do nothing with them.

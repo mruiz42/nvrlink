@@ -64,6 +64,33 @@ struct SnapshotNotice {
     shown_until: Instant,
 }
 
+/// The right panel's tabs in live mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RightTab {
+    #[default]
+    Alerts,
+    Tune,
+}
+
+impl RightTab {
+    /// From `--open-panel`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "alerts" => Some(Self::Alerts),
+            "tune" => Some(Self::Tune),
+            _ => None,
+        }
+    }
+}
+
+/// Thumbnail textures kept for the alert list.
+const THUMBS_MAX: usize = 64;
+/// Height of an alert row without and with a thumbnail.
+const ALERT_ROW_H: f32 = 36.0;
+const ALERT_ROW_PIC_H: f32 = 56.0;
+/// Space left of an alert's thumbnail (after the kind's colour bar).
+const THUMB_PAD: f32 = 6.0;
+
 struct Running {
     tile: Arc<Tile>,
     hidden_since: Option<Instant>,
@@ -295,6 +322,8 @@ pub struct Init {
     pub settings: Settings,
     /// `--open-settings`: start on this Settings section.
     pub open_settings: Option<settings_ui::Section>,
+    /// `--open-panel`: open the right panel on this tab.
+    pub open_panel: Option<RightTab>,
     /// `--stream`: this stream on every tile, overriding the setting and pins.
     pub stream_override: Option<StreamKind>,
     /// From `--hw`: `Off` overrides the setting for this run.
@@ -451,8 +480,22 @@ pub struct App {
     // --- AI labels (#11) ---
     /// nvrlink's own labels for cameras without (or with unwanted) built-in AI.
     labeler: Labeler,
+    /// "Always watch": cameras whose movement nvrlink looks for itself.
+    watcher: crate::watch::Watcher,
     /// When the merger was last given the time.
     label_tick: Instant,
+    /// What the AI checks saw: the latest per camera and one per alert.
+    evidence: crate::evidence::EvidenceStore,
+    /// The checks judged in this frame's `process_alerts`, so the alert they open can pick
+    /// its evidence up in `apply_edge`.
+    just_judged: HashMap<ChannelKey, Arc<crate::evidence::Evidence>>,
+    /// Textures of the alert list's thumbnails, by alert id.
+    thumbs: crate::evidence::Lru<u64, egui::TextureHandle>,
+    /// The enlarged detection window, when open.
+    detail: Option<crate::evidence_ui::Detail>,
+    /// Which tab the right panel shows in live mode, and what the Tune AI tab keeps.
+    right_tab: RightTab,
+    tune: crate::tune_ui::TuneUi,
     /// `NVRLINK_FAKE_LABELS` (test clips only).
     fake_labels: Option<FakeLabels>,
 }
@@ -462,6 +505,8 @@ pub struct App {
 struct FakeLabels {
     /// When to inject the motion (once).
     inject_at: Option<Instant>,
+    /// `NVRLINK_FAKE_ENLARGE=1`: open the first alert picture's detail window once.
+    enlarge: bool,
 }
 
 /// Incoming stream bandwidth, measured once a second from the pipelines' byte counters.
@@ -610,7 +655,14 @@ fn control_shown(mode: ControlMode, detected: bool) -> bool {
 impl App {
     pub fn new(init: Init) -> Self {
         let next_id = init.channels.len() as u64;
-        let labeler = Labeler::new(init.rt.handle().clone(), init.repaint.clone());
+        let streams = crate::streams::Streams::default();
+        let labeler = Labeler::new(
+            init.rt.handle().clone(),
+            init.repaint.clone(),
+            streams.clone(),
+        );
+        let watcher =
+            crate::watch::Watcher::new(init.rt.handle().clone(), init.repaint.clone(), streams);
         let mut app = Self {
             login: init.login,
             remembered: None,
@@ -631,7 +683,14 @@ impl App {
             fake: init.fake,
             model: ModelManager::new(),
             labeler,
+            watcher,
             label_tick: Instant::now(),
+            evidence: Default::default(),
+            just_judged: HashMap::new(),
+            thumbs: crate::evidence::Lru::new(THUMBS_MAX),
+            detail: None,
+            right_tab: init.open_panel.unwrap_or_default(),
+            tune: Default::default(),
             fake_labels: None,
             channels: init.channels,
             running: HashMap::new(),
@@ -651,7 +710,7 @@ impl App {
             arrangement: init.arrangement,
             storage_key: init.storage_key,
             sidebar: init.sidebar,
-            panel_open: init.panel_open,
+            panel_open: init.panel_open || init.open_panel.is_some(),
             alerts: Alerts::default(),
             notifier: Notifier::new(),
             flash: HashMap::new(),
@@ -840,6 +899,7 @@ impl App {
                 self.alerts.close_open(prefix, svc.now_local());
             }
             self.labeler.forget_device(prefix);
+            self.evidence.forget_device(prefix);
             // What Auto found for its cameras: asked again when it's next connected.
             self.detected.retain(|k, _| !k.starts_with(prefix));
             // Its pipelines stop now (before the connection closes under them).
@@ -1297,6 +1357,11 @@ impl App {
                 None => self.models_view(),
             },
             detected: &self.detected,
+            watched: self
+                .channels
+                .iter()
+                .filter_map(|c| Some((c.name.clone(), self.watcher.cpu(&c.key)?)))
+                .collect(),
         };
         let before = self.settings.clone();
         let action = egui::CentralPanel::default()
@@ -1464,6 +1529,11 @@ impl App {
         self.inject_fake_edge(&mut edges);
         let now = crate::clock::now_display();
         let mut actions = self.labeler.poll();
+        let judged = self.labeler.take_evidence();
+        for e in &judged {
+            self.evidence.record(e.clone());
+        }
+        self.just_judged = judged_by_event(judged);
         for (prefix, e) in edges {
             let key = format!("{prefix}ch{}", e.channel);
             if !self.channels.iter().any(|c| c.key == key) {
@@ -1471,6 +1541,15 @@ impl App {
             }
             let mode = self.label_mode(&prefix, &key, e.channel);
             actions.extend(self.labeler.on_edge(&key, mode, &e, now));
+        }
+        for m in self.watcher.poll() {
+            let Some(mode) = self.mode_of_key(&m.key) else {
+                continue;
+            };
+            let Some(channel) = m.key.rsplit_once("ch").and_then(|(_, n)| n.parse().ok()) else {
+                continue;
+            };
+            actions.extend(self.labeler.on_watch(&m.key, channel, mode, m.active, now));
         }
         if self.label_tick.elapsed() >= Duration::from_millis(500) {
             self.label_tick = Instant::now();
@@ -1490,6 +1569,13 @@ impl App {
         let Some(alert) = self.alerts.apply(&ch.key, &ch.name, e, s) else {
             return;
         };
+        // An alert nvrlink had a say in shows what its check saw. A camera-only alert has
+        // none, even when a check of an earlier event is still in `just_judged`.
+        if alert.origin != alerts::Origin::Camera
+            && let Some(ev) = self.just_judged.get(key)
+        {
+            self.evidence.attach(alert.id, ev.clone());
+        }
         if s.highlight {
             self.flash.insert(
                 alert.key.clone(),
@@ -1561,15 +1647,39 @@ impl App {
         }
         ui.weak("Click an alert to watch it.");
         ui.separator();
-        let row_h = 36.0;
         let mut open = None;
+        let mut enlarge = None;
         let items: Vec<alerts::Alert> = self.alerts.list().to_vec();
+        let ctx = ui.ctx().clone();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, row_h, items.len(), |ui, range| {
-                for a in &items[range] {
+            .show_viewport(ui, |ui, view| {
+                // Rows differ in height (a picture makes a row taller), so only the rows
+                // in view are drawn and the others just take their space.
+                let mut y = 0.0;
+                for a in &items {
+                    let evidence = self
+                        .evidence
+                        .for_alert(a.id)
+                        .filter(|e| e.picture.is_some());
+                    let row_h = if evidence.is_some() {
+                        ALERT_ROW_PIC_H
+                    } else {
+                        ALERT_ROW_H
+                    };
+                    if y + row_h < view.min.y || y > view.max.y {
+                        ui.add_space(row_h + ui.spacing().item_spacing.y);
+                        y += row_h + ui.spacing().item_spacing.y;
+                        continue;
+                    }
+                    y += row_h + ui.spacing().item_spacing.y;
                     let (rect, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                    let left = if evidence.is_some() {
+                        THUMB_PAD + crate::evidence_ui::THUMB_W + 8.0
+                    } else {
+                        16.0
+                    };
                     let p = ui.painter();
                     if resp.hovered() {
                         p.rect_filled(rect, 4.0, Color32::from_white_alpha(12));
@@ -1582,7 +1692,7 @@ impl App {
                         a.kind.color(),
                     );
                     p.text(
-                        rect.min + vec2(16.0, 4.0),
+                        rect.min + vec2(left, 4.0),
                         Align2::LEFT_TOP,
                         format!("{}  {}", crate::clock::hms(a.start), a.kind.label()),
                         FontId::proportional(13.0),
@@ -1593,20 +1703,61 @@ impl App {
                         Some(e) => format!("{} s", (e - a.start).max(1)),
                     };
                     p.text(
-                        rect.min + vec2(16.0, 20.0),
+                        rect.min + vec2(left, 20.0),
                         Align2::LEFT_TOP,
                         format!("{} · {how_long}", a.camera),
                         FontId::proportional(11.5),
                         Color32::from_gray(150),
                     );
                     if a.origin != alerts::Origin::Camera {
-                        nvrlink_tag(ui, rect, a.origin);
+                        // With a picture the row has room for the tag on its own line.
+                        let tag_row = if evidence.is_some() {
+                            rect.translate(vec2(0.0, row_h - 22.0))
+                        } else {
+                            rect
+                        };
+                        nvrlink_tag(ui, tag_row, a.origin);
                     }
-                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    let mut thumb_clicked = false;
+                    if let Some(ev) = evidence
+                        && let Some(pic) = &ev.picture
+                    {
+                        let thumb = Rect::from_min_size(
+                            rect.min
+                                + vec2(
+                                    THUMB_PAD + 6.0,
+                                    (row_h - crate::evidence_ui::THUMB_H) / 2.0,
+                                ),
+                            vec2(crate::evidence_ui::THUMB_W, crate::evidence_ui::THUMB_H),
+                        );
+                        if self.thumbs.get(&a.id).is_none() {
+                            let tex = crate::evidence_ui::thumbnail_of(&ctx, "thumb", pic);
+                            self.thumbs.insert(a.id, tex);
+                        }
+                        if let Some(tex) = self.thumbs.peek(&a.id) {
+                            crate::evidence_ui::paint_thumb(ui.painter(), tex, ev, thumb);
+                        }
+                        let t = ui
+                            .interact(
+                                thumb,
+                                ui.make_persistent_id(("thumb", a.id)),
+                                Sense::click(),
+                            )
+                            .on_hover_cursor(CursorIcon::ZoomIn)
+                            .on_hover_text("Enlarge");
+                        thumb_clicked = t.clicked();
+                        if thumb_clicked {
+                            enlarge = Some((a.camera.clone(), ev.clone()));
+                        }
+                    }
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !thumb_clicked {
                         open = Some(a.clone());
                     }
                 }
             });
+        if let Some((camera, ev)) = enlarge {
+            self.detail = crate::evidence_ui::Detail::new(&ctx, camera, ev);
+        }
         if let Some(a) = open {
             self.open_alert(&a);
         }
@@ -3197,6 +3348,20 @@ impl App {
                 kind.color(),
             );
         }
+        if !key.contains('@')
+            && let Some(ev) = self.evidence.latest(key.split('#').next().unwrap_or(key))
+            && (self.settings.labels.show_boxes || ev.test || self.tuning(key))
+        {
+            let video = fit(rect, res.map_or(16.0 / 9.0, |(w, h)| w as f32 / h as f32));
+            let view = if alone {
+                self.zoom.view()
+            } else {
+                crate::render::FULL_VIEW
+            };
+            if draw_evidence(painter, ev, video, view) {
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+            }
+        }
         let error = st.as_ref().and_then(|s| s.error.clone());
         let has_video = self.has_video.contains(&id);
         if !has_video || error.is_some() {
@@ -3698,6 +3863,70 @@ fn retry_button(ui: &egui::Ui, id: Id, center: egui::Pos2, label: &str) -> bool 
     resp.clicked()
 }
 
+/// How long a check's boxes stay on its tile, and how much of that they fade out in.
+const BOXES_SHOWN: Duration = Duration::from_secs(10);
+const BOXES_FADE: Duration = Duration::from_secs(3);
+
+/// The latest check of each camera that judged an event. A "Test now" check is left out:
+/// it is shown on the Tune tab, but must never be attached to a real alert.
+fn judged_by_event(
+    checks: Vec<Arc<crate::evidence::Evidence>>,
+) -> HashMap<ChannelKey, Arc<crate::evidence::Evidence>> {
+    checks
+        .into_iter()
+        .filter(|e| !e.test && e.event.is_some())
+        .map(|e| (e.key.clone(), e))
+        .collect()
+}
+
+/// Opacity (0..=1) of a check's boxes `age` after it was judged; 0 once they are gone.
+fn boxes_opacity(age: Duration) -> f32 {
+    if age >= BOXES_SHOWN {
+        return 0.0;
+    }
+    let left = BOXES_SHOWN - age;
+    (left.as_secs_f32() / BOXES_FADE.as_secs_f32()).min(1.0)
+}
+
+/// Draws `ev`'s boxes on the video rectangle `video` (under zoom `view`) with a "2 s ago"
+/// tag, fading out. Returns whether anything is shown (the caller keeps repainting while it
+/// fades).
+fn draw_evidence(
+    painter: &egui::Painter,
+    ev: &crate::evidence::Evidence,
+    video: Rect,
+    view: [f32; 4],
+) -> bool {
+    let age = ev.at.elapsed();
+    let alpha = boxes_opacity(age);
+    if alpha <= 0.0 {
+        return false;
+    }
+    crate::evidence_ui::paint_boxes(painter, ev, video, view, alpha, true);
+    overlay_text(
+        painter,
+        video.left_top() + vec2(8.0, 26.0),
+        Align2::LEFT_TOP,
+        &format!("{} s ago", age.as_secs()),
+        11.0,
+        Color32::from_gray(210).gamma_multiply(alpha),
+    );
+    true
+}
+
+/// Whether the camera's device already has [`crate::watch::MAX_WATCH_PER_DEVICE`] cameras
+/// watched (not counting this one).
+fn watch_full(labels: &crate::settings::Labels, key: &str) -> bool {
+    let prefix = |k: &str| k.rsplit_once("ch").map(|(p, _)| p.to_owned());
+    let device = prefix(key);
+    labels
+        .watch
+        .iter()
+        .filter(|(k, on)| **on && k.as_str() != key && prefix(k) == device)
+        .count()
+        >= crate::watch::MAX_WATCH_PER_DEVICE
+}
+
 /// Overlay text on video: a translucent rounded backing keeps it legible on any picture.
 fn overlay_text(
     p: &egui::Painter,
@@ -3838,10 +4067,28 @@ impl App {
         if !fake::labels_requested() {
             return;
         }
+        let watch = fake::watch_requested();
         self.fake_labels = Some(FakeLabels {
-            inject_at: Some(Instant::now() + Duration::from_secs(3)),
+            inject_at: (!watch).then(|| Instant::now() + Duration::from_secs(3)),
+            enlarge: fake::enlarge_requested(),
         });
+        self.panel_open = true;
+        self.arrangement
+            .select(&fake::no_ai_key(self.channels.len()));
+        if self.right_tab == RightTab::Tune {
+            // The tab's screenshot should show the sliders: Custom, equal to the preset.
+            let tuning = crate::settings::Tuning::from_preset(self.settings.labels.sensitivity);
+            self.settings
+                .labels
+                .set_custom(&fake::no_ai_key(self.channels.len()), Some(tuning));
+        }
         self.settings.labels.enabled = true;
+        self.settings.labels.show_boxes = true;
+        if watch {
+            self.settings
+                .labels
+                .set_watch(&fake::no_ai_key(self.channels.len()), true);
+        }
         // Nothing real happens in a screenshot run: no desktop notification, no chime.
         self.settings.alerts.notify = false;
         self.settings.alerts.sound = false;
@@ -3849,6 +4096,21 @@ impl App {
         self.settings
             .alerts
             .set_camera(&fake::no_ai_key(self.channels.len()), true);
+    }
+
+    /// `NVRLINK_FAKE_ENLARGE` (with fake labels): once an alert has a picture, open it.
+    fn fake_enlarge(&mut self, ctx: &egui::Context) {
+        let Some(f) = self.fake_labels.as_mut().filter(|f| f.enlarge) else {
+            return;
+        };
+        let Some((camera, ev)) = self.alerts.list().iter().find_map(|a| {
+            let ev = self.evidence.for_alert(a.id)?;
+            ev.picture.is_some().then(|| (a.camera.clone(), ev.clone()))
+        }) else {
+            return;
+        };
+        f.enlarge = false;
+        self.detail = crate::evidence_ui::Detail::new(ctx, camera, ev);
     }
 
     /// The fake motion start of `NVRLINK_FAKE_LABELS`, once.
@@ -3892,11 +4154,67 @@ impl App {
                 Some((spec, path))
             })
             .flatten();
-        self.labeler.sync_model(want);
+        self.labeler
+            .sync_model(want, self.settings.labels.detector_threads());
+        self.labeler.set_log_checks(self.settings.labels.log_checks);
+        self.sync_preroll();
+        self.sync_watch();
         // Re-checks and event closes come from the merger's clock: wake up once a second
         // while it may matter, also when the detector stopped (held kinds still must pass).
         if self.labeler.ready() || self.labeler.has_events() {
             ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    /// Makes the watched cameras match the settings: labels and alerts on, the camera's
+    /// labels from nvrlink, at most [`watch::MAX_WATCH_PER_DEVICE`] per device.
+    fn sync_watch(&mut self) {
+        let mut wanted = Vec::new();
+        if self.settings.labels.enabled && self.settings.alerts.enabled {
+            let mut per_device: HashMap<String, usize> = HashMap::new();
+            for ch in &self.channels {
+                if !self.settings.labels.watching(&ch.key)
+                    || !self.mode_of_key(&ch.key).is_some_and(|m| {
+                        m != crate::settings::Mode::Camera && m != crate::settings::Mode::Both
+                    })
+                {
+                    continue;
+                }
+                let prefix = ch.key.rsplit_once("ch").map_or("", |(p, _)| p).to_owned();
+                let n = per_device.entry(prefix).or_default();
+                if *n >= crate::watch::MAX_WATCH_PER_DEVICE {
+                    continue;
+                }
+                let tile = self.running_tile(&ch.key);
+                let headless = match &ch.source {
+                    Source::Live(o) => Some(labeler::headless_opts(o, StreamKind::Sub)),
+                    _ => None,
+                };
+                if tile.is_none() && headless.is_none() {
+                    continue;
+                }
+                *n += 1;
+                wanted.push(crate::watch::Want {
+                    key: ch.key.clone(),
+                    tile,
+                    headless,
+                    pre_event: self.settings.labels.pre_event,
+                });
+            }
+        }
+        self.watcher.sync(wanted);
+    }
+
+    /// Keeps the pre-event ring on exactly for the live tiles of cameras that use nvrlink's
+    /// labels (their events show frames from just before the alert).
+    fn sync_preroll(&self) {
+        for (rkey, r) in &self.running {
+            let on = self.settings.labels.pre_event
+                && !rkey.contains('@')
+                && self
+                    .mode_of_key(rkey.split('#').next().unwrap_or(""))
+                    .is_some_and(|m| m != crate::settings::Mode::Camera);
+            r.tile.set_preroll(on);
         }
     }
 
@@ -3943,28 +4261,108 @@ impl App {
     /// Where to take a burst's frames: the camera's own running tile (live, any stream, also
     /// while hidden for a few seconds), else a headless sub-stream fetch for a live camera.
     fn burst_for(&self, key: ChannelKey, event: u64) -> Burst {
-        let tile = ["#hd", "#sd", ""]
-            .iter()
-            .filter_map(|tag| self.running.get(&format!("{key}{tag}")))
-            .map(|r| &r.tile)
-            .find(|t| !t.stopped());
-        let source = match (tile, self.channels.iter().find(|c| c.key == key)) {
-            (Some(t), _) => Some(FrameSource::Tile(t.clone())),
+        let source = self.frame_source(&key);
+        let mut cfg = labeler::config_for(&self.settings.labels, &self.settings.alerts, &key);
+        if self.fake_labels.is_some() {
+            // The offline clip barely sways: its still cars must count as moving, or the
+            // screenshot runs would never get an alert. Fake runs only.
+            cfg.movement = detect::CheckConfig::v060(detect::Preset::Normal).movement;
+        }
+        Burst {
+            key,
+            event,
+            source,
+            cfg,
+        }
+    }
+
+    /// The tile or headless fetch a check of `key` reads its frames from.
+    fn frame_source(&self, key: &str) -> Option<FrameSource> {
+        // A shown tile first, then the watch's own stream (the same preview handle a
+        // headless fetch would use), else a short fetch.
+        let tile = self.running_tile(key).or_else(|| self.watcher.tile(key));
+        match (tile, self.channels.iter().find(|c| c.key == key)) {
+            (Some(t), _) => Some(FrameSource::Tile(t)),
             (
                 None,
                 Some(Channel {
                     source: Source::Live(o),
                     ..
                 }),
-            ) => Some(FrameSource::Headless(labeler::headless_opts(o))),
+            ) => {
+                let stream = match self.settings.labels.check_stream_for(key) {
+                    crate::settings::CheckStream::Sub => StreamKind::Sub,
+                    crate::settings::CheckStream::Main => StreamKind::Main,
+                };
+                Some(FrameSource::Headless(labeler::headless_opts(o, stream)))
+            }
             _ => None,
+        }
+    }
+
+    /// The camera's running tile on any stream (also one hidden for a few seconds).
+    fn running_tile(&self, key: &str) -> Option<Arc<Tile>> {
+        ["#hd", "#sd", ""]
+            .iter()
+            .filter_map(|tag| self.running.get(&format!("{key}{tag}")))
+            .map(|r| r.tile.clone())
+            .find(|t| !t.stopped())
+    }
+
+    /// Where the labels of camera `key` (a live or fake-device camera) come from now.
+    fn mode_of_key(&self, key: &str) -> Option<crate::settings::Mode> {
+        self.channels.iter().find(|c| c.key == key)?;
+        let (prefix, n) = key.rsplit_once("ch")?;
+        Some(self.label_mode(prefix, key, n.parse().ok()?))
+    }
+
+    /// The Tune AI tab is open on camera `key` (a tile key, maybe with a stream tag).
+    fn tuning(&self, key: &str) -> bool {
+        self.panel_open
+            && self.right_tab == RightTab::Tune
+            && !self.playback_on
+            && self.arrangement.selected() == key.split('#').next()
+    }
+
+    /// The Tune AI tab: the selected camera's limits, Test now and its last check.
+    fn tune_tab(&mut self, ui: &mut egui::Ui) {
+        let Some(key) = self.arrangement.selected().map(str::to_owned) else {
+            ui.add_space(6.0);
+            ui.weak("Click a camera to tune how nvrlink judges it.");
+            return;
         };
-        let params = labeler::params_for(self.settings.labels.sensitivity_for(&key));
-        Burst {
-            key,
-            event,
-            source,
-            params,
+        let Some(name) = self.channel(&key).map(|c| c.name.clone()) else {
+            return;
+        };
+        let mode = self
+            .mode_of_key(&key)
+            .unwrap_or(crate::settings::Mode::Camera);
+        let ev = self.evidence.latest(&key).cloned();
+        let watch_full = watch_full(&self.settings.labels, &key);
+        let action = egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.tune.show(
+                    ui,
+                    crate::tune_ui::TuneCtx {
+                        key: &key,
+                        name: &name,
+                        mode,
+                        labels: &mut self.settings.labels,
+                        alerts: &mut self.settings.alerts,
+                        evidence: ev.as_ref(),
+                        test: self.labeler.test_state(&key),
+                        detector_ready: self.labeler.ready(),
+                        watch_full,
+                        watch_cpu: self.watcher.cpu(&key),
+                    },
+                )
+            })
+            .inner;
+        if let Some(crate::tune_ui::TuneAction::TestNow) = action {
+            let source = self.frame_source(&key);
+            let cfg = labeler::config_for(&self.settings.labels, &self.settings.alerts, &key);
+            self.labeler.test(key, source, cfg);
         }
     }
 }
@@ -4117,10 +4515,20 @@ impl eframe::App for App {
                 .show(ui, |ui| match (&mut self.playback, self.playback_on) {
                     (Some(pb), true) => pb.event_list(ui, &rows),
                     _ => {
-                        self.alert_list(ui);
-                        // Alerts count as seen once the pointer is over the list.
-                        if ui.ui_contains_pointer() {
-                            self.alerts.mark_seen();
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.right_tab, RightTab::Alerts, "Alerts");
+                            ui.selectable_value(&mut self.right_tab, RightTab::Tune, "Tune AI");
+                        });
+                        match self.right_tab {
+                            RightTab::Alerts => {
+                                self.alert_list(ui);
+                                // Alerts count as seen once the pointer is over the list.
+                                if ui.ui_contains_pointer() {
+                                    self.alerts.mark_seen();
+                                }
+                            }
+                            RightTab::Tune => self.tune_tab(ui),
                         }
                     }
                 });
@@ -4142,6 +4550,12 @@ impl eframe::App for App {
             .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))
             .show(ui, |ui| self.grid(ui, &mut actions));
         self.drag_ghost(&ctx);
+        self.fake_enlarge(&ctx);
+        if let Some(d) = &mut self.detail
+            && !d.show(&ctx)
+        {
+            self.detail = None;
+        }
 
         for a in actions {
             match a {
@@ -4317,6 +4731,38 @@ fn save_ppm(path: &std::path::Path, img: &egui::ColorImage) -> std::io::Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_test_check_is_never_offered_to_an_alert() {
+        use crate::evidence::Evidence;
+        let check = |event: Option<u64>| {
+            std::sync::Arc::new(Evidence {
+                key: "a/ch0".into(),
+                event,
+                test: event.is_none(),
+                at: std::time::Instant::now(),
+                wall: 0,
+                via: "test",
+                total_ms: 1,
+                report: Default::default(),
+                picture: None,
+            })
+        };
+        let judged = super::judged_by_event(vec![check(Some(4)), check(None)]);
+        assert_eq!(judged["a/ch0"].event, Some(4), "the test didn't replace it");
+        assert!(super::judged_by_event(vec![check(None)]).is_empty());
+    }
+
+    #[test]
+    fn detection_boxes_fade_out_over_ten_seconds() {
+        use super::boxes_opacity;
+        let secs = std::time::Duration::from_secs_f32;
+        assert_eq!(boxes_opacity(secs(0.0)), 1.0);
+        assert_eq!(boxes_opacity(secs(7.0)), 1.0);
+        assert!((boxes_opacity(secs(8.5)) - 0.5).abs() < 1e-3);
+        assert_eq!(boxes_opacity(secs(10.0)), 0.0);
+        assert_eq!(boxes_opacity(secs(60.0)), 0.0);
+    }
+
     #[test]
     fn a_control_follows_its_mode_before_what_the_camera_said() {
         use super::{ControlMode as M, control_shown};

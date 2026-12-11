@@ -5,14 +5,17 @@
 //! [`Merger`] (which decides *when* a burst is wanted and what its verdict means) and does
 //! the work the merger only asks for:
 //!
-//! 1. A burst captures up to three frames of a camera, one second apart, from a [`Tile`]:
-//!    the one already on screen (a tap on its decoder, no copy), or, for a camera that isn't
-//!    running, a headless sub-stream tile on the session's one connection that is stopped
-//!    right after.
+//! 1. A burst captures up to [`LIVE_FRAMES`] frames of a camera, half a second apart, from a
+//!    [`Tile`]: the one already on screen (a tap on its decoder, no copy), or, for a camera
+//!    that isn't running, a headless sub-stream tile on the session's one connection that is
+//!    stopped right after. A running tile with its pre-event ring on also lends the few
+//!    frames from just before the event (negative `t_ms`).
 //! 2. The frames become a [`Job`] for the single detector thread, through a queue of
-//!    [`QUEUE`] jobs. A full queue answers at once with a failed verdict ("busy").
-//! 3. The detector thread runs YOLOX, drops static objects (`detect::verdict`) and reports
-//!    back through a channel the UI drains once per frame.
+//!    [`QUEUE`] jobs and [`QUEUE_BYTES`] bytes. A full queue answers at once with a failed
+//!    verdict ("busy").
+//! 3. The detector thread runs the shared check (`detect::run`: YOLOX, then the rules and the
+//!    movement test) and reports back, with a picture of the best frame, through a channel
+//!    the UI drains once per frame.
 //!
 //! Nothing here blocks the UI or a video pipeline: the UI thread only pushes into bounded
 //! queues and reads a channel; capture runs on the tokio runtime; inference on its own
@@ -29,24 +32,37 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use bc::bc_protocol::StreamKind;
-use detect::{Detection, Detector, FrameDetections, Image, ModelSpec, Params};
+use detect::{
+    CheckConfig, CheckError, CheckFrame, CheckReport, Detector, Image, Interrupt, ModelSpec, Preset,
+};
 use video::{Frame, HwMode};
 
 use crate::alerts::Edge;
+use crate::evidence::{Evidence, PICTURE_MAX_W, Picture, picture_of};
 use crate::labels::{Action, Merger, Verdict};
 use crate::layout::ChannelKey;
 use crate::pipeline::{self, HEADLESS_HANDLE_BASE, LiveOpts, Repaint, Source, Tile};
 use crate::playback::Kind;
-use crate::settings::Mode;
+use crate::settings::{Alerts, Labels, Mode, Sensitivity};
+use crate::streams::{Claim, Streams};
 
-/// Jobs waiting for the detector. A job is at most [`FRAMES`] frames, so the worst case is
-/// about 30 MB of main-stream frames held at once.
+/// Jobs waiting for the detector.
 const QUEUE: usize = 4;
+/// Bytes of frames waiting for the detector (4 main-stream jobs would be more).
+const QUEUE_BYTES: usize = 160_000_000;
+/// A job's frames: at most this many and this many bytes. Over either, the oldest pre-event
+/// frames go first, but never below [`MIN_JOB_FRAMES`] frames.
+const JOB_FRAMES: usize = 8;
+const JOB_BYTES: usize = 64_000_000;
+const MIN_JOB_FRAMES: usize = 3;
+/// Pre-event frames older than this when the capture starts are left out (the ring holds
+/// stale frames while a stream stalls).
+const PREROLL_MAX_AGE: Duration = Duration::from_secs(5);
 /// A job not started this long after it was queued is dropped as "late".
 const JOB_DEADLINE: Duration = Duration::from_secs(15);
-/// Frames per burst: the first one, then one per [`STEP`].
-const FRAMES: usize = 3;
-const STEP: Duration = Duration::from_secs(1);
+/// Live frames per burst: the first one, then one per [`STEP`].
+const LIVE_FRAMES: usize = 5;
+const STEP: Duration = Duration::from_millis(500);
 /// How long after the last wanted frame's time a capture still waits for it.
 const GRACE: Duration = Duration::from_secs(1);
 /// A capture that sees no frame at all in this time gives up ("no video").
@@ -77,7 +93,7 @@ pub struct Burst {
     pub event: u64,
     /// `None` when the camera has no video source at all (answered with a failed verdict).
     pub source: Option<FrameSource>,
-    pub params: Params,
+    pub cfg: CheckConfig,
 }
 
 /// What the detector thread is doing, for Settings and for deciding the camera's mode.
@@ -93,16 +109,34 @@ pub enum RunState {
     Failed(String),
 }
 
-/// One burst's frames on their way to the detector.
+/// A captured frame and its time in milliseconds from the start of the capture (negative
+/// for a pre-event frame).
+struct Shot {
+    t_ms: i64,
+    frame: Arc<Frame>,
+}
+
+/// One burst's frames on their way to the detector, oldest first.
 struct Job {
     key: ChannelKey,
     event: u64,
-    frames: Vec<Arc<Frame>>,
-    params: Params,
+    frames: Vec<Shot>,
+    cfg: CheckConfig,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     /// For the log: where the frames came from.
     via: &'static str,
+    /// A "Test now" check: reported as evidence only, never to the merger.
+    test: bool,
+}
+
+impl Job {
+    fn bytes(&self) -> usize {
+        self.frames
+            .iter()
+            .map(|s| pipeline::frame_bytes(&s.frame))
+            .sum()
+    }
 }
 
 /// The detector thread's input: a bounded queue the UI side never waits on.
@@ -114,6 +148,8 @@ struct Shared {
 #[derive(Default)]
 struct Queue {
     jobs: VecDeque<Job>,
+    /// Frame bytes of `jobs`.
+    bytes: usize,
     closed: bool,
 }
 
@@ -129,12 +165,15 @@ impl Shared {
         })
     }
 
-    /// Queues `job`; gives it back if the queue is full or closed.
-    fn push(&self, job: Job) -> Result<(), Job> {
+    /// Queues `job`; gives it back (boxed: a job is large) if the queue is closed or full,
+    /// by count or by bytes.
+    fn push(&self, job: Job) -> Result<(), Box<Job>> {
         let mut q = lock(&self.queue);
-        if q.closed || q.jobs.len() >= QUEUE {
-            return Err(job);
+        let bytes = job.bytes();
+        if q.closed || q.jobs.len() >= QUEUE || q.bytes + bytes > QUEUE_BYTES {
+            return Err(Box::new(job));
         }
+        q.bytes += bytes;
         q.jobs.push_back(job);
         self.wake.notify_one();
         Ok(())
@@ -153,6 +192,7 @@ impl Shared {
                 return None;
             }
             if let Some(job) = q.jobs.pop_front() {
+                q.bytes -= job.bytes();
                 return Some(job);
             }
             q = self.wake.wait(q).unwrap_or_else(PoisonError::into_inner);
@@ -171,23 +211,13 @@ enum Msg {
         epoch: u64,
         key: ChannelKey,
         event: u64,
-        result: Result<Vec<(Kind, f32)>, String>,
+        result: Result<(CheckReport, Option<Picture>), String>,
         ms: u32,
         via: &'static str,
+        test: bool,
     },
     /// The thread gave up (too many panics).
     Died { epoch: u64, why: String },
-}
-
-/// The model behind the detector thread; a trait so tests run without a model file.
-trait Engine: Send {
-    fn detect(&self, image: &Image) -> Result<Vec<Detection>, String>;
-}
-
-impl Engine for Detector {
-    fn detect(&self, image: &Image) -> Result<Vec<Detection>, String> {
-        Detector::detect(self, image).map_err(|e| e.to_string())
-    }
 }
 
 fn kind_of(l: detect::Label) -> Kind {
@@ -213,65 +243,48 @@ fn image_of(f: &Frame) -> Image<'_> {
 /// How a job ended, short of an error.
 enum Outcome {
     Cancelled,
-    Found(Vec<(Kind, f32)>),
+    Done(CheckReport, Option<Picture>),
 }
 
-/// Runs the detector over the job's frames and combines them into the kinds of *moving*
-/// things found. Stops early once the second frame or later already shows one.
-fn run_job(engine: &dyn Engine, job: &Job) -> Result<Outcome, String> {
-    if job.frames.len() < 2 {
-        // Whether something moves can't be told from one picture.
-        return Err("too few frames".into());
-    }
-    let images: Vec<Image> = job.frames.iter().map(|f| image_of(f)).collect();
-    let mut found: Vec<Vec<Detection>> = Vec::with_capacity(images.len());
-    for (i, image) in images.iter().enumerate() {
-        if job.cancel.load(Ordering::Relaxed) {
-            return Ok(Outcome::Cancelled);
-        }
-        if Instant::now() > job.deadline {
-            return Err("late".into());
-        }
-        found.push(engine.detect(image)?);
-        if i == 0 {
-            continue;
-        }
-        let verdict = verdict_of(&images, &found, &job.params)?;
-        if !verdict.is_empty() || i + 1 == images.len() {
-            let kinds = verdict
-                .found
-                .iter()
-                .map(|&(l, score)| (kind_of(l), score))
-                .collect();
-            return Ok(Outcome::Found(kinds));
-        }
-    }
-    Ok(Outcome::Found(Vec::new()))
-}
-
-fn verdict_of(
-    images: &[Image],
-    found: &[Vec<Detection>],
-    params: &Params,
-) -> Result<detect::moving::Verdict, String> {
-    let frames = images
+/// Runs the shared check over the job's frames and takes a picture of the frame that best
+/// represents it. A failed job (too few frames, late, detector error) is an `Err`.
+fn run_job(engine: &dyn detect::Engine, job: &Job) -> Result<Outcome, String> {
+    let frames: Vec<CheckFrame> = job
+        .frames
         .iter()
-        .zip(found)
-        .map(|(image, detections)| {
-            Ok(FrameDetections {
-                luma: image.luma().map_err(|e| e.to_string())?,
-                detections,
-            })
+        .map(|s| CheckFrame {
+            image: image_of(&s.frame),
+            t_ms: s.t_ms,
         })
-        .collect::<Result<Vec<_>, String>>()?;
-    Ok(detect::verdict(&frames, params))
+        .collect();
+    let interrupt = || {
+        if job.cancel.load(Ordering::Relaxed) {
+            Some(Interrupt::Cancelled)
+        } else if Instant::now() > job.deadline {
+            Some(Interrupt::Late)
+        } else {
+            None
+        }
+    };
+    match detect::run(engine, &frames, &job.cfg, &interrupt) {
+        Ok(report) => {
+            let picture = job
+                .frames
+                .get(report.best_frame)
+                .map(|s| picture_of(&s.frame, PICTURE_MAX_W));
+            Ok(Outcome::Done(report, picture))
+        }
+        Err(CheckError::Interrupted(Interrupt::Cancelled)) => Ok(Outcome::Cancelled),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// The detector thread's body: load, then judge jobs until the queue closes.
 fn worker_main(
     epoch: u64,
     shared: &Shared,
-    load: impl FnOnce() -> Result<Box<dyn Engine>, String>,
+    load: impl FnOnce() -> Result<Box<dyn detect::Engine>, String>,
+    threads: usize,
     tx: &Sender<Msg>,
     repaint: &Repaint,
 ) {
@@ -299,49 +312,53 @@ fn worker_main(
         epoch,
         result: Ok(()),
     });
-    let mut panics = 0;
-    while let Some(job) = shared.pop() {
-        if job.cancel.load(Ordering::Relaxed) {
-            continue;
-        }
-        let started = Instant::now();
-        let result = if started > job.deadline {
-            Ok(Err("late".to_owned()))
-        } else {
-            catch_unwind(AssertUnwindSafe(|| run_job(engine.as_ref(), &job)))
-        };
-        let result = match result {
-            Ok(Ok(Outcome::Cancelled)) => continue,
-            Ok(Ok(Outcome::Found(kinds))) => Ok(kinds),
-            Ok(Err(why)) => Err(why),
-            Err(_) => {
-                panics += 1;
-                Err("the detector crashed".to_owned())
+    // One thread pool for the whole job loop, not one per frame.
+    detect::with_threads(threads, || {
+        let mut panics = 0;
+        while let Some(job) = shared.pop() {
+            if job.cancel.load(Ordering::Relaxed) {
+                continue;
             }
-        };
-        if result.is_ok() {
-            panics = 0;
-        }
-        let ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-        send(Msg::Done {
-            epoch,
-            key: job.key,
-            event: job.event,
-            result,
-            ms,
-            via: job.via,
-        });
-        if panics >= MAX_PANICS {
-            return send(Msg::Died {
+            let started = Instant::now();
+            let result = if started > job.deadline {
+                Ok(Err("late".to_owned()))
+            } else {
+                catch_unwind(AssertUnwindSafe(|| run_job(engine.as_ref(), &job)))
+            };
+            let result = match result {
+                Ok(Ok(Outcome::Cancelled)) => continue,
+                Ok(Ok(Outcome::Done(report, picture))) => Ok((report, picture)),
+                Ok(Err(why)) => Err(why),
+                Err(_) => {
+                    panics += 1;
+                    Err("the detector crashed".to_owned())
+                }
+            };
+            if result.is_ok() {
+                panics = 0;
+            }
+            let ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            send(Msg::Done {
                 epoch,
-                why: "the detector keeps crashing".into(),
+                key: job.key,
+                event: job.event,
+                result,
+                ms,
+                via: job.via,
+                test: job.test,
             });
+            if panics >= MAX_PANICS {
+                return send(Msg::Died {
+                    epoch,
+                    why: "the detector keeps crashing".into(),
+                });
+            }
         }
-    }
+    });
 }
 
-/// Which frames of a capture to keep: the first one seen, then the first at or after each
-/// further second. Pure, with the time passed in, so it is tested on a fake clock.
+/// Which live frames of a capture to keep: the first one seen, then the first at or after
+/// each further [`STEP`]. Pure, with the time passed in, so it is tested on a fake clock.
 #[derive(Default)]
 struct Schedule {
     first: Option<Duration>,
@@ -352,7 +369,7 @@ impl Schedule {
     /// A new frame arrived at `now` (since the capture began): keep it?
     fn offer(&mut self, now: Duration) -> bool {
         let first = *self.first.get_or_insert(now);
-        if self.taken < FRAMES && now >= first + STEP * self.taken as u32 {
+        if self.taken < LIVE_FRAMES && now >= first + STEP * self.taken as u32 {
             self.taken += 1;
             return true;
         }
@@ -363,7 +380,7 @@ impl Schedule {
     fn finished(&self, now: Duration) -> bool {
         match self.first {
             Some(first) => {
-                self.taken >= FRAMES || now >= first + STEP * (FRAMES as u32 - 1) + GRACE
+                self.taken >= LIVE_FRAMES || now >= first + STEP * (LIVE_FRAMES as u32 - 1) + GRACE
             }
             None => false,
         }
@@ -377,12 +394,47 @@ enum Fail {
     Why(&'static str),
 }
 
-/// Takes the burst's frames from `tile`.
-async fn capture(tile: &Arc<Tile>, cancel: &AtomicBool) -> Result<Vec<Arc<Frame>>, Fail> {
+/// Joins the tile's pre-event frames to the live ones and applies the job's caps. Pre-event
+/// frames are those decoded before `began` (and not too long before), minus the one that
+/// is also the first live frame (the newest ring frame can be it).
+fn assemble(began: Instant, ring: Vec<(Instant, Arc<Frame>)>, live: Vec<Shot>) -> Vec<Shot> {
+    let first = live.first().map(|s| s.frame.clone());
+    let mut shots: Vec<Shot> = ring
+        .into_iter()
+        .filter_map(|(at, frame)| {
+            let age = began.checked_duration_since(at)?;
+            let same = first.as_ref().is_some_and(|f| Arc::ptr_eq(f, &frame));
+            (age <= PREROLL_MAX_AGE && !same).then(|| Shot {
+                // Strictly negative: a frame under 1 ms old must not look live (t_ms 0).
+                t_ms: -((age.as_millis() as i64).max(1)),
+                frame,
+            })
+        })
+        .collect();
+    shots.extend(live);
+    cap_job(&mut shots);
+    shots
+}
+
+/// Drops the oldest pre-event frames (never live ones, never below [`MIN_JOB_FRAMES`]
+/// frames) until the job fits [`JOB_FRAMES`] and [`JOB_BYTES`].
+fn cap_job(shots: &mut Vec<Shot>) {
+    let mut bytes: usize = shots.iter().map(|s| pipeline::frame_bytes(&s.frame)).sum();
+    while (shots.len() > JOB_FRAMES || bytes > JOB_BYTES)
+        && shots.len() > MIN_JOB_FRAMES
+        && shots.first().is_some_and(|s| s.t_ms < 0)
+    {
+        bytes -= pipeline::frame_bytes(&shots.remove(0).frame);
+    }
+}
+
+/// Takes the burst's frames from `tile`: its pre-event frames, then live ones.
+async fn capture(tile: &Arc<Tile>, cancel: &AtomicBool) -> Result<Vec<Shot>, Fail> {
     let tap = tile.tap();
     let began = Instant::now();
+    let ring = tile.preroll();
     let (mut schedule, mut seen) = (Schedule::default(), 0);
-    let mut frames = Vec::with_capacity(FRAMES);
+    let mut frames = Vec::with_capacity(LIVE_FRAMES);
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(Fail::Cancelled);
@@ -396,11 +448,14 @@ async fn capture(tile: &Arc<Tile>, cancel: &AtomicBool) -> Result<Vec<Arc<Frame>
         {
             seen = seq;
             if schedule.offer(now) {
-                frames.push(frame);
+                frames.push(Shot {
+                    t_ms: now.as_millis() as i64,
+                    frame,
+                });
             }
         }
         if schedule.finished(now) {
-            return Ok(frames);
+            return Ok(assemble(began, ring, frames));
         }
         if schedule.first.is_none() && now >= FIRST_FRAME_TIMEOUT {
             return Err(Fail::Why("no video"));
@@ -421,13 +476,24 @@ async fn gone(tile: &Tile, limit: Duration) -> bool {
     true
 }
 
-/// Stops a headless tile however its capture ends (also when the runtime drops the task).
-struct StopOnDrop(Arc<Tile>);
-
-impl Drop for StopOnDrop {
-    fn drop(&mut self) {
-        self.0.stop();
+/// Waits up to `limit` in all for every tile of `tiles` to be gone.
+async fn gone_all(tiles: &[Arc<Tile>], limit: Duration) -> bool {
+    let began = Instant::now();
+    for t in tiles {
+        if !gone(t, limit.saturating_sub(began.elapsed())).await {
+            return false;
+        }
     }
+    true
+}
+
+/// How a fetch gets its slot.
+enum SlotPlan {
+    /// Not a headless fetch: none needed.
+    None,
+    Held(Slot),
+    /// None free now but one is about to be: wait for it in the task.
+    Wait(Arc<AtomicUsize>),
 }
 
 /// One headless fetch slot of a device, given back when dropped.
@@ -441,6 +507,22 @@ impl Slot {
             return None;
         }
         Some(Slot(counter.clone()))
+    }
+}
+
+impl Slot {
+    /// Like [`Slot::take`], but polls for up to `limit` for one to free up.
+    async fn wait(counter: &Arc<AtomicUsize>, limit: Duration) -> Option<Slot> {
+        let began = Instant::now();
+        loop {
+            if let Some(slot) = Slot::take(counter) {
+                return Some(slot);
+            }
+            if began.elapsed() >= limit {
+                return None;
+            }
+            tokio::time::sleep(POLL).await;
+        }
     }
 }
 
@@ -465,6 +547,7 @@ fn submit(shared: &Shared, tx: &Sender<Msg>, epoch: u64, job: Job) {
             result: Err("busy".into()),
             ms: 0,
             via: job.via,
+            test: job.test,
         });
     }
 }
@@ -483,6 +566,16 @@ struct Worker {
 struct Inflight {
     event: u64,
     cancel: Arc<AtomicBool>,
+    /// Fetching its own stream (not reading a tile).
+    headless: bool,
+}
+
+/// Where a camera's "Test now" stands, until its result arrives as evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TestState {
+    Running,
+    /// No result: the reason, for the user ("no video", "busy", ...).
+    Failed(String),
 }
 
 /// Owner of the detector thread, the merger and the bursts in flight. Lives in the app.
@@ -494,7 +587,7 @@ pub struct Labeler {
     rx: Receiver<Msg>,
     worker: Option<Worker>,
     /// The model the worker was started for (spec id and file), to notice a change.
-    model: Option<(&'static str, PathBuf)>,
+    model: Option<(&'static str, PathBuf, usize)>,
     state: RunState,
     next_epoch: u64,
     next_headless: u64,
@@ -502,16 +595,26 @@ pub struct Labeler {
     inflight: HashMap<ChannelKey, Inflight>,
     /// Headless fetches running per device (its key prefix).
     fetches: HashMap<String, Arc<AtomicUsize>>,
-    /// The latest headless tile of each camera: a new fetch waits for it to be gone, since
-    /// both use the same preview handle and the old one's stop would end the new stream.
-    headless: HashMap<ChannelKey, Arc<Tile>>,
+    /// Who streams a camera's headless handle: a new fetch waits for the old tile to be gone
+    /// (the old one's stop would end the new stream), and reads the watch's tile if it runs.
+    streams: Streams,
     /// Failed verdicts that need no epoch: no worker, nothing to capture, or a burst
     /// cancelled when the worker stopped. Handed to the merger by the next [`Labeler::poll`].
     failed: Vec<(ChannelKey, u64, &'static str)>,
+    /// "Test now" checks in flight, one per camera; apart from `inflight` so a test never
+    /// cancels an event's burst nor reaches the merger.
+    tests: HashMap<ChannelKey, Inflight>,
+    /// How each camera's last test stands (see [`Labeler::test_state`]).
+    test_states: HashMap<ChannelKey, TestState>,
+    next_test: u64,
+    /// What judged checks saw, for the UI to take with [`Labeler::take_evidence`].
+    evidence: Vec<Arc<Evidence>>,
+    /// Write every check to the log (`nvrlink::checks`).
+    log_checks: bool,
 }
 
 impl Labeler {
-    pub fn new(rt: tokio::runtime::Handle, repaint: Repaint) -> Self {
+    pub fn new(rt: tokio::runtime::Handle, repaint: Repaint, streams: Streams) -> Self {
         let (tx, rx) = channel();
         Self {
             rt,
@@ -526,13 +629,34 @@ impl Labeler {
             next_headless: 0,
             inflight: HashMap::new(),
             fetches: HashMap::new(),
-            headless: HashMap::new(),
+            streams,
             failed: Vec::new(),
+            tests: HashMap::new(),
+            test_states: HashMap::new(),
+            next_test: 0,
+            evidence: Vec::new(),
+            log_checks: true,
         }
     }
 
     pub fn state(&self) -> &RunState {
         &self.state
+    }
+
+    /// Whether each check is written to the log, one summary line and the boxes per frame.
+    pub fn set_log_checks(&mut self, on: bool) {
+        self.log_checks = on;
+    }
+
+    /// How the camera's last "Test now" stands; `None` once its result is in the evidence
+    /// (or when none ran).
+    pub fn test_state(&self, key: &str) -> Option<&TestState> {
+        self.test_states.get(key)
+    }
+
+    /// Takes the evidence of the checks judged since the last call (oldest first).
+    pub fn take_evidence(&mut self) -> Vec<Arc<Evidence>> {
+        std::mem::take(&mut self.evidence)
     }
 
     /// The model is loaded and judging: cameras may use nvrlink's labels.
@@ -543,8 +667,8 @@ impl Labeler {
     /// Makes the detector thread match `want` (the verified model file to run, or `None`
     /// for labels off). Cheap when nothing changed, so call it every frame. A model that
     /// failed to load stays failed until `want` changes (off and on again, or another model).
-    pub fn sync_model(&mut self, want: Option<(&'static ModelSpec, PathBuf)>) {
-        let key = want.as_ref().map(|(s, p)| (s.id, p.clone()));
+    pub fn sync_model(&mut self, want: Option<(&'static ModelSpec, PathBuf)>, threads: usize) {
+        let key = want.as_ref().map(|(s, p)| (s.id, p.clone(), threads));
         if key == self.model {
             return;
         }
@@ -555,14 +679,14 @@ impl Labeler {
         let epoch = self.next_epoch;
         let shared = Shared::new();
         let (tx, repaint, s) = (self.tx.clone(), self.repaint.clone(), shared.clone());
-        let load = move || -> Result<Box<dyn Engine>, String> {
+        let load = move || -> Result<Box<dyn detect::Engine>, String> {
             detect::verify(&path, spec).map_err(|e| e.to_string())?;
             let d = Detector::load(&path, spec).map_err(|e| e.to_string())?;
             Ok(Box::new(d))
         };
         let spawned = std::thread::Builder::new()
             .name("detector".into())
-            .spawn(move || worker_main(epoch, &s, load, &tx, &repaint));
+            .spawn(move || worker_main(epoch, &s, load, threads, &tx, &repaint));
         match spawned {
             Ok(_) => {
                 self.worker = Some(Worker { epoch, shared });
@@ -590,8 +714,16 @@ impl Labeler {
             }
             !gone
         });
+        self.tests.retain(|key, f| {
+            let gone = key.starts_with(prefix);
+            if gone {
+                f.cancel.store(true, Ordering::Relaxed);
+            }
+            !gone
+        });
+        self.test_states.retain(|key, _| !key.starts_with(prefix));
         self.merger.forget(prefix);
-        self.headless.retain(|key, _| !key.starts_with(prefix));
+        self.streams.forget(prefix);
         self.failed.retain(|(key, ..)| !key.starts_with(prefix));
     }
 
@@ -602,6 +734,12 @@ impl Labeler {
             f.cancel.store(true, Ordering::Relaxed);
             self.failed.push((key, f.event, "cancelled"));
         }
+        // A cancelled test has no verdict to give: it just stops.
+        for f in self.tests.values() {
+            f.cancel.store(true, Ordering::Relaxed);
+        }
+        self.tests.clear();
+        self.test_states.clear();
     }
 
     /// Whether the merger follows an open event (its clock must keep ticking).
@@ -612,6 +750,18 @@ impl Labeler {
     /// An alert edge from the recorder (see [`Merger::on_edge`]).
     pub fn on_edge(&mut self, key: &str, mode: Mode, e: &Edge, now: i64) -> Vec<Action> {
         self.merger.on_edge(key, mode, e, now)
+    }
+
+    /// "Always watch" saw movement start or end (see [`Merger::on_watch`]).
+    pub fn on_watch(
+        &mut self,
+        key: &str,
+        channel: u8,
+        mode: Mode,
+        active: bool,
+        now: i64,
+    ) -> Vec<Action> {
+        self.merger.on_watch(key, channel, mode, active, now)
     }
 
     /// Advance the merger's clock (see [`Merger::tick`]).
@@ -653,6 +803,21 @@ impl Labeler {
                     result,
                     ms,
                     via,
+                    test: true,
+                    ..
+                } => {
+                    if self.tests.get(&key).is_none_or(|f| f.event != event) {
+                        continue; // cancelled or replaced meanwhile
+                    }
+                    self.tests.remove(&key);
+                    self.finish_test(key, result, ms, via);
+                }
+                Msg::Done {
+                    key,
+                    event,
+                    result,
+                    ms,
+                    via,
                     ..
                 } => {
                     if self.inflight.get(&key).is_none_or(|f| f.event != event) {
@@ -660,6 +825,10 @@ impl Labeler {
                     }
                     self.inflight.remove(&key);
                     let verdict = self.judged(&key, event, &result, ms, via);
+                    self.log_check(&key, Some(event), &result, ms, via);
+                    if let Ok((report, picture)) = result {
+                        self.push_evidence(&key, Some(event), report, picture, ms, via);
+                    }
                     out.extend(self.merger.on_verdict(&key, event, verdict));
                 }
             }
@@ -671,6 +840,48 @@ impl Labeler {
         out
     }
 
+    fn push_evidence(
+        &mut self,
+        key: &str,
+        event: Option<u64>,
+        report: CheckReport,
+        picture: Option<Picture>,
+        ms: u32,
+        via: &'static str,
+    ) {
+        self.evidence.push(Arc::new(Evidence {
+            key: key.to_owned(),
+            event,
+            test: event.is_none(),
+            at: Instant::now(),
+            wall: crate::clock::now_display(),
+            via,
+            total_ms: ms,
+            report,
+            picture: picture.map(Arc::new),
+        }));
+    }
+
+    /// A "Test now" check came back: its result is evidence only, or a failure to show.
+    fn finish_test(
+        &mut self,
+        key: ChannelKey,
+        result: Result<(CheckReport, Option<Picture>), String>,
+        ms: u32,
+        via: &'static str,
+    ) {
+        self.log_check(&key, None, &result, ms, via);
+        match result {
+            Ok((report, picture)) => {
+                self.test_states.remove(&key);
+                self.push_evidence(&key, None, report, picture, ms, via);
+            }
+            Err(why) => {
+                self.test_states.insert(key, TestState::Failed(why));
+            }
+        }
+    }
+
     fn fail_worker(&mut self, why: String) {
         self.cancel_all();
         if let Some(w) = self.worker.take() {
@@ -679,17 +890,55 @@ impl Labeler {
         self.state = RunState::Failed(why);
     }
 
+    /// Writes the check to the log (target `nvrlink::checks`, at info) when that is on.
+    fn log_check(
+        &self,
+        key: &str,
+        event: Option<u64>,
+        result: &Result<(CheckReport, Option<Picture>), String>,
+        ms: u32,
+        via: &str,
+    ) {
+        if !self.log_checks {
+            return;
+        }
+        const TARGET: &str = "nvrlink::checks";
+        match result {
+            Ok((report, _)) => {
+                let header = detect::report::LogHeader {
+                    camera: key,
+                    event,
+                    test: event.is_none(),
+                    via,
+                    total_ms: ms,
+                };
+                for line in detect::report::log_lines(&header, report) {
+                    log::info!(target: TARGET, "{line}");
+                }
+            }
+            Err(why) => {
+                let what = event.map_or("test".to_owned(), |e| format!("event={e}"));
+                log::info!(target: TARGET, "check cam={key} {what} failed: {why} ({via})");
+            }
+        }
+    }
+
     /// Logs a result, folds its time into the average and turns it into the merger's verdict.
     fn judged(
         &mut self,
         key: &str,
         event: u64,
-        result: &Result<Vec<(Kind, f32)>, String>,
+        result: &Result<(CheckReport, Option<Picture>), String>,
         ms: u32,
         via: &str,
     ) -> Verdict {
         match result {
-            Ok(kinds) => {
+            Ok((report, _picture)) => {
+                let kinds: Vec<(Kind, f32)> = report
+                    .found
+                    .iter()
+                    .map(|&(l, score)| (kind_of(l), score))
+                    .collect();
                 if let RunState::Ready { ms_per_frame } = &mut self.state {
                     // Per job, not per frame: a coarse average is all Settings shows.
                     *ms_per_frame = Some(ms_per_frame.map_or(ms, |old| (old * 3 + ms) / 4));
@@ -703,7 +952,11 @@ impl Labeler {
                         .collect::<Vec<_>>()
                         .join(", ")
                 };
-                log::debug!("verdict {key} event {event}: {list} in {ms} ms ({via})");
+                let pre = report.frames.iter().filter(|f| f.t_ms < 0).count();
+                log::debug!(
+                    "verdict {key} event {event}: {list} in {ms} ms, frames={} (pre {pre}) ({via})",
+                    report.frames.len()
+                );
                 Verdict::Found(kinds.iter().map(|&(k, _)| k).collect())
             }
             Err(why) => {
@@ -715,59 +968,144 @@ impl Labeler {
 
     /// Starts capturing and judging `burst`. The answer comes through [`Labeler::poll`].
     pub fn start(&mut self, burst: Burst) {
+        self.launch(burst, false);
+    }
+
+    /// Runs one check of `key` right away with `cfg` (the tuning being edited), apart from
+    /// any event: a burst in flight keeps going, and the result never reaches the merger or
+    /// the alert list. Follow it with [`Labeler::test_state`] and the evidence.
+    pub fn test(&mut self, key: ChannelKey, source: Option<FrameSource>, cfg: CheckConfig) {
+        self.next_test += 1;
+        let event = self.next_test;
+        // A headless fetch for the same camera would share its preview handle with the
+        // event burst's: one's stop would end the other's stream.
+        let headless = matches!(source, Some(FrameSource::Headless(_)));
+        if headless && self.inflight.contains_key(&key) {
+            self.test_states
+                .insert(key, TestState::Failed("busy with an event".into()));
+            return;
+        }
+        let burst = Burst {
+            key,
+            event,
+            source,
+            cfg,
+        };
+        self.launch(burst, true);
+    }
+
+    /// An event's check needs the camera's stream, so a "Test now" that fetches its own is
+    /// cancelled (told to the Tune tab), not left to make the event wait and fail as busy.
+    /// Returns whether one was cancelled (its slot is about to be freed).
+    fn cancel_headless_test(&mut self, key: &str) -> bool {
+        if self.tests.get(key).is_some_and(|t| t.headless)
+            && let Some(old) = self.tests.remove(key)
+        {
+            old.cancel.store(true, Ordering::Relaxed);
+            self.test_states.insert(
+                key.to_owned(),
+                TestState::Failed("cancelled by an event".into()),
+            );
+            return true;
+        }
+        false
+    }
+
+    fn launch(&mut self, burst: Burst, test: bool) {
         let Burst {
             key,
             event,
             source,
-            params,
+            cfg,
         } = burst;
-        if let Some(old) = self.inflight.remove(&key) {
+        let table = if test {
+            &mut self.tests
+        } else {
+            &mut self.inflight
+        };
+        if let Some(old) = table.remove(&key) {
             old.cancel.store(true, Ordering::Relaxed);
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let Some(w) = &self.worker else {
-            return self.answer(key, event, "the model isn't ready");
+            return self.answer(key, event, test, "the model isn't ready");
         };
         let (epoch, shared) = (w.epoch, w.shared.clone());
-        let (tile, slot, via, headless, launch) = match source {
-            None => return self.answer(key, event, "no video"),
-            Some(FrameSource::Tile(t)) => (t, None, "tile tap", false, None),
+        // A slot held now, or the device's counter to wait on in the task (a cancelled test
+        // is freeing one).
+        let (tile, slot, guard, via, launch) = match source {
+            None => return self.answer(key, event, test, "no video"),
+            Some(FrameSource::Tile(t)) => (t, SlotPlan::None, None, "tile tap", None),
             Some(FrameSource::Headless(opts)) => {
-                let prefix = key.rsplit_once('/').map_or(key.as_str(), |(p, _)| p);
-                let counter = self.fetches.entry(prefix.to_owned()).or_default();
-                let Some(slot) = Slot::take(counter) else {
-                    return self.answer(key, event, "busy");
-                };
                 self.next_headless += 1;
-                let tile = Tile::new(HEADLESS_TILE_ID + self.next_headless, key.clone());
-                // Started by the capture task once the camera's previous headless tile is gone.
-                let previous = self.headless.insert(key.clone(), tile.clone());
-                (
-                    tile,
-                    Some(slot),
-                    "headless sub-stream",
-                    true,
-                    Some((opts, previous)),
-                )
+                let fresh = Tile::new(HEADLESS_TILE_ID + self.next_headless, key.clone());
+                match self.streams.claim_fetch(&key, &fresh) {
+                    // The watch streams this camera already: read its tile.
+                    Claim::Reuse(t) => (t, SlotPlan::None, None, "watch tile", None),
+                    Claim::Own { guard, wait } => {
+                        // The test's own slot may be the last one: it is freed once the
+                        // test's task notices, so wait for it in the task.
+                        let freeing = !test && self.cancel_headless_test(&key);
+                        let prefix = key.rsplit_once('/').map_or(key.as_str(), |(p, _)| p);
+                        let counter = self.fetches.entry(prefix.to_owned()).or_default();
+                        let slot = match Slot::take(counter) {
+                            Some(s) => SlotPlan::Held(s),
+                            None if freeing => SlotPlan::Wait(counter.clone()),
+                            // Returning drops the guard, which stops `fresh`.
+                            None => return self.answer(key, event, test, "busy"),
+                        };
+                        (
+                            fresh,
+                            slot,
+                            Some(guard),
+                            "headless sub-stream",
+                            Some((opts, wait)),
+                        )
+                    }
+                }
             }
         };
-        self.inflight.insert(
+        let headless = guard.is_some();
+        let table = if test {
+            self.test_states.insert(key.clone(), TestState::Running);
+            &mut self.tests
+        } else {
+            &mut self.inflight
+        };
+        table.insert(
             key.clone(),
             Inflight {
                 event,
                 cancel: cancel.clone(),
+                headless,
             },
         );
         let tx = self.tx.clone();
         let repaint = self.repaint.clone();
         let rt = self.rt.clone();
         self.rt.spawn(async move {
-            let _slot = slot;
-            let _stop = headless.then(|| StopOnDrop(tile.clone()));
-            if let Some((opts, previous)) = launch {
-                if let Some(old) = previous
-                    && !gone(&old, PREVIOUS_GONE).await
-                {
+            let _guard = guard;
+            let _slot = match slot {
+                SlotPlan::Held(s) => Some(s),
+                SlotPlan::None => None,
+                SlotPlan::Wait(counter) => match Slot::wait(&counter, PREVIOUS_GONE).await {
+                    Some(s) => Some(s),
+                    None => {
+                        let _ = tx.send(Msg::Done {
+                            epoch,
+                            key,
+                            event,
+                            result: Err("busy".into()),
+                            ms: 0,
+                            via,
+                            test,
+                        });
+                        return repaint();
+                    }
+                },
+            };
+            if let Some((opts, wait)) = launch {
+                if !gone_all(&wait, PREVIOUS_GONE).await {
                     let _ = tx.send(Msg::Done {
                         epoch,
                         key,
@@ -775,8 +1113,12 @@ impl Labeler {
                         result: Err("busy".into()),
                         ms: 0,
                         via,
+                        test,
                     });
                     return repaint();
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return;
                 }
                 // Never drawn: no repaint per frame.
                 let quiet: Repaint = Arc::new(|| {});
@@ -793,6 +1135,7 @@ impl Labeler {
                         result: Err(why.into()),
                         ms: 0,
                         via,
+                        test,
                     });
                     return repaint();
                 }
@@ -801,10 +1144,11 @@ impl Labeler {
                 key,
                 event,
                 frames,
-                params,
+                cfg,
                 cancel,
                 deadline: Instant::now() + JOB_DEADLINE,
                 via,
+                test,
             };
             submit(&shared, &tx, epoch, job);
             repaint();
@@ -816,20 +1160,45 @@ impl Labeler {
     /// worker runs, and leaves nothing behind.
     ///
     /// [`poll`]: Labeler::poll
-    fn answer(&mut self, key: ChannelKey, event: u64, why: &'static str) {
-        self.failed.push((key, event, why));
+    fn answer(&mut self, key: ChannelKey, event: u64, test: bool, why: &'static str) {
+        if test {
+            self.test_states.insert(key, TestState::Failed(why.into()));
+        } else {
+            self.failed.push((key, event, why));
+        }
         (self.repaint)();
     }
 }
 
-/// The detector's limits for a sensitivity setting.
-pub fn params_for(s: crate::settings::Sensitivity) -> Params {
-    use crate::settings::Sensitivity;
-    match s {
-        Sensitivity::Low => Params::LOW,
-        Sensitivity::Normal => Params::NORMAL,
-        Sensitivity::High => Params::HIGH,
+/// The check settings for camera `key`: its sensitivity preset, with the classes the
+/// camera's alert kinds switch off.
+pub fn config_for(labels: &Labels, alerts: &Alerts, key: &str) -> CheckConfig {
+    let preset = match labels.sensitivity_for(key) {
+        Sensitivity::Low => Preset::Low,
+        Sensitivity::Normal => Preset::Normal,
+        Sensitivity::High => Preset::High,
+    };
+    let mut cfg = CheckConfig::preset(preset);
+    if let Some(t) = labels.tuning_for(key) {
+        for (rule, c) in cfg.rules.iter_mut().zip([t.person, t.vehicle, t.animal]) {
+            rule.score = c.score;
+            // Percent of the picture height here, a fraction in the check.
+            rule.min_size = c.min_size_pct / 100.0;
+        }
+        if let detect::Movement::Track(p) = &mut cfg.movement {
+            p.min_shift = t.movement;
+        }
     }
+    cfg.crops.enabled = labels.hd_crops;
+    let kinds = alerts.kinds_for(key);
+    for label in [
+        detect::Label::Person,
+        detect::Label::Vehicle,
+        detect::Label::Animal,
+    ] {
+        cfg.rules[label as usize].enabled = kinds[kind_of(label).index()];
+    }
+    cfg
 }
 
 /// The preview handle of a headless fetch of `channel`.
@@ -837,11 +1206,10 @@ pub fn headless_handle(channel: u8) -> u32 {
     HEADLESS_HANDLE_BASE + u32::from(channel)
 }
 
-/// Options for a headless fetch: the camera's own, on the sub stream with a handle of its
-/// own (so it can't replace a tile's stream on the same connection).
-pub fn headless_opts(live: &LiveOpts) -> LiveOpts {
+/// Options for a headless fetch: the camera's own, on `stream` with a handle of its own (so it can't replace a tile's stream on the same connection).
+pub fn headless_opts(live: &LiveOpts, stream: StreamKind) -> LiveOpts {
     LiveOpts {
-        stream: StreamKind::Sub,
+        stream,
         handle: Some(headless_handle(live.channel)),
         ..live.clone()
     }
@@ -865,15 +1233,39 @@ mod tests {
         })
     }
 
+    fn shot(t_ms: i64, luma: u8) -> Shot {
+        Shot {
+            t_ms,
+            frame: frame(luma),
+        }
+    }
+
+    /// A frame of `bytes` bytes (all luma).
+    fn big(bytes: usize) -> Arc<Frame> {
+        Arc::new(Frame {
+            width: bytes as u32,
+            height: 1,
+            y: vec![0; bytes],
+            uv: Vec::new(),
+            color: video::ColorSpace::Bt709,
+            full_range: false,
+            pts_us: None,
+            hw: false,
+        })
+    }
+
     fn job(key: &str, event: u64, cancel: bool) -> Job {
         Job {
             key: key.to_owned(),
             event,
-            frames: vec![frame(10), frame(200)],
-            params: Params::NORMAL,
+            frames: vec![shot(0, 10), shot(500, 200)],
+            // The worker-mechanics tests use the 0.6.0 luma check: the fake engine's
+            // box never moves, which the tracker (rightly) treats as still.
+            cfg: CheckConfig::v060(Preset::Normal),
             cancel: Arc::new(AtomicBool::new(cancel)),
             deadline: Instant::now() + JOB_DEADLINE,
             via: "test",
+            test: false,
         }
     }
 
@@ -882,10 +1274,14 @@ mod tests {
         panic: bool,
     }
 
-    impl Engine for Fake {
-        fn detect(&self, _: &Image) -> Result<Vec<Detection>, String> {
+    impl detect::Engine for Fake {
+        fn input(&self) -> u32 {
+            640
+        }
+
+        fn detect(&self, _: &Image) -> Result<Vec<detect::Detection>, detect::DetectError> {
             assert!(!self.panic, "test panic");
-            Ok(vec![Detection {
+            Ok(vec![detect::Detection {
                 label: detect::Label::Person,
                 class: 0,
                 score: 0.9,
@@ -904,7 +1300,8 @@ mod tests {
             worker_main(
                 1,
                 &s,
-                || Ok(Box::new(engine) as Box<dyn Engine>),
+                || Ok(Box::new(engine) as Box<dyn detect::Engine>),
+                1,
                 &tx,
                 &repaint,
             );
@@ -945,7 +1342,7 @@ mod tests {
         match next(&rx) {
             Msg::Done { event, result, .. } => {
                 assert_eq!(event, 2);
-                assert_eq!(result.unwrap()[0].0, Kind::Person);
+                assert_eq!(result.unwrap().0.found[0].0, detect::Label::Person);
             }
             _ => panic!("expected a verdict"),
         }
@@ -997,20 +1394,21 @@ mod tests {
     }
 
     #[test]
-    fn capture_schedule_takes_first_then_one_per_second() {
+    fn capture_schedule_takes_first_then_one_per_half_second() {
         let ms = Duration::from_millis;
         let mut s = Schedule::default();
         assert!(!s.finished(ms(0)), "nothing seen yet");
         assert!(s.offer(ms(300))); // t0
-        for t in (340..1300).step_by(40) {
-            // Frames before t0 + 1 s are skipped.
+        for t in (340..800).step_by(40) {
+            // Frames before t0 + 0.5 s are skipped.
             assert!(!s.offer(ms(t)), "{t}");
         }
-        assert!(s.offer(ms(1300))); // +1 s
-        assert!(!s.offer(ms(1340)));
-        assert!(!s.finished(ms(2000)));
-        assert!(s.offer(ms(2320))); // +2 s
-        assert!(s.finished(ms(2320)), "three frames taken");
+        for k in 1..LIVE_FRAMES as u64 {
+            assert!(!s.finished(ms(300 + 500 * k - 40)));
+            assert!(s.offer(ms(300 + 500 * k + 20)), "frame {k}");
+            assert!(!s.offer(ms(300 + 500 * k + 60)));
+        }
+        assert!(s.finished(ms(2400)), "five frames taken");
         assert!(!s.offer(ms(3400)));
     }
 
@@ -1019,9 +1417,246 @@ mod tests {
         let ms = Duration::from_millis;
         let mut s = Schedule::default();
         assert!(s.offer(ms(0)));
-        assert!(s.offer(ms(1000)));
+        assert!(s.offer(ms(500)));
         assert!(!s.finished(ms(2999)));
         assert!(s.finished(ms(3000)), "the +2 s frame is a second late");
+    }
+
+    fn pre(began: Instant, ago_ms: u64, f: &Arc<Frame>) -> (Instant, Arc<Frame>) {
+        (began - Duration::from_millis(ago_ms), f.clone())
+    }
+
+    #[test]
+    fn pre_event_frames_come_first_with_negative_times() {
+        let began = Instant::now();
+        let ring: Vec<_> = [1500, 1000, 500]
+            .iter()
+            .map(|&ago| pre(began, ago, &frame(1)))
+            .collect();
+        let live = vec![shot(0, 9), shot(500, 9)];
+        let shots = assemble(began, ring, live);
+        let times: Vec<_> = shots.iter().map(|s| s.t_ms).collect();
+        assert_eq!(times, [-1500, -1000, -500, 0, 500]);
+    }
+
+    #[test]
+    fn a_pre_event_frame_under_a_millisecond_old_is_still_before_the_event() {
+        let began = Instant::now();
+        let ring = vec![pre(began, 0, &frame(1))];
+        let shots = assemble(began, ring, vec![shot(0, 9)]);
+        let times: Vec<_> = shots.iter().map(|s| s.t_ms).collect();
+        assert_eq!(times, [-1, 0], "never 0, which means live");
+    }
+
+    #[test]
+    fn the_ring_frame_that_is_the_first_live_frame_is_not_repeated() {
+        let began = Instant::now();
+        let f = frame(5);
+        let ring = vec![pre(began, 1000, &frame(1)), pre(began, 30, &f)];
+        let live = vec![Shot { t_ms: 0, frame: f }];
+        assert_eq!(assemble(began, ring, live).len(), 2);
+    }
+
+    #[test]
+    fn stale_pre_event_frames_are_left_out() {
+        let began = Instant::now();
+        let ring = vec![pre(began, 60_000, &frame(1))];
+        assert_eq!(assemble(began, ring, vec![shot(0, 9)]).len(), 1);
+    }
+
+    #[test]
+    fn job_cap_drops_pre_event_frames_first_and_keeps_three() {
+        // Frame count: 5 live + 6 pre-event frames is over 8; the three oldest go.
+        let mut shots: Vec<Shot> = (-6..0).map(|i| shot(i * 500, 1)).collect();
+        shots.extend((0..5).map(|i| shot(i * 500, 1)));
+        cap_job(&mut shots);
+        assert_eq!(shots.len(), JOB_FRAMES);
+        assert_eq!(shots[0].t_ms, -1500, "the oldest were dropped");
+        assert_eq!(shots.iter().filter(|s| s.t_ms >= 0).count(), 5, "live stay");
+        // Bytes: five 20 MB frames are over 64 MB; pre-event frames all go, live stay.
+        let mut shots: Vec<Shot> = [-1000, -500, 0, 500, 1000, 1500, 2000]
+            .iter()
+            .map(|&t| Shot {
+                t_ms: t,
+                frame: big(20_000_000),
+            })
+            .collect();
+        cap_job(&mut shots);
+        assert_eq!(shots.len(), 5);
+        assert!(shots.iter().all(|s| s.t_ms >= 0));
+        // Never below three frames, even over the byte cap.
+        let mut shots: Vec<Shot> = [-1000, -500, 0]
+            .iter()
+            .map(|&t| Shot {
+                t_ms: t,
+                frame: big(30_000_000),
+            })
+            .collect();
+        cap_job(&mut shots);
+        assert_eq!(shots.len(), 3);
+    }
+
+    #[test]
+    fn a_queue_over_its_byte_cap_answers_busy() {
+        let shared = Shared::new();
+        let (tx, rx) = channel();
+        let heavy = |event| {
+            let mut j = job("a/ch0", event, false);
+            j.frames = vec![Shot {
+                t_ms: 0,
+                frame: big(60_000_000),
+            }];
+            j
+        };
+        submit(&shared, &tx, 1, heavy(1));
+        submit(&shared, &tx, 1, heavy(2));
+        assert!(rx.try_recv().is_err(), "120 MB fits in 160 MB");
+        submit(&shared, &tx, 1, heavy(3));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Msg::Done {
+                event: 3,
+                result: Err(_),
+                ..
+            })
+        ));
+        // Taking a job off frees its bytes.
+        assert!(shared.pop().is_some());
+        submit(&shared, &tx, 1, heavy(4));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn custom_limits_at_the_preset_values_judge_like_the_preset() {
+        let alerts = Alerts::default();
+        for (sens, preset) in [
+            (Sensitivity::Low, Preset::Low),
+            (Sensitivity::Normal, Preset::Normal),
+            (Sensitivity::High, Preset::High),
+        ] {
+            let mut labels = Labels {
+                sensitivity: sens,
+                ..Labels::default()
+            };
+            let plain = config_for(&labels, &alerts, "a/ch0");
+            labels.set_custom("a/ch0", Some(crate::settings::Tuning::from_preset(sens)));
+            let custom = config_for(&labels, &alerts, "a/ch0");
+            for i in 0..3 {
+                assert!(
+                    (plain.rules[i].score - custom.rules[i].score).abs() < 1e-6,
+                    "{preset:?}"
+                );
+                assert!((plain.rules[i].min_size - custom.rules[i].min_size).abs() < 1e-6);
+            }
+            assert_eq!(plain.movement, custom.movement);
+        }
+    }
+
+    #[test]
+    fn custom_limits_and_hd_crops_reach_the_check() {
+        let mut labels = Labels::default();
+        assert!(
+            config_for(&labels, &Alerts::default(), "a/ch0")
+                .crops
+                .enabled,
+            "crops are on by default and the preset has room for them"
+        );
+        let mut t = crate::settings::Tuning::from_preset(Sensitivity::Normal);
+        t.movement = 0.8;
+        t.vehicle.score = 0.9;
+        t.vehicle.min_size_pct = 20.0;
+        labels.set_custom("a/ch0", Some(t));
+        labels.hd_crops = false;
+        let cfg = config_for(&labels, &Alerts::default(), "a/ch0");
+        let v = cfg.rules[detect::Label::Vehicle as usize];
+        assert!((v.score - 0.9).abs() < 1e-6 && (v.min_size - 0.2).abs() < 1e-6);
+        assert!(!cfg.crops.enabled);
+        let detect::Movement::Track(p) = cfg.movement else {
+            panic!("the preset tracks movement");
+        };
+        assert_eq!(p.min_shift, 0.8);
+        // Another camera keeps the preset.
+        let other = config_for(&labels, &Alerts::default(), "a/ch1");
+        assert!(other.rules[detect::Label::Vehicle as usize].score < 0.9);
+    }
+
+    fn rig_with_worker() -> (tokio::runtime::Runtime, Labeler, Arc<AtomicBool>) {
+        let (rt, mut l) = labeler();
+        l.worker = Some(Worker {
+            epoch: 1,
+            shared: Shared::new(),
+        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        l.inflight.insert(
+            "a/ch0".into(),
+            Inflight {
+                event: 7,
+                cancel: cancel.clone(),
+                headless: false,
+            },
+        );
+        (rt, l, cancel)
+    }
+
+    #[test]
+    fn a_test_check_leaves_an_event_burst_and_the_merger_alone() {
+        let (_rt, mut l, burst_cancel) = rig_with_worker();
+        // A test with no video fails on its own, without touching the burst.
+        l.test("a/ch0".into(), None, CheckConfig::preset(Preset::Normal));
+        assert_eq!(
+            l.test_state("a/ch0"),
+            Some(&TestState::Failed("no video".into()))
+        );
+        assert!(!burst_cancel.load(Ordering::Relaxed));
+        assert_eq!(l.inflight["a/ch0"].event, 7);
+        assert!(l.poll().is_empty(), "no merger action from a failed test");
+        // A test result arrives: evidence only, flagged as a test.
+        l.tests.insert(
+            "a/ch0".into(),
+            Inflight {
+                event: 3,
+                cancel: Arc::new(AtomicBool::new(false)),
+                headless: false,
+            },
+        );
+        l.tx.send(Msg::Done {
+            epoch: 1,
+            key: "a/ch0".into(),
+            event: 3,
+            result: Ok((CheckReport::default(), None)),
+            ms: 5,
+            via: "test",
+            test: true,
+        })
+        .unwrap();
+        assert!(l.poll().is_empty(), "no merger action from a test result");
+        let ev = l.take_evidence();
+        assert_eq!(ev.len(), 1);
+        assert!(ev[0].test && ev[0].event.is_none());
+        assert!(l.test_state("a/ch0").is_none());
+        assert!(
+            !burst_cancel.load(Ordering::Relaxed),
+            "the burst still runs"
+        );
+        assert_eq!(l.inflight["a/ch0"].event, 7);
+    }
+
+    #[test]
+    fn cancelling_everything_also_stops_tests() {
+        let (_rt, mut l, _) = rig_with_worker();
+        let cancel = Arc::new(AtomicBool::new(false));
+        l.tests.insert(
+            "a/ch0".into(),
+            Inflight {
+                event: 1,
+                cancel: cancel.clone(),
+                headless: false,
+            },
+        );
+        l.test_states.insert("a/ch0".into(), TestState::Running);
+        l.cancel_all();
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(l.test_state("a/ch0").is_none());
     }
 
     #[test]
@@ -1049,10 +1684,11 @@ mod tests {
 
     fn labeler() -> (tokio::runtime::Runtime, Labeler) {
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .unwrap();
         let repaint: Repaint = Arc::new(|| {});
-        let l = Labeler::new(rt.handle().clone(), repaint);
+        let l = Labeler::new(rt.handle().clone(), repaint, Streams::default());
         (rt, l)
     }
 
@@ -1101,7 +1737,7 @@ mod tests {
             key: "a/ch0".into(),
             event,
             source: None,
-            params: Params::NORMAL,
+            cfg: CheckConfig::preset(Preset::Normal),
         });
         assert!(passes_person_as_camera(&l.poll()));
         assert!(l.inflight.is_empty(), "no ghost entry");
@@ -1120,6 +1756,7 @@ mod tests {
             Inflight {
                 event,
                 cancel: Arc::new(AtomicBool::new(false)),
+                headless: false,
             },
         );
         l.fail_worker("gone".into());
@@ -1147,6 +1784,127 @@ mod tests {
             old.stop();
             assert!(waiting.await.unwrap());
         });
+    }
+
+    fn headless_source() -> Option<FrameSource> {
+        let live = LiveOpts {
+            // TEST-NET-1: nothing answers here, and the spawned tasks never run anyway.
+            host: "192.0.2.1".parse().unwrap(),
+            port: 9,
+            user: "admin".into(),
+            password: Arc::new("not-a-real-password".into()),
+            channel: 0,
+            stream: StreamKind::Sub,
+            handle: None,
+            guard: pipeline::LoginGuard::new(false),
+        };
+        Some(FrameSource::Headless(headless_opts(&live, StreamKind::Sub)))
+    }
+
+    fn worker_labeler() -> (tokio::runtime::Runtime, Labeler) {
+        let (rt, mut l) = labeler();
+        l.worker = Some(Worker {
+            epoch: 1,
+            shared: Shared::new(),
+        });
+        (rt, l)
+    }
+
+    fn event_burst(source: Option<FrameSource>) -> Burst {
+        Burst {
+            key: "a/ch0".into(),
+            event: 1,
+            source,
+            cfg: CheckConfig::preset(Preset::Normal),
+        }
+    }
+
+    #[test]
+    fn a_check_reads_the_watchs_tile_instead_of_a_second_stream() {
+        let (_rt, mut l) = worker_labeler();
+        let watch = l
+            .streams
+            .start_watch("a/ch0", || Tile::new(1, "a/ch0".into()))
+            .unwrap();
+        l.start(event_burst(headless_source()));
+        assert!(!l.inflight["a/ch0"].headless, "no fetch of its own");
+        assert!(!watch.stopped(), "the watch's tile is left alone");
+        assert!(l.fetches.values().all(|c| c.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn the_watch_starts_no_tile_while_a_check_fetches_the_camera() {
+        let (_rt, mut l) = worker_labeler();
+        l.start(event_burst(headless_source()));
+        assert!(l.inflight["a/ch0"].headless);
+        let tile = || Tile::new(9, "a/ch0".into());
+        assert!(
+            l.streams.start_watch("a/ch0", tile).is_none(),
+            "fetch running"
+        );
+        l.forget_device("a/");
+        assert!(l.streams.start_watch("a/ch0", tile).is_some());
+    }
+
+    #[test]
+    fn an_events_fetch_cancels_a_test_that_fetches_the_same_camera() {
+        let (_rt, mut l) = worker_labeler();
+        l.test(
+            "a/ch0".into(),
+            headless_source(),
+            CheckConfig::preset(Preset::Normal),
+        );
+        let test_cancel = l.tests["a/ch0"].cancel.clone();
+        assert_eq!(l.test_state("a/ch0"), Some(&TestState::Running));
+        l.start(event_burst(headless_source()));
+        assert!(test_cancel.load(Ordering::Relaxed), "the test gave way");
+        assert_eq!(
+            l.test_state("a/ch0"),
+            Some(&TestState::Failed("cancelled by an event".into()))
+        );
+        assert!(l.tests.is_empty());
+        assert!(l.inflight["a/ch0"].headless, "the event runs");
+    }
+
+    #[test]
+    fn an_event_gets_the_slot_its_cancelled_test_frees() {
+        let (rt, mut l) = worker_labeler();
+        l.test(
+            "a/ch0".into(),
+            headless_source(),
+            CheckConfig::preset(Preset::Normal),
+        );
+        // The device's other slot: another camera's check.
+        let counter = l.fetches["a"].clone();
+        let other = Slot::take(&counter).expect("the second slot");
+        assert!(Slot::take(&counter).is_none(), "the device is at its limit");
+        l.start(event_burst(headless_source()));
+        assert!(l.failed.is_empty(), "not answered busy at once");
+        assert!(l.inflight["a/ch0"].headless, "the event is under way");
+        // The event task must not touch the network once it has its slot.
+        l.inflight["a/ch0"].cancel.store(true, Ordering::Relaxed);
+        rt.block_on(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+        let busy =
+            l.rx.try_iter()
+                .any(|m| matches!(m, Msg::Done { result: Err(w), .. } if w == "busy"));
+        assert!(
+            !busy,
+            "the event waited for the test's slot instead of failing"
+        );
+        drop(other);
+        assert_eq!(counter.load(Ordering::Relaxed), 0, "every slot given back");
+    }
+
+    #[test]
+    fn an_event_is_still_busy_when_no_cancelled_test_frees_a_slot() {
+        let (_rt, mut l) = worker_labeler();
+        let counter = l.fetches.entry("a".into()).or_default().clone();
+        let (_x, _y) = (Slot::take(&counter), Slot::take(&counter));
+        l.start(event_burst(headless_source()));
+        assert!(l.inflight.is_empty(), "answered at once, nothing in flight");
+        assert_eq!(l.failed, vec![("a/ch0".to_owned(), 1, "busy")]);
     }
 
     #[test]

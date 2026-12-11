@@ -142,6 +142,34 @@ for what you care about. It runs on your computer; no video leaves it. For each 
 **⚙ Settings → Alerts → Labels from** chooses whose labels to trust (the camera's own AI,
 nvrlink's, or both), and you can make it stricter or looser with **Sensitivity**.
 
+**AI labels you can trust:** when nvrlink labels a motion event, you can see why and
+change how strict it is.
+- **Boxes on the picture.** Turn on **Show detection boxes on tiles** (⚙ Settings → AI
+  labels) and a tile shows what the last check found for ten seconds: solid boxes for
+  what counted, grey dashed ones for what didn't, with the reason ("not moving", "too
+  small", "low score").
+- **Pictures in the alert list.** An alert nvrlink labelled shows a small picture of what
+  it saw. Click it to enlarge it, read the list of boxes, and **Save PNG** (boxes included)
+  to `Pictures/nvrlink`.
+- **Tune AI** is a tab next to Alerts in the right panel. Select a camera and pick Low,
+  Normal, High or **Custom** (how sure the detector must be, how big the object must be and
+  how far it must move, for people, vehicles and animals separately), which labels count,
+  and whether checks of a camera that isn't on screen use its sub-stream or main stream.
+  **Test now** checks the camera right away and shows the result, so you can try a change
+  without waiting for an event.
+- **Always watch** (per camera, in Tune AI) is for a camera whose own motion detection
+  misses things: nvrlink watches its picture for movement itself, a few times a second, and
+  runs a check when it sees some. It only starts checks; it never raises plain motion
+  alerts. Up to four cameras per device; ⚙ Settings → AI labels shows what it costs.
+- **Before and after.** nvrlink keeps the last second or so of each camera that uses its
+  labels, so a check also sees what came into view just before the alert. Small, far-away
+  objects are checked closer up (both switchable under ⚙ Settings → AI labels).
+- **Speed.** ⚙ Settings → AI labels sets how many processor threads the detector may use
+  (Auto is half your cores, at most 4).
+- **The log.** Every check is written to nvrlink's log file, one line for the verdict and
+  one per picture with its boxes, so a surprising alert (or a missing one) can be
+  explained afterwards. Switch it off in the same place.
+
 **Pan/tilt and talk buttons** only appear on cameras that can do it. If nvrlink gets a
 camera wrong, set it to **Always show** or **Never show** in **⚙ Settings → Devices →
 Controls**.

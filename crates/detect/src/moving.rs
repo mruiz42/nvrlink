@@ -79,21 +79,19 @@ impl Params {
     };
 }
 
-/// Whether the pixels inside `bbox` (`[x0, y0, x1, y1]`, frame pixels) differ between two
-/// frames by at least `threshold` (mean absolute luma difference).
-///
-/// Returns `true` when it can't tell, so a doubtful event is kept rather than silently
-/// dropped: when the frames have different sizes, or the box covers no pixels.
-pub fn box_changed(a: &Luma, b: &Luma, bbox: [f32; 4], threshold: f32) -> bool {
+/// Mean absolute luma difference between two frames inside `bbox` (`[x0, y0, x1, y1]`, frame
+/// pixels), or `None` when it can't be measured: the frames have different sizes, or the box
+/// covers no pixels.
+pub fn box_diff(a: &Luma, b: &Luma, bbox: [f32; 4]) -> Option<f32> {
     if a.width != b.width || a.height != b.height {
-        return true;
+        return None;
     }
     let x0 = bbox[0].floor().clamp(0.0, a.width as f32) as usize;
     let x1 = bbox[2].ceil().clamp(0.0, a.width as f32) as usize;
     let y0 = bbox[1].floor().clamp(0.0, a.height as f32) as u32;
     let y1 = bbox[3].ceil().clamp(0.0, a.height as f32) as u32;
     if x1 <= x0 || y1 <= y0 {
-        return true;
+        return None;
     }
     let diff: u64 = (y0..y1)
         .map(|y| {
@@ -105,7 +103,16 @@ pub fn box_changed(a: &Luma, b: &Luma, bbox: [f32; 4], threshold: f32) -> bool {
         })
         .sum();
     let pixels = ((x1 - x0) as u64) * u64::from(y1 - y0);
-    diff as f32 / pixels as f32 >= threshold
+    Some(diff as f32 / pixels as f32)
+}
+
+/// Whether the pixels inside `bbox` (`[x0, y0, x1, y1]`, frame pixels) differ between two
+/// frames by at least `threshold` (mean absolute luma difference).
+///
+/// Returns `true` when it can't tell, so a doubtful event is kept rather than silently
+/// dropped: when the frames have different sizes, or the box covers no pixels.
+pub fn box_changed(a: &Luma, b: &Luma, bbox: [f32; 4], threshold: f32) -> bool {
+    box_diff(a, b, bbox).is_none_or(|d| d >= threshold)
 }
 
 /// One captured frame with what the detector found in it.
