@@ -3,6 +3,7 @@
 mod alerts;
 mod app;
 mod audio;
+mod cache;
 mod clips;
 mod clock;
 mod creds;
