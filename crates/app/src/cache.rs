@@ -1247,36 +1247,40 @@ mod tests {
 
     #[test]
     fn the_folder_is_the_os_cache_location() {
+        // Bases must be absolute on the OS running the test: "/home/u" has no drive letter, so
+        // on Windows it is relative and would be refused.
+        let root = PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" });
+        let at = |p: &str| root.join(p);
         let env = |k: &str| match k {
-            "HOME" => Some(PathBuf::from("/home/u")),
-            "XDG_CACHE_HOME" => Some(PathBuf::from("/xdg")),
-            "LOCALAPPDATA" => Some(PathBuf::from("/local")),
+            "HOME" => Some(at("home/u")),
+            "XDG_CACHE_HOME" => Some(at("xdg")),
+            "LOCALAPPDATA" => Some(at("local")),
             _ => None,
         };
         let tail = |p: Option<PathBuf>| p.unwrap();
         assert_eq!(
             tail(cache_dir_from(Os::Mac, env)),
-            Path::new("/home/u/Library/Caches/nvrlink/event-clips")
+            at("home/u/Library/Caches/nvrlink/event-clips")
         );
         assert_eq!(
             tail(cache_dir_from(Os::Windows, env)),
-            Path::new("/local/nvrlink/cache/event-clips")
+            at("local/nvrlink/cache/event-clips")
         );
         assert_eq!(
             tail(cache_dir_from(Os::Other, env)),
-            Path::new("/xdg/nvrlink/event-clips")
+            at("xdg/nvrlink/event-clips")
         );
         // XDG_CACHE_HOME unset or relative: fall back to ~/.cache.
-        let home_only = |k: &str| (k == "HOME").then(|| PathBuf::from("/home/u"));
+        let home_only = |k: &str| (k == "HOME").then(|| at("home/u"));
         let relative = |k: &str| match k {
-            "HOME" => Some(PathBuf::from("/home/u")),
+            "HOME" => Some(at("home/u")),
             "XDG_CACHE_HOME" => Some(PathBuf::from("rel")),
             _ => None,
         };
         for e in [&home_only as &dyn Fn(&str) -> Option<PathBuf>, &relative] {
             assert_eq!(
                 tail(cache_dir_from(Os::Other, e)),
-                Path::new("/home/u/.cache/nvrlink/event-clips")
+                at("home/u/.cache/nvrlink/event-clips")
             );
         }
     }
