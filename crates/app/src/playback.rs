@@ -434,6 +434,127 @@ impl Playback {
         self.shared.lock().unwrap().offset
     }
 
+    /// One local day of footage for `NVRLINK_FAKE_PLAYBACK`. No connection: the calendar,
+    /// the coloured marks and the event list render from this, while file clips keep
+    /// playing in the tiles. The playhead sits a few minutes ago and the timeline is
+    /// zoomed to a few hours around it, so the marks are wide enough to see.
+    pub fn seed_demo(&mut self, keys: &[ChannelKey]) {
+        if keys.is_empty() {
+            return;
+        }
+        let offset = clock::display_offset();
+        let now = clock::now_local(offset);
+        let today = Day::from_local(now);
+        let yesterday = today.add_days(-1);
+        let into = (now - today.start()).clamp(0, 86_399);
+        // Stay on today. Early in the day there is less to show; the marks still
+        // sit before the playhead.
+        let play_into = if into > 25 * 60 {
+            into - 20 * 60
+        } else {
+            (into.max(15 * 60) / 2).clamp(60, 86_399)
+        };
+        let playhead = today.start() + play_into;
+        let len = 4.0 * 3600.0;
+        let view_start = (play_into as f32 - len * 0.72).clamp(0.0, 86_400.0 - len);
+        self.day = Some(today);
+        self.month = Some(today.first_of_month());
+        self.playhead = playhead;
+        self.started = Instant::now();
+        self.last_pos = None;
+        self.last_seen = None;
+        self.choosing_start = None;
+        self.seeking = None;
+        self.pending_seek = None;
+        self.pending_day = None;
+        self.notice = None;
+        self.view = (view_start, len);
+
+        let kinds = [Kind::Person, Kind::Vehicle, Kind::Animal, Kind::Motion];
+        let window_lo = today.start() + view_start as i64 + 10 * 60;
+        let window_hi = playhead - 90;
+        let span = (window_hi - window_lo).max(1);
+        let nkeys = keys.len() as i64;
+
+        let mut rec_today = HashMap::new();
+        let mut rec_yest = HashMap::new();
+        let mut ev_today = HashMap::new();
+        let mut ev_yest = HashMap::new();
+        for (i, key) in keys.iter().enumerate() {
+            let i = i as i64;
+            rec_today.insert(
+                key.clone(),
+                vec![demo_recording(today.start(), today.start() + 86_399)],
+            );
+            rec_yest.insert(
+                key.clone(),
+                vec![demo_recording(
+                    yesterday.start(),
+                    yesterday.start() + 86_399,
+                )],
+            );
+            let mut evs = Vec::new();
+            for k in 0..2 {
+                let slot = (k * nkeys + i + 1) as f32 / (2.0 * nkeys as f32 + 1.0);
+                let at = window_lo + (span as f32 * slot) as i64;
+                let dur = 3 * 60 + k * 90;
+                if at > today.start() && at + 30 < playhead {
+                    evs.push(Event {
+                        start: at,
+                        end: (at + dur).min(playhead - 10).max(at + 30),
+                        kind: kinds[(i as usize + k as usize) % kinds.len()],
+                    });
+                }
+            }
+            if evs.is_empty() {
+                let at = today.start() + play_into.saturating_sub(3 * 60).max(30);
+                evs.push(Event {
+                    start: at,
+                    end: at + 90,
+                    kind: kinds[i as usize % kinds.len()],
+                });
+            }
+            ev_today.insert(key.clone(), evs);
+            let y_at = yesterday.start() + 19 * 3600 + i * 20 * 60;
+            ev_yest.insert(
+                key.clone(),
+                vec![Event {
+                    start: y_at,
+                    end: y_at + 3 * 60,
+                    kind: kinds[(i as usize + 2) % kinds.len()],
+                }],
+            );
+        }
+
+        let mut dots = BTreeSet::new();
+        for back in [0_i64, 1, 2, 4, 7, 11] {
+            let d = today.add_days(-back);
+            if d.year == today.year && d.month == today.month {
+                dots.insert(d.day);
+            }
+        }
+        let mut months = HashMap::new();
+        months.insert(today.first_of_month(), dots);
+        if yesterday.first_of_month() != today.first_of_month() {
+            months
+                .entry(yesterday.first_of_month())
+                .or_default()
+                .insert(yesterday.day);
+        }
+
+        let mut s = self.shared.lock().unwrap();
+        s.offset = Some(offset);
+        s.recordings.insert(today, rec_today);
+        s.recordings.insert(yesterday, rec_yest);
+        s.events.insert(today, ev_today);
+        s.events.insert(yesterday, ev_yest);
+        s.month_days.extend(months);
+        s.empty_days.remove(&today);
+        s.empty_days.remove(&yesterday);
+        s.loading.clear();
+        s.error = None;
+    }
+
     /// Current playback position: what the tiles report, else extrapolated. New
     /// pipelines start here, so it must not run ahead of the tiles already playing.
     pub fn position(&self) -> i64 {
@@ -1576,6 +1697,19 @@ fn duration(secs: i64) -> String {
     }
 }
 
+/// A scheduled recording for [`Playback::seed_demo`]: the blue bar events sit on.
+fn demo_recording(start: i64, end: i64) -> Recording {
+    Recording {
+        name: "demo".into(),
+        start: to_xml(start),
+        end: to_xml(end),
+        size: 0,
+        record_types: vec!["sched".into()],
+        has_audio: false,
+        stream: bc::bc_protocol::StreamKind::Sub,
+    }
+}
+
 /// Timeline colour for a recording, by its most interesting trigger.
 fn record_color(types: &[String]) -> Color32 {
     let has = |t: &str| types.iter().any(|x| x == t);
@@ -1601,6 +1735,28 @@ mod tests {
         // No cameras: nothing connects.
         let pb = Playback::new(&vec![], rt.handle(), Arc::new(|| {}));
         (rt, pb)
+    }
+
+    #[test]
+    fn a_scripted_day_survives_the_lookup_pass() {
+        let (rt, mut pb) = idle_playback();
+        let keys = ["cam-a".to_string(), "cam-b".to_string()];
+        pb.seed_demo(&keys);
+        assert!(pb.ready());
+        let day = pb.day.expect("seeded day");
+        let pos = pb.position();
+        assert!(
+            (day.start()..day.start() + 86_400).contains(&pos),
+            "playhead {pos} left {day:?}"
+        );
+        // The empty camera list is what `--file` playback has: the lookup must not
+        // wipe the scripted day or report that nothing was recorded.
+        let repaint: pipeline::Repaint = Arc::new(|| {});
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        assert!(pb.notice.is_none());
+        assert!(!pb.busy());
+        let rows: Vec<_> = keys.iter().map(|k| (k.clone(), k.clone())).collect();
+        assert!(pb.items(&rows).len() >= 2);
     }
 
     #[test]

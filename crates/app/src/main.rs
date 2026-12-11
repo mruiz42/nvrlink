@@ -74,6 +74,8 @@ OPTIONS:
                              (account, video, display, alerts or about)
     --open-panel <TAB>       Developer aid: open the right panel on this tab
                              (alerts or tune)
+    --test-minimize <A:B>    Developer aid: minimize the window A seconds after start and
+                             bring it back B seconds later
     --screenshot <PATH>      Save a PPM screenshot after --screenshot-after seconds, then exit
     --screenshot-after <S>   [default: 5]
 
@@ -98,6 +100,8 @@ struct Args {
     open_settings: Option<settings_ui::Section>,
     open_panel: Option<app::RightTab>,
     test_drag: Option<String>,
+    /// Seconds until the window is minimized, then until it is brought back.
+    test_minimize: Option<(f32, f32)>,
     screenshot: Option<PathBuf>,
     screenshot_after: f32,
 }
@@ -132,6 +136,7 @@ fn parse_args() -> Result<Args> {
         open_settings: None,
         open_panel: None,
         test_drag: None,
+        test_minimize: None,
         screenshot: None,
         screenshot_after: 5.0,
     };
@@ -184,6 +189,14 @@ fn parse_args() -> Result<Args> {
                 );
             }
             "--test-drag" => a.test_drag = Some(val()?),
+            "--test-minimize" => {
+                let v = val()?;
+                let parsed = v
+                    .split_once(':')
+                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                a.test_minimize =
+                    Some(parsed.with_context(|| format!("--test-minimize wants A:B, got {v}"))?);
+            }
             "--screenshot" => a.screenshot = Some(PathBuf::from(val()?)),
             "--screenshot-after" => a.screenshot_after = val()?.parse()?,
             "-h" | "--help" => {
@@ -269,7 +282,8 @@ fn main() -> Result<()> {
     };
     let keys: Vec<String> = channels.iter().map(|c| c.key.clone()).collect();
     let arrange_opts = ArrangeOpts {
-        fresh: args.fresh,
+        // A screenshot never reuses a saved layout.
+        fresh: args.fresh || args.screenshot.is_some(),
         layout: args.layout.clone(),
         page: args.page,
     };
@@ -277,7 +291,8 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("nvrlink")
-            .with_inner_size([1280.0, 800.0]),
+            .with_inner_size([1280.0, 800.0])
+            .with_icon(app_icon()),
         renderer: eframe::Renderer::Wgpu,
         multisampling: 0,
         depth_buffer: 0,
@@ -307,20 +322,40 @@ fn main() -> Result<()> {
             render::VideoRenderer::install(&rs);
             let ctx = cc.egui_ctx.clone();
             let repaint: pipeline::Repaint = Arc::new(move || ctx.request_repaint());
+            // `--test-minimize`: from a thread of its own, so it works whatever the app
+            // does (or doesn't do) while its window is hidden.
+            if let Some((after, hold)) = args.test_minimize {
+                let ctx = cc.egui_ctx.clone();
+                std::thread::spawn(move || {
+                    let root = egui::ViewportId::ROOT;
+                    std::thread::sleep(Duration::from_secs_f32(after));
+                    eprintln!("test minimize: minimizing");
+                    ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(true));
+                    std::thread::sleep(Duration::from_secs_f32(hold));
+                    eprintln!("test minimize: bringing the window back");
+                    ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(false));
+                });
+            }
 
             let last: Option<login::Remembered> = cc
                 .storage
                 .and_then(|s| eframe::get_value(s, login::STORAGE_KEY));
             // Devices signed in to before; from 0.4 and earlier, the one last connection.
-            let known: Vec<login::Remembered> = cc
-                .storage
-                .and_then(|s| eframe::get_value(s, login::DEVICES_KEY))
-                .unwrap_or_else(|| {
-                    last.iter()
-                        .filter(|r| !r.host.is_empty())
-                        .cloned()
-                        .collect()
-                });
+            // A screenshot starts from defaults: the saved device list, settings and
+            // panels belong to whoever last used the app, and the picture should not.
+            let shot = args.screenshot.is_some();
+            let known: Vec<login::Remembered> = if shot {
+                Vec::new()
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value(s, login::DEVICES_KEY))
+                    .unwrap_or_else(|| {
+                        last.iter()
+                            .filter(|r| !r.host.is_empty())
+                            .cloned()
+                            .collect()
+                    })
+            };
             // 0.4 kept one arrangement per device: carry the last device's over once.
             let old_key = last
                 .as_ref()
@@ -352,18 +387,29 @@ fn main() -> Result<()> {
                 }
                 login::LoginForm::new(r, connect_opts)
             });
-            let sidebar = cc
-                .storage
-                .and_then(|s| eframe::get_value::<bool>(s, "sidebar"))
-                .unwrap_or(true);
-            let panel_open = cc
-                .storage
-                .and_then(|s| eframe::get_value::<bool>(s, "panel"))
-                .unwrap_or(true);
-            let settings: settings::Settings = cc
-                .storage
-                .and_then(|s| eframe::get_value(s, settings::STORAGE_KEY))
-                .unwrap_or_default();
+            let sidebar = if shot {
+                true
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value::<bool>(s, "sidebar"))
+                    .unwrap_or(true)
+            };
+            // Closed unless --open-panel asks for it (App::new ors that in). The saved
+            // choice would otherwise decide whether the alerts list covers the grid.
+            let panel_open = if shot {
+                false
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value::<bool>(s, "panel"))
+                    .unwrap_or(true)
+            };
+            let settings: settings::Settings = if shot {
+                settings::Settings::default()
+            } else {
+                cc.storage
+                    .and_then(|s| eframe::get_value(s, settings::STORAGE_KEY))
+                    .unwrap_or_default()
+            };
 
             Ok(Box::new(app::App::new(app::Init {
                 channels,
@@ -398,6 +444,27 @@ fn main() -> Result<()> {
         Err(e) => log::error!("nvrlink stopped with an error: {e:#}"),
     }
     result
+}
+
+/// The window icon (`ci/make-icon.py`). 256px is enough for the Dock and the taskbar;
+/// the `.app` and the `.exe` carry the full set.
+fn app_icon() -> egui::IconData {
+    let bytes = include_bytes!("../../../assets/icon/256.png");
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes[..]));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().expect("nvrlink icon is a png");
+    let mut buf = vec![0; reader.output_buffer_size().expect("icon size")];
+    let info = reader.next_frame(&mut buf).expect("nvrlink icon frame");
+    assert_eq!(
+        info.color_type,
+        png::ColorType::Rgba,
+        "nvrlink icon png is rgba"
+    );
+    egui::IconData {
+        rgba: buf[..info.buffer_size()].to_vec(),
+        width: info.width,
+        height: info.height,
+    }
 }
 
 #[cfg(test)]

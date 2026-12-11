@@ -24,7 +24,7 @@ export CARGO_TARGET_DIR="$ROOT/target/dist"
 REMAP="--remap-path-prefix=$HOME=~ --remap-path-prefix=$ROOT=nvrlink"
 
 sha() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
-docs=(LICENSE README.md NOTICE.md CHANGELOG.md)
+docs=(LICENSE README.md NOTICE.md CHANGELOG.md SECURITY.md)
 
 case "$(uname -s)" in
 Linux)
@@ -37,6 +37,9 @@ Linux)
     cp "$CARGO_TARGET_DIR/release/nvrlink" "$dir/"
     for l in avcodec avformat avutil swscale; do cp -P "$FF"/lib/lib$l.so* "$dir/lib/"; done
     cp "${docs[@]}" "$dir/"
+    # Desktop icon sizes. The AUR package installs these into hicolor.
+    mkdir -p "$dir/icons"
+    for s in 32 48 128 256; do cp "$ROOT/assets/icon/$s.png" "$dir/icons/$s.png"; done
     tar czf "$OUT/$name.tar.gz" -C "$OUT" "$name"
     (cd "$OUT" && sha "$name.tar.gz" > "$name.tar.gz.sha256")
     echo "$OUT/$name.tar.gz"
@@ -49,6 +52,8 @@ Darwin)
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
     cp "$CARGO_TARGET_DIR/release/nvrlink" "$app/Contents/MacOS/"
+    # Finder and the Dock. iconutil reads the iconset ci/make-icon.py writes.
+    iconutil -c icns "$ROOT/assets/icon/nvrlink.iconset" -o "$app/Contents/Resources/nvrlink.icns"
     for l in avcodec avformat avutil swscale; do cp -P "$FF"/lib/lib$l*.dylib "$app/Contents/Frameworks/"; done
     cp "${docs[@]}" "$app/Contents/Resources/"
     cat > "$app/Contents/Info.plist" <<EOF
@@ -62,6 +67,7 @@ Darwin)
     <key>CFBundleVersion</key><string>$VERSION</string>
     <key>CFBundleShortVersionString</key><string>$VERSION</string>
     <key>CFBundleExecutable</key><string>nvrlink</string>
+    <key>CFBundleIconFile</key><string>nvrlink</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>

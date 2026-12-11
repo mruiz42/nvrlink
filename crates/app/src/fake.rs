@@ -74,6 +74,21 @@ pub fn watch_requested() -> bool {
     std::env::var("NVRLINK_FAKE_WATCH").is_ok_and(|v| v == "1")
 }
 
+const PLAYBACK_ENV: &str = "NVRLINK_FAKE_PLAYBACK";
+
+/// `NVRLINK_FAKE_PLAYBACK=1` (honoured only with `--file` clips and no device, see the
+/// call site): the timeline, calendar and event list show a scripted day. Nothing connects.
+pub fn playback_requested() -> bool {
+    match std::env::var(PLAYBACK_ENV).ok().as_deref() {
+        None => false,
+        Some("1") => true,
+        Some(v) => {
+            log::warn!("{PLAYBACK_ENV}={v} isn't 1; ignored");
+            false
+        }
+    }
+}
+
 /// The camera that gets the injected motion and counts as having no AI: the first clip.
 pub fn no_ai_key(clips: usize) -> String {
     clip_key(0, clips)
