@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.1 (unreleased)
+
+### What's new
+- **⚙ Settings → What's new** lists what changed in each version, newest first. The
+  version you're running is open and highlighted; older ones fold away. It's this
+  changelog, built into the app, so it always matches the version you have.
+
 ## 0.6.0 (2026-12-10)
 
 ### AI labels on your computer (#11)

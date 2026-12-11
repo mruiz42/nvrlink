@@ -7,6 +7,7 @@ use detect::{MODELS, ModelSpec};
 
 use crate::alerts::AiCaps;
 use crate::app::ERROR_TEXT;
+use crate::changelog;
 use crate::layout::Pin;
 use crate::model::{LoadStatus, ModelState};
 use crate::playback::Kind;
@@ -22,6 +23,7 @@ pub enum Section {
     Display,
     Alerts,
     Labels,
+    WhatsNew,
     About,
 }
 
@@ -34,17 +36,19 @@ impl Section {
             "display" => Section::Display,
             "alerts" => Section::Alerts,
             "labels" | "ai" => Section::Labels,
+            "whats-new" | "changelog" => Section::WhatsNew,
             "about" => Section::About,
             _ => return None,
         })
     }
 
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Section::Account,
         Section::Video,
         Section::Display,
         Section::Alerts,
         Section::Labels,
+        Section::WhatsNew,
         Section::About,
     ];
     fn label(self) -> &'static str {
@@ -54,6 +58,7 @@ impl Section {
             Section::Display => "Display",
             Section::Alerts => "Alerts",
             Section::Labels => "AI labels",
+            Section::WhatsNew => "What's new",
             Section::About => "About",
         }
     }
@@ -255,6 +260,7 @@ pub fn show(
                         Section::Display => display(ui, s),
                         Section::Alerts => alerts(ui, s, cx),
                         Section::Labels => labels(ui, &mut s.labels, cx, &mut action),
+                        Section::WhatsNew => whats_new(ui),
                         Section::About => about(ui),
                     }
                 });
@@ -714,6 +720,47 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
             });
         }
     });
+}
+
+/// The changelog built into the app: this version open, the others folded.
+fn whats_new(ui: &mut egui::Ui) {
+    title(ui, "What's new");
+    help(ui, "What changed in each version of nvrlink, newest first.");
+    ui.add_space(6.0);
+    let running = env!("CARGO_PKG_VERSION");
+    let releases = &*changelog::RELEASES;
+    // Open this version's notes and anything listed above them: a build from main (such as
+    // the AUR's nvrlink-git) already has the "unreleased" changes. Unknown version: newest.
+    let open = releases
+        .iter()
+        .position(|r| r.version == running)
+        .unwrap_or(0);
+    for (i, r) in releases.iter().enumerate() {
+        let mut head = RichText::new(match &r.when {
+            Some(when) => format!("{}  ·  {when}", r.version),
+            None => r.version.clone(),
+        })
+        .size(15.0)
+        .strong();
+        if r.version == running {
+            head = head.color(ACCENT);
+        }
+        let header = egui::CollapsingHeader::new(head)
+            .id_salt(("whats-new", &r.version))
+            .default_open(i <= open)
+            .show(ui, |ui| changelog::show_release(ui, r));
+        if r.version == running {
+            header
+                .header_response
+                .on_hover_text("The version you're running");
+        }
+        ui.add_space(4.0);
+    }
+    ui.add_space(6.0);
+    ui.hyperlink_to(
+        "All releases and downloads",
+        "https://github.com/mruiz42/nvrlink/releases",
+    );
 }
 
 fn about(ui: &mut egui::Ui) {
