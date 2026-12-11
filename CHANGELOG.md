@@ -55,6 +55,27 @@
   Always show or Never show. Talk set to Always show on a camera that offered no
   two-way audio says so when pressed.
 
+### Playback
+- A click on the timeline, or on an event, right after picking another day stays where
+  you clicked. It used to jump to the day's first recording, usually midnight, once that
+  day's list had loaded (#24).
+- Playing past midnight, the timeline and the calendar move on to the new day, and the
+  time under the controls shows the playhead's own date.
+- **Playback opens on the camera you were watching:** the one on screen in single view,
+  else the outlined one on the page you're on, else the first camera on that page. It
+  used to open the camera clicked last, even one on another page.
+- **The event list follows the time you pick:** a click on the timeline, or ±30 s,
+  scrolls the list to the nearest event. Stepping with ↑ / ↓ to an event that is off
+  screen now scrolls to it too.
+
+### With the window minimized or covered
+- Alerts, AI checks, the cameras of a device that finishes signing in, and playback keep
+  working while the window is minimized, fully covered by other windows or on another
+  workspace. All of that used to wait until the window was shown again. A pan/tilt move
+  or talk that was being held stops when the window goes out of sight.
+- When the window comes back after ten seconds or more, the log notes how long it was out
+  of sight and how much video and sound arrived meanwhile.
+
 ### Probe
 - `nvrlink-probe abilities` lists the PTZ and two-way-audio ability entries, the preset
   count and the talk reply per channel; the default run prints each channel's `aitype`.

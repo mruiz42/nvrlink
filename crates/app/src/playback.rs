@@ -206,6 +206,9 @@ pub struct Playback {
     selected: Option<(ChannelKey, i64)>,
     /// Scroll the event list to the selection on the next frame.
     scroll_to_selected: bool,
+    /// Scroll the event list to the event nearest this time on the next frame (set by a
+    /// seek, so the list keeps up with a time picked on the timeline).
+    scroll_near: Option<i64>,
     /// Where to start once the device clock is known (instead of five minutes ago).
     start_at: Option<i64>,
     /// A camera whose event was just picked: the app shows it alone (taken each frame).
@@ -229,6 +232,26 @@ pub struct Item {
     pub start: i64,
     pub end: i64,
     pub kind: Kind,
+}
+
+/// The item nearest `t`: one that covers it, else the one whose start or end is closest
+/// (the later one on a tie). None for an empty list.
+fn nearest(items: &[Item], t: i64) -> Option<usize> {
+    // Items are newest first, so on a tie `min_by_key` keeps the later one.
+    items
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, i)| {
+            let end = i.end.max(i.start);
+            if t < i.start {
+                i.start - t
+            } else if t > end {
+                t - end
+            } else {
+                0
+            }
+        })
+        .map(|(n, _)| n)
 }
 
 /// Events of the shown kinds on the given cameras (key, name), newest first. Events of the
@@ -380,6 +403,7 @@ impl Playback {
             show: [true; 4],
             selected: None,
             scroll_to_selected: false,
+            scroll_near: None,
             start_at: None,
             choosing_start: None,
             focus_request: None,
@@ -576,6 +600,7 @@ impl Playback {
     pub fn report_position(&mut self, pos: Option<i64>) {
         match pos {
             Some(p) => {
+                self.follow_day(p);
                 self.last_pos = Some(p);
                 self.last_seen = Some((p, Instant::now()));
             }
@@ -584,12 +609,51 @@ impl Playback {
         }
     }
 
+    /// Playback ran from the day shown into a later one (past midnight, or on to a next
+    /// recording days later): the timeline and the calendar go with it. Before this the
+    /// playhead left the timeline and the readout kept the old date, so the time seemed
+    /// to fall back to 00:00. A day picked in the calendar while playback is on another
+    /// one stays as picked.
+    ///
+    /// Only forwards. A seek to the first seconds of a day starts at the key frame before
+    /// it, which can be late on the day before: that must not flip the timeline back.
+    fn follow_day(&mut self, pos: i64) {
+        let from = Day::from_local(self.last_seen.map_or(self.playhead, |(p, _)| p));
+        let to = Day::from_local(pos);
+        if to <= from || self.day != Some(from) {
+            return;
+        }
+        self.day = Some(to);
+        if self.month == Some(from.first_of_month()) {
+            self.month = Some(to.first_of_month());
+        }
+        // A zoomed-in timeline moves to where the playhead is now.
+        let (start, len) = self.view;
+        let into = (pos - to.start()) as f32;
+        if !(start..=start + len).contains(&into) {
+            self.view.0 = (into - len * 0.1).clamp(0.0, 86_400.0 - len);
+        }
+    }
+
+    /// A day was picked in the calendar: show it now, and play from its first recording
+    /// once its list has loaded (see `update`).
+    fn pick_day(&mut self, day: Day) {
+        self.day = Some(day);
+        self.pending_day = Some(day);
+        self.notice = None;
+    }
+
     /// Seek, unless a previous seek is still loading: then remember `t` and apply it when
     /// video arrives (see [`Playback::settle`]).
     pub fn seek(&mut self, t: i64) {
         // Moving the playhead by hand leaves the selected event behind (`select` sets it
         // again after seeking).
         self.selected = None;
+        // It also replaces the jump to a just-picked day's first recording. That jump
+        // waits for the day's list, which takes a while with several cameras; left in
+        // place, it took playback back to the start of the day seconds after this seek.
+        self.pending_day = None;
+        self.scroll_near = Some(t);
         if self.is_seeking() {
             self.pending_seek = Some(t);
             return;
@@ -1036,10 +1100,7 @@ impl Playback {
                         p.circle_filled(rect.center_bottom() - vec2(0.0, 2.5), 1.6, ACCENT);
                     }
                     if resp.clicked() {
-                        // Show the day now; jump to its first recording once listed.
-                        self.day = Some(day);
-                        self.pending_day = Some(day);
-                        self.notice = None;
+                        self.pick_day(day);
                     }
                     if (u32::from(first) + u32::from(d)) % 7 == 0 {
                         ui.end_row();
@@ -1237,66 +1298,74 @@ impl Playback {
             .iter()
             .position(|i| (i.start - 2..=i.end.max(i.start + 3)).contains(&pos));
         let current = items.iter().position(|i| self.is_selected(i)).or(playing);
-        let scroll = std::mem::take(&mut self.scroll_to_selected);
+        let near = self.scroll_near.take();
+        let scroll_to = if std::mem::take(&mut self.scroll_to_selected) {
+            current
+        } else {
+            near.and_then(|t| nearest(&items, t))
+        };
         let row_h = 36.0;
         let mut clicked = None;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, items.len(), |ui, range| {
-                for i in range {
-                    let it = &items[i];
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                    let p = ui.painter();
-                    let selected = current == Some(i);
-                    if selected {
-                        p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.35));
-                    } else if resp.hovered() {
-                        p.rect_filled(rect, 4.0, Color32::from_white_alpha(12));
-                    }
-                    p.rect_filled(
-                        Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(4.0, row_h - 12.0)),
-                        2.0,
-                        it.kind.color(),
-                    );
-                    p.text(
-                        rect.min + vec2(16.0, 4.0),
-                        Align2::LEFT_TOP,
-                        format!("{}  {}", hms(it.start), it.kind.label()),
-                        FontId::proportional(13.0),
-                        Color32::from_gray(225),
-                    );
-                    let dur = (it.end - it.start).max(1);
-                    p.text(
-                        rect.min + vec2(16.0, 20.0),
-                        Align2::LEFT_TOP,
-                        format!("{} · {}", it.camera, duration(dur)),
-                        FontId::proportional(11.5),
-                        Color32::from_gray(150),
-                    );
-                    if resp.clicked() {
-                        clicked = Some(it.clone());
-                    }
-                    if selected && scroll {
-                        resp.scroll_to_me(Some(egui::Align::Center));
-                    }
-                    resp.context_menu(|ui| {
-                        if ui
-                            .button("Save clip")
-                            .on_hover_text("This event in HD, with 5 s either side")
-                            .clicked()
-                        {
-                            self.request_clip(
-                                Some(it.key.clone()),
-                                it.start - 5,
-                                it.end.max(it.start) + 5,
-                            );
-                            ui.close();
-                        }
-                    });
-                    resp.on_hover_cursor(CursorIcon::PointingHand);
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if let Some(i) = scroll_to {
+            // `show_rows` lays out only the rows on screen, so a row further down cannot
+            // scroll itself into view: set the offset that centres row `i` instead.
+            let step = row_h + ui.spacing().item_spacing.y;
+            let view = ui.available_height();
+            area = area.vertical_scroll_offset((i as f32 * step - (view - row_h) / 2.0).max(0.0));
+        }
+        area.show_rows(ui, row_h, items.len(), |ui, range| {
+            for i in range {
+                let it = &items[i];
+                let (rect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                let p = ui.painter();
+                let selected = current == Some(i);
+                if selected {
+                    p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.35));
+                } else if resp.hovered() {
+                    p.rect_filled(rect, 4.0, Color32::from_white_alpha(12));
                 }
-            });
+                p.rect_filled(
+                    Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(4.0, row_h - 12.0)),
+                    2.0,
+                    it.kind.color(),
+                );
+                p.text(
+                    rect.min + vec2(16.0, 4.0),
+                    Align2::LEFT_TOP,
+                    format!("{}  {}", hms(it.start), it.kind.label()),
+                    FontId::proportional(13.0),
+                    Color32::from_gray(225),
+                );
+                let dur = (it.end - it.start).max(1);
+                p.text(
+                    rect.min + vec2(16.0, 20.0),
+                    Align2::LEFT_TOP,
+                    format!("{} · {}", it.camera, duration(dur)),
+                    FontId::proportional(11.5),
+                    Color32::from_gray(150),
+                );
+                if resp.clicked() {
+                    clicked = Some(it.clone());
+                }
+                resp.context_menu(|ui| {
+                    if ui
+                        .button("Save clip")
+                        .on_hover_text("This event in HD, with 5 s either side")
+                        .clicked()
+                    {
+                        self.request_clip(
+                            Some(it.key.clone()),
+                            it.start - 5,
+                            it.end.max(it.start) + 5,
+                        );
+                        ui.close();
+                    }
+                });
+                resp.on_hover_cursor(CursorIcon::PointingHand);
+            }
+        });
         if let Some(it) = clicked {
             self.select(&it);
         }
@@ -1334,7 +1403,11 @@ impl Playback {
                 }
             }
             ui.separator();
-            if let Some(d) = self.day {
+            if self.day.is_some() {
+                // The playhead's own date, which isn't always the day shown: another day
+                // may have been picked in the calendar (still loading, or without
+                // recordings) while playback carries on where it was.
+                let d = Day::from_local(pos);
                 ui.strong(format!(
                     "{} {} {}  {}",
                     d.day,
@@ -1759,6 +1832,99 @@ mod tests {
         assert!(pb.items(&rows).len() >= 2);
     }
 
+    /// A playback on the scripted day (footage all of today and yesterday), with today
+    /// and yesterday.
+    fn scripted_playback() -> (tokio::runtime::Runtime, Playback, Day, Day) {
+        let (rt, mut pb) = idle_playback();
+        pb.seed_demo(&["cam-a".to_string()]);
+        let today = pb.day.expect("seeded day");
+        (rt, pb, today, today.add_days(-1))
+    }
+
+    /// Mark `day`'s list as still being fetched, or as arrived.
+    fn set_loading(pb: &Playback, day: Day, loading: bool) {
+        let tag = format!("day {day:?}");
+        let mut s = pb.shared.lock().unwrap();
+        if loading {
+            s.loading.insert(tag);
+        } else {
+            s.loading.remove(&tag);
+        }
+    }
+
+    #[test]
+    fn a_picked_day_plays_from_its_first_recording_once_listed() {
+        let (rt, mut pb, _, yesterday) = scripted_playback();
+        let repaint: pipeline::Repaint = Arc::new(|| {});
+        let before = pb.playhead;
+        set_loading(&pb, yesterday, true);
+        pb.pick_day(yesterday);
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        assert_eq!(pb.day, Some(yesterday), "the day shows at once");
+        assert_eq!(pb.playhead, before, "playback waits for the list");
+        set_loading(&pb, yesterday, false);
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        assert_eq!(pb.playhead, yesterday.start());
+    }
+
+    #[test]
+    fn a_seek_made_while_a_picked_day_loads_is_not_undone() {
+        let (rt, mut pb, _, yesterday) = scripted_playback();
+        let repaint: pipeline::Repaint = Arc::new(|| {});
+        set_loading(&pb, yesterday, true);
+        pb.pick_day(yesterday);
+        // A click on the timeline at 14:00 before the day's list has arrived.
+        let clicked = yesterday.start() + 14 * 3600;
+        pb.seek(clicked);
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        // The list arrives: playback stays at the click, not back at 00:00.
+        set_loading(&pb, yesterday, false);
+        pb.update(&Vec::new(), rt.handle(), &repaint);
+        assert_eq!(pb.playhead, clicked);
+        assert_eq!(pb.position(), clicked);
+        assert_eq!(pb.day, Some(yesterday));
+    }
+
+    #[test]
+    fn the_timeline_follows_playback_past_midnight() {
+        let (_rt, mut pb, today, yesterday) = scripted_playback();
+        pb.seek(yesterday.start() + 86_390);
+        pb.report_position(Some(yesterday.start() + 86_395));
+        assert_eq!(pb.day, Some(yesterday));
+        pb.report_position(Some(today.start() + 2));
+        assert_eq!(pb.day, Some(today));
+        assert_eq!(pb.month, Some(today.first_of_month()));
+        // The (zoomed) timeline shows the playhead again.
+        let (start, len) = pb.view;
+        assert!((start..=start + len).contains(&2.0), "view {:?}", pb.view);
+    }
+
+    #[test]
+    fn a_key_frame_from_before_midnight_does_not_flip_the_day_back() {
+        let (_rt, mut pb, today, yesterday) = scripted_playback();
+        // A seek to the very start of today: the tile first says 00:00:00, then its
+        // first picture is the key frame 2 s earlier, on yesterday.
+        pb.seek(today.start());
+        pb.report_position(Some(today.start()));
+        pb.report_position(Some(today.start() - 2));
+        assert_eq!(pb.day, Some(today), "the day asked for stays");
+        assert_ne!(pb.day, Some(yesterday));
+        pb.report_position(Some(today.start() + 1));
+        assert_eq!(pb.day, Some(today));
+    }
+
+    #[test]
+    fn a_day_picked_in_the_calendar_stays_while_playback_passes_midnight() {
+        let (_rt, mut pb, today, yesterday) = scripted_playback();
+        pb.seek(yesterday.start() + 86_390);
+        pb.report_position(Some(yesterday.start() + 86_395));
+        let picked = today.add_days(-5);
+        set_loading(&pb, picked, true);
+        pb.pick_day(picked);
+        pb.report_position(Some(today.start() + 2));
+        assert_eq!(pb.day, Some(picked));
+    }
+
     #[test]
     fn a_clip_over_an_hour_is_refused_with_a_notice() {
         let (_rt, mut pb) = idle_playback();
@@ -1896,6 +2062,40 @@ mod tests {
             pb.started, before,
             "the clock only restarts when video arrives"
         );
+    }
+
+    #[test]
+    fn the_list_scrolls_to_the_event_nearest_a_picked_time() {
+        let at = |start, end| Item {
+            key: "192.0.2.10:9000/ch1".into(),
+            camera: "Camera".into(),
+            kind: Kind::Motion,
+            start,
+            end,
+        };
+        // Newest first, as the list shows them.
+        let items = [at(9_000, 9_060), at(5_000, 5_010), at(1_000, 1_100)];
+        assert_eq!(nearest(&items, 5_005), Some(1), "inside an event");
+        assert_eq!(
+            nearest(&items, 6_000),
+            Some(1),
+            "after one, long before the next"
+        );
+        assert_eq!(nearest(&items, 8_900), Some(0), "just before one");
+        assert_eq!(nearest(&items, 20), Some(2), "before the first of the day");
+        assert_eq!(
+            nearest(&items, 3_050),
+            Some(1),
+            "a tie goes to the later event"
+        );
+        assert_eq!(nearest(&[], 5_000), None);
+    }
+
+    #[test]
+    fn a_seek_asks_the_list_to_scroll_to_that_time() {
+        let (_rt, mut pb) = idle_playback();
+        pb.seek(5_000);
+        assert_eq!(pb.scroll_near, Some(5_000));
     }
 
     #[test]

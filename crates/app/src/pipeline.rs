@@ -2108,6 +2108,176 @@ mod tests {
         drop(signing_in);
     }
 
+    /// A scripted recorder (see `recorder_with_a_day_long_recording`).
+    struct Scripted {
+        guard: Arc<LoginGuard>,
+        /// The position each seek message asked for, in order.
+        seeks: Arc<Mutex<Vec<i64>>>,
+    }
+
+    /// A signed-in recorder with one recording that covers the whole day starting at
+    /// `midnight`. A playback set up on it sends a key frame taken at `began` and one
+    /// more frame, then nothing.
+    ///
+    /// The script is strict about order: search, then seek, open, play, and the stop.
+    async fn recorder_with_a_day_long_recording(midnight: i64, began: i64) -> Scripted {
+        use crate::clock::{from_xml, to_xml};
+        use bc::bc::model::*;
+        use bc::bc::xml::{BcXml, FileInfo, FileInfoList, xml_ver};
+        use bc::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
+        use bc::bcmedia::model::{BcMediaIframe, BcMediaPframe};
+
+        let files = |items: Vec<FileInfo>| BcXml {
+            file_info_list: Some(FileInfoList {
+                version: xml_ver(),
+                items,
+            }),
+            ..Default::default()
+        };
+        let recording = FileInfo {
+            name: Some("rec".into()),
+            stream_type: Some("subStream".into()),
+            start_time: Some(to_xml(midnight)),
+            end_time: Some(to_xml(midnight + 86_399)),
+            ..Default::default()
+        };
+        // The search: a handle, the recording, nothing new, the end.
+        let script = MockConnection::new()
+            .expect_msg(MSG_ID_FILE_SEARCH_START)
+            .reply_with(move |req| {
+                let handle = FileInfo {
+                    handle: Some(1),
+                    ..Default::default()
+                };
+                reply_200_xml(req, files(vec![handle]))
+            })
+            .expect_msg(MSG_ID_FILE_SEARCH_NEXT)
+            .reply_with(move |req| reply_200_xml(req, files(vec![recording])))
+            .expect_msg(MSG_ID_FILE_SEARCH_NEXT)
+            .reply_with(move |req| reply_200_xml(req, files(vec![])))
+            .expect_msg(MSG_ID_FILE_SEARCH_END)
+            .reply_with(reply_200_empty);
+        let seeks = Arc::new(Mutex::new(Vec::new()));
+        let script = {
+            let seen = seeks.clone();
+            script
+                .expect_msg(MSG_ID_REPLAY_SEEK)
+                .reply_with_xml(move |req, xml| {
+                    if let Some(s) = &xml.replay_seek {
+                        seen.lock().unwrap().push(from_xml(&s.seek_time));
+                    }
+                    reply_200_empty(req)
+                })
+                .expect_msg(MSG_ID_REPLAY_OPEN)
+                .reply_with(reply_200_empty)
+                .expect_msg(MSG_ID_REPLAY_START)
+                .reply_with_many(move |req| {
+                    let packet = |m: BcMedia| Bc {
+                        meta: reply_200_empty(req).meta,
+                        body: BcBody::ModernMsg(ModernMsg {
+                            extension: None,
+                            payload: Some(BcPayloads::Binary(
+                                m.serialize(vec![]).expect("serializes"),
+                            )),
+                        }),
+                    };
+                    vec![
+                        reply_200_empty(req),
+                        packet(BcMedia::Iframe(BcMediaIframe {
+                            video_type: VideoType::H264,
+                            microseconds: 0,
+                            time: Some(began as u32),
+                            data: vec![1; 64],
+                        })),
+                        packet(BcMedia::Pframe(BcMediaPframe {
+                            video_type: VideoType::H264,
+                            microseconds: 66_000,
+                            data: vec![2; 32],
+                        })),
+                    ]
+                })
+                .expect_msg(MSG_ID_REPLAY_STOP)
+                .reply_with(reply_200_empty)
+        };
+        let cam = BcCamera::from_mock_connection(script.build().await).await;
+        let guard = LoginGuard::new(false);
+        // Its clock is known (UTC), so nothing asks for it.
+        guard.offset.store(0, Ordering::Relaxed);
+        *guard.conn.lock().await = Some(Arc::new(cam));
+        Scripted { guard, seeks }
+    }
+
+    /// The video frames a tile's decoder was given: (key frame, position in ms).
+    type Given = Arc<Mutex<Vec<(bool, Option<i64>)>>>;
+
+    /// Decode threads that only note the video frames they are given.
+    fn noting_decoder(tile: &Arc<Tile>) -> (NewDecoder, Given) {
+        let given = Given::default();
+        let (tile, out) = (tile.clone(), given.clone());
+        let new: NewDecoder = Box::new(move || {
+            let out = out.clone();
+            start_decoder(&tile, 8, move |_, rx| {
+                while let Ok(au) = rx.recv() {
+                    if au.audio.is_none() {
+                        out.lock().unwrap().push((au.key, au.pos));
+                    }
+                }
+            })
+        });
+        (new, given)
+    }
+
+    /// Play the scripted recorder from `from` on a new tile until `frames` video frames
+    /// have reached the decoder; they are returned, and the tile is stopped.
+    async fn play_scripted(
+        rec: &Scripted,
+        from: i64,
+        frames: usize,
+    ) -> (Arc<Tile>, Vec<(bool, Option<i64>)>) {
+        let tile = Tile::new(1, "test".into());
+        let (decoder, given) = noting_decoder(&tile);
+        let o = ReplayOpts {
+            live: opts(rec.guard.clone()),
+            from,
+            speed: 1,
+            clock: PlayClock::new(1),
+        };
+        let task = tokio::spawn(replay_loop(tile.clone(), o, decoder));
+        let arrived = eventually(Duration::from_secs(5), || {
+            given.lock().unwrap().len() >= frames
+        })
+        .await;
+        let s = tile.status();
+        assert!(arrived, "no video: {} {:?}", s.state, s.error);
+        tile.stop();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("stops")
+            .unwrap();
+        let given = given.lock().unwrap().clone();
+        (tile, given)
+    }
+
+    #[tokio::test]
+    async fn a_playback_asks_the_recorder_for_its_position_and_shows_what_comes() {
+        let midnight = 1_000 * 86_400;
+        let asked = midnight + 14 * 3600;
+        // The recorder goes where asked: to the key frame 2 s before.
+        let rec = recorder_with_a_day_long_recording(midnight, asked - 2).await;
+        let (tile, given) = play_scripted(&rec, asked, 2).await;
+        assert_eq!(*rec.seeks.lock().unwrap(), [asked], "one seek, to 14:00");
+        // Both frames reached the decoder, placed by the key frame's own time.
+        assert_eq!(
+            given,
+            [
+                (true, Some((asked - 2) * 1000)),
+                (false, Some((asked - 2) * 1000 + 66))
+            ]
+        );
+        // The playhead shows the time asked for while the picture loads.
+        assert_eq!(tile.status().pos, Some(asked));
+    }
+
     #[tokio::test]
     async fn a_decoder_that_panics_shows_an_error_and_is_started_again() {
         use bc::bc::model::{MSG_ID_VIDEO, MSG_ID_VIDEO_STOP};

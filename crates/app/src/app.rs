@@ -498,6 +498,11 @@ pub struct App {
     tune: crate::tune_ui::TuneUi,
     /// `NVRLINK_FAKE_LABELS` (test clips only).
     fake_labels: Option<FakeLabels>,
+    /// Which of eframe's passes came without a `ui` (see [`eframe::App::logic`] below).
+    unseen: Unseen,
+    /// While the window is out of sight: since when, and the media bytes and sound
+    /// packets counted by then. For the log line when it shows again.
+    hidden: Option<(Instant, u64, u64)>,
 }
 
 /// `NVRLINK_FAKE_LABELS`: the first test clip counts as a camera with no built-in AI, the
@@ -509,6 +514,53 @@ struct FakeLabels {
     enlarge: bool,
 }
 
+/// Tells from eframe's calls whether the window is being drawn.
+///
+/// eframe calls `logic` in every pass and `ui` only when it will show the result. It
+/// skips `ui` for a window that is minimized or covered, and also when the system simply
+/// stopped asking for frames (a Wayland compositor does that for a window on another
+/// workspace, and reports nothing). So the passes without a `ui` are counted here
+/// instead of asking the system why.
+#[derive(Default)]
+struct Unseen {
+    /// `ui` ran since the last `logic`.
+    ui_ran: bool,
+    /// Passes in a row that ended without a `ui`.
+    passes: u32,
+}
+
+/// What a `logic` call should do about a window that isn't being drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UnseenWork {
+    /// Do the frame's upkeep here: no `ui` did it in the last pass, or none is coming.
+    upkeep: bool,
+    /// Let go of controls that are held down (a pan/tilt move, talk). Only once the
+    /// window is surely not drawn: one pass without a `ui` also happens to a visible
+    /// window whose redraw came late, and must not cut a move the user is holding.
+    release: bool,
+}
+
+impl Unseen {
+    /// A `ui` pass ran.
+    fn ui(&mut self) {
+        self.ui_ran = true;
+    }
+
+    /// A `logic` call began. `reported`: the system says the window is hidden, so no
+    /// `ui` follows in this pass and there is no need to wait for the count.
+    fn logic(&mut self, reported: bool) -> UnseenWork {
+        if std::mem::replace(&mut self.ui_ran, false) {
+            self.passes = 0;
+        } else {
+            self.passes = self.passes.saturating_add(1);
+        }
+        UnseenWork {
+            upkeep: reported || self.passes >= 1,
+            release: reported || self.passes >= 2,
+        }
+    }
+}
+
 /// Incoming stream bandwidth, measured once a second from the pipelines' byte counters.
 #[derive(Default)]
 struct Bandwidth {
@@ -518,6 +570,9 @@ struct Bandwidth {
     /// Pipeline key → bits per second.
     rates: HashMap<String, f64>,
     total: f64,
+    /// Media bytes received since the app started, over every pipeline there has been
+    /// (a pipeline that ends takes its own counter with it; this one only grows).
+    received: u64,
 }
 
 impl Bandwidth {
@@ -536,8 +591,14 @@ impl Bandwidth {
             if b == 0 {
                 continue; // file replays, or nothing received yet
             }
-            if let Some(prev) = self.last.get(key) {
-                rates.insert(key.clone(), b.saturating_sub(*prev) as f64 * 8.0 / dt);
+            match self.last.get(key) {
+                Some(prev) => {
+                    let more = b.saturating_sub(*prev);
+                    rates.insert(key.clone(), more as f64 * 8.0 / dt);
+                    self.received += more;
+                }
+                // A pipeline seen for the first time: all it has received so far.
+                None => self.received += b,
             }
             last.insert(key.clone(), b);
         }
@@ -692,6 +753,8 @@ impl App {
             right_tab: init.open_panel.unwrap_or_default(),
             tune: Default::default(),
             fake_labels: None,
+            unseen: Unseen::default(),
+            hidden: None,
             channels: init.channels,
             running: HashMap::new(),
             heard: None,
@@ -4378,10 +4441,166 @@ impl App {
             self.labeler.test(key, source, cfg);
         }
     }
+
+    /// Camera sound packets handed to the sound output so far.
+    fn sound_packets(&self) -> u64 {
+        self.notifier.audio().packets()
+    }
+
+    /// A frame's upkeep before anything is drawn: camera names, alerts and their labels,
+    /// and the controls that act on the selected camera. Draws nothing, so a hidden
+    /// window does it too (see `frame_without_ui`). `release`: let go of a pan/tilt move
+    /// or talk whose control wasn't drawn since the last call (once per drawn frame, see
+    /// [`UnseenWork::release`]).
+    fn before_drawing(&mut self, ctx: &egui::Context, release: bool) {
+        self.take_names();
+        self.sync_alert_service();
+        self.sync_labels(ctx);
+        self.process_alerts();
+        self.sync_ptz();
+        if release && let Some(p) = &mut self.ptz {
+            p.release_if_unseen();
+        }
+        self.sync_talk();
+        if release && let Some(t) = &mut self.talk {
+            t.release_if_unseen();
+        }
+    }
+
+    /// A frame's upkeep after the grid has had its say: the pipelines that should run,
+    /// which camera is heard, and where playback is. Draws nothing either.
+    fn after_drawing(&mut self) {
+        let visible: HashSet<ChannelKey> =
+            self.arrangement.visible().into_iter().flatten().collect();
+        self.sync_pipelines(&visible);
+        self.sync_sound();
+        // Zoom and the kept picture belong to the camera shown alone.
+        // (Live and playback pictures of the same camera are different pictures.)
+        let alone = self
+            .arrangement
+            .is_focused()
+            .then(|| self.arrangement.focus.clone())
+            .flatten()
+            .map(|k| (k, self.playback_on));
+        if alone != self.zoom_for {
+            self.zoom = Default::default();
+            self.focus_frame = None;
+            self.zoom_for = alone;
+        }
+        self.bandwidth.sample(&self.running);
+        // The playhead follows the first camera on screen that reports a position.
+        if self.playback_on {
+            let pos = self
+                .arrangement
+                .visible()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| self.channel(&k))
+                .find_map(|c| self.status_of(c).and_then(|s| s.pos));
+            // Video from the current seek is on screen: queued timeline clicks may proceed.
+            let video = self
+                .arrangement
+                .visible()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| self.channel(&k))
+                .any(|c| self.status_of(c).is_some_and(|s| s.state == "playing"));
+            if let Some(pb) = &mut self.playback {
+                pb.report_position(pos);
+                pb.settle(video);
+            }
+        }
+    }
+
+    /// The sign-in form's work that isn't drawing, for a window that is hidden: a
+    /// sign-in that finishes there still adds its device.
+    fn poll_login(&mut self) {
+        let rt = self.rt.handle().clone();
+        let Some(form) = self.login.as_mut() else {
+            return;
+        };
+        form.set_exceptions(&self.known);
+        if let Some(ev) = form.poll(&rt, &self.repaint) {
+            self.signed_in(ev);
+        }
+    }
+
+    /// What `ui` does apart from drawing, in the same order and with the same early
+    /// exits, for a window that isn't being drawn: its cameras keep being served.
+    fn frame_without_ui(&mut self, ctx: &egui::Context, release: bool) {
+        self.poll_devices();
+        self.poll_login();
+        // The sign-in form fills the window: nothing is signed in yet.
+        if self.login.is_some() && !self.login_window {
+            return;
+        }
+        if self.start_playback
+            && (!self.cameras().is_empty() || self.channels.iter().any(|c| c.is_file()))
+        {
+            self.start_playback = false;
+            self.enter_playback();
+        }
+        self.before_drawing(ctx, release);
+        // As in `ui`: while Settings covers the grid the pipelines are left as they are.
+        if !self.settings_open {
+            if self.playback_on {
+                let cams = self.cameras();
+                if let Some(pb) = &mut self.playback {
+                    pb.update(&cams, self.rt.handle(), &self.repaint);
+                }
+            }
+            self.after_drawing();
+        }
+    }
 }
 
 impl eframe::App for App {
+    /// eframe calls this in every pass, and `ui` after it only when the window will be
+    /// drawn. All the app's upkeep used to sit in `ui`, so with the window minimized or
+    /// covered alerts went unnoticed and a device that finished signing in got no cameras
+    /// until the window came back. A pass without a `ui` now does that upkeep here.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let reported = ctx.input(|i| i.viewport().visible()) == Some(false);
+        let work = self.unseen.logic(reported);
+        match (work.upkeep, self.hidden) {
+            (true, None) => {
+                log::debug!("window out of sight: carrying on without drawing");
+                self.hidden = Some((
+                    Instant::now(),
+                    self.bandwidth.received,
+                    self.sound_packets(),
+                ));
+            }
+            (false, Some((since, bytes, sound))) => {
+                self.hidden = None;
+                let line = format!(
+                    "window shown again after {} s out of sight: {:.1} MB of video and sound \
+                     arrived meanwhile, {} sound packets went to the sound output",
+                    since.elapsed().as_secs(),
+                    self.bandwidth.received.saturating_sub(bytes) as f64 / 1e6,
+                    self.sound_packets().saturating_sub(sound)
+                );
+                // A longer absence goes in the log by default: the line shows whether
+                // the cameras kept coming in.
+                if since.elapsed() >= Duration::from_secs(10) {
+                    log::info!("{line}");
+                } else {
+                    log::debug!("{line}");
+                }
+            }
+            _ => {}
+        }
+        if work.upkeep {
+            self.frame_without_ui(ctx, work.release);
+        }
+        // Come back twice a second whatever else happens: a pass that turns out to have
+        // no `ui` must be followed by one that does the upkeep, and what goes by the
+        // clock (status text, alert ends, the hidden-pipeline grace) has to keep moving.
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.unseen.ui();
         let ctx = ui.ctx().clone();
         self.poll_devices();
         // The sign-in form: the whole window when nothing is signed in, else a window over
@@ -4476,20 +4695,9 @@ impl eframe::App for App {
             self.enter_playback();
         }
         let mut actions = Vec::new();
-        self.take_names();
-        self.sync_alert_service();
-        self.sync_labels(&ctx);
-        self.process_alerts();
+        self.before_drawing(&ctx, true);
         if !self.flash.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
-        }
-        self.sync_ptz();
-        if let Some(p) = &mut self.ptz {
-            p.release_if_unseen();
-        }
-        self.sync_talk();
-        if let Some(t) = &mut self.talk {
-            t.release_if_unseen();
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         self.show_confirm(&ctx);
@@ -4594,50 +4802,9 @@ impl eframe::App for App {
                 }
             }
         }
-        let visible: HashSet<ChannelKey> =
-            self.arrangement.visible().into_iter().flatten().collect();
-        self.sync_pipelines(&visible);
-        self.sync_sound();
-        // Zoom and the kept picture belong to the camera shown alone.
-        // (Live and playback pictures of the same camera are different pictures.)
-        let alone = self
-            .arrangement
-            .is_focused()
-            .then(|| self.arrangement.focus.clone())
-            .flatten()
-            .map(|k| (k, self.playback_on));
-        if alone != self.zoom_for {
-            self.zoom = Default::default();
-            self.focus_frame = None;
-            self.zoom_for = alone;
-        }
-        self.bandwidth.sample(&self.running);
-        // The playhead follows the first camera on screen that reports a position.
-        if self.playback_on {
-            let pos = self
-                .arrangement
-                .visible()
-                .into_iter()
-                .flatten()
-                .filter_map(|k| self.channel(&k))
-                .find_map(|c| self.status_of(c).and_then(|s| s.pos));
-            // Video from the current seek is on screen: queued timeline clicks may proceed.
-            let video = self
-                .arrangement
-                .visible()
-                .into_iter()
-                .flatten()
-                .filter_map(|k| self.channel(&k))
-                .any(|c| self.status_of(c).is_some_and(|s| s.state == "playing"));
-            if let Some(pb) = &mut self.playback {
-                pb.report_position(pos);
-                pb.settle(video);
-            }
-        }
+        self.after_drawing();
 
         self.maybe_screenshot(&ctx);
-        // Refresh status text and the hidden-pipeline timers even without new frames.
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -4804,6 +4971,66 @@ mod tests {
     }
 
     use super::*;
+
+    /// What `logic` is told after each pass: `u` = a pass with a `ui`, `l` = one without.
+    /// The first `logic` of the run comes with a `ui`, like any visible window.
+    fn unseen_after(passes: &str, reported: bool) -> Vec<UnseenWork> {
+        let mut unseen = Unseen {
+            ui_ran: true,
+            passes: 0,
+        };
+        passes
+            .chars()
+            .map(|pass| {
+                let work = unseen.logic(reported);
+                if pass == 'u' {
+                    unseen.ui();
+                }
+                work
+            })
+            .collect()
+    }
+
+    const IDLE: UnseenWork = UnseenWork {
+        upkeep: false,
+        release: false,
+    };
+    const UPKEEP: UnseenWork = UnseenWork {
+        upkeep: true,
+        release: false,
+    };
+    const UPKEEP_AND_RELEASE: UnseenWork = UnseenWork {
+        upkeep: true,
+        release: true,
+    };
+
+    #[test]
+    fn a_window_that_is_drawn_leaves_the_upkeep_to_ui() {
+        assert_eq!(unseen_after("uuuu", false), [IDLE; 4]);
+    }
+
+    #[test]
+    fn passes_without_a_ui_get_the_upkeep_one_pass_later() {
+        // Nothing says the window is hidden (a Wayland compositor that stopped asking
+        // for frames): the first pass without a `ui` is only known at the next one.
+        assert_eq!(
+            unseen_after("ullll", false),
+            [IDLE, IDLE, UPKEEP, UPKEEP_AND_RELEASE, UPKEEP_AND_RELEASE]
+        );
+    }
+
+    #[test]
+    fn one_late_redraw_does_not_let_go_of_a_held_control() {
+        // A visible window, one pass whose redraw came late, then drawing again: the
+        // missed upkeep is made up, but a pan/tilt move being held is not cut.
+        assert_eq!(unseen_after("ulu", false), [IDLE, IDLE, UPKEEP]);
+        assert_eq!(unseen_after("uluu", false)[3], IDLE);
+    }
+
+    #[test]
+    fn a_window_the_system_reports_hidden_gets_the_upkeep_at_once() {
+        assert_eq!(unseen_after("l", true), [UPKEEP_AND_RELEASE]);
+    }
 
     #[test]
     fn tile_info_has_no_lock_and_warns_unless_video_is_encrypted() {

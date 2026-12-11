@@ -425,17 +425,38 @@ impl Arrangement {
     }
 
     /// Switch to playback, remembering the live layout. Playback always opens on one
-    /// camera, the selected one (else the first): every playback tile is a separate
-    /// session the recorder reads from disk, and many at once (above all faster than 1x)
-    /// overload it. More is one click away in the toolbar.
+    /// camera, the one being watched (see [`Arrangement::watched`]): every playback tile
+    /// is a separate session the recorder reads from disk, and many at once (above all
+    /// faster than 1x) overload it. More is one click away in the toolbar. That camera
+    /// becomes the selected one, so its sound and outline carry over.
     pub fn enter_playback(&mut self) {
         if self.live_preset.is_none() {
-            let selected = self.selected().and_then(|k| self.slot_of(k));
+            let watched = self.watched();
             self.live_preset = Some(self.preset.clone());
             self.set_preset("1");
-            self.page = selected.unwrap_or(0);
+            self.page = watched.unwrap_or(0);
+            if let Some(k) = watched.and_then(|s| self.get(s)).cloned() {
+                self.selected = Some(k);
+            }
             self.trim();
         }
+    }
+
+    /// Slot of the camera being watched: in single view (one camera shown alone, or a
+    /// one-tile layout) the one on screen; in a grid the highlighted one if it is on this
+    /// page, else the first camera on this page. None when the page is empty.
+    fn watched(&self) -> Option<usize> {
+        let on_page: Vec<usize> = (0..self.per_page())
+            .map(|i| self.slot_index(i))
+            .filter(|&s| self.get(s).is_some())
+            .collect();
+        if self.per_page() > 1
+            && let Some(s) = self.selected().and_then(|k| self.slot_of(k))
+            && on_page.contains(&s)
+        {
+            return Some(s);
+        }
+        on_page.first().copied()
     }
 
     /// Back to the live layout.
@@ -683,6 +704,47 @@ mod tests {
             vec![Some("c0".to_owned())],
             "none selected: the first"
         );
+    }
+
+    #[test]
+    fn playback_opens_on_the_highlighted_camera_of_this_page() {
+        let mut a = Arrangement::new(&keys(7));
+        a.set_preset("4"); // 2x2: c0..c3 on page 0, c4..c6 on page 1
+        a.select("c1");
+        a.next_page();
+        a.enter_playback();
+        assert_eq!(
+            a.visible(),
+            vec![Some("c4".to_owned())],
+            "highlight on another page: the first camera of this page"
+        );
+        assert_eq!(a.selected(), Some("c4"), "it becomes the selected one");
+        let mut b = Arrangement::new(&keys(7));
+        b.set_preset("4");
+        b.next_page();
+        b.select("c6");
+        b.enter_playback();
+        assert_eq!(b.visible(), vec![Some("c6".to_owned())]);
+    }
+
+    #[test]
+    fn playback_from_single_view_opens_the_camera_on_screen() {
+        // A one-tile layout, paged to c3, after clicking c1 earlier.
+        let mut a = Arrangement::new(&keys(7));
+        a.set_preset("1");
+        a.select("c1");
+        a.page = 3;
+        a.enter_playback();
+        assert_eq!(a.visible(), vec![Some("c3".to_owned())]);
+        assert_eq!(a.selected(), Some("c3"));
+        // One camera shown alone from a grid (double click), with another highlighted.
+        let mut b = Arrangement::new(&keys(7));
+        b.set_preset("9");
+        b.focus_on("c5");
+        b.select("c2");
+        b.enter_playback();
+        assert_eq!(b.visible(), vec![Some("c5".to_owned())]);
+        assert_eq!(b.selected(), Some("c5"));
     }
 
     #[test]
