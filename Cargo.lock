@@ -1253,7 +1253,7 @@ dependencies = [
 
 [[package]]
 name = "detect"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "png",
  "serde_json",
@@ -3114,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "nvrlink"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "bairelay-neolink-core",
@@ -3140,7 +3140,7 @@ dependencies = [
 
 [[package]]
 name = "nvrlink-probe"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "bairelay-neolink-core",
@@ -5550,7 +5550,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "video"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "ffmpeg-next",
  "log",
