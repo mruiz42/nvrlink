@@ -7,6 +7,11 @@
   version you're running is open and highlighted; older ones fold away. It's this
   changelog, built into the app, so it always matches the version you have.
 
+### Packaging
+- **The AUR's `nvrlink-git` builds again** with makepkg's default settings. makepkg's
+  LTO option compiled the encryption library's C code into a form Rust's linker can't
+  read, so the build stopped with "undefined symbol: ring_core_…" errors.
+
 ## 0.6.0 (2026-12-10)
 
 ### AI labels on your computer (#11)
