@@ -143,6 +143,7 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.dmg
             dist/*.sha256
 
   release:
@@ -167,6 +168,7 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.dmg
 
       - name: Create draft release
         env:

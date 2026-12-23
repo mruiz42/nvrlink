@@ -56,6 +56,7 @@ cargo build --release -p nvrlink
 # …or build the same minimal, LGPL-only FFmpeg the releases ship with:
 ci/ffmpeg/build.sh ffmpeg-dist        # Linux/macOS; needs nasm and libva headers on Linux
 ci/package.sh ffmpeg-dist             # builds and packages into dist/
+                                      # macOS: .dmg (drag into Applications) and .zip
 ```
 
 `nvrlink-probe` (`cargo run -p nvrlink-probe -- --help`) is a diagnostic tool. It logs in,
