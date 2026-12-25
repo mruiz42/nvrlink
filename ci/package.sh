@@ -123,7 +123,17 @@ EOF
         echo "warning: could not set DMG window layout" >&2
     fi
     sync
-    hdiutil detach "$mnt" >/dev/null || hdiutil detach -force "$mnt" >/dev/null
+    # Detach by device, not mount point, and retry. While Finder or Spotlight still holds
+    # the volume, a detach can unmount it but fail to eject ("Resource busy"); a retry by
+    # mount point then fails too, because the mount point is gone.
+    dev="$(printf '%s\n' "$attach_out" | awk '/^\/dev\// {print $1; exit}')"
+    [ -n "$dev" ] || { echo "could not find the device of $name.rw.dmg" >&2; exit 1; }
+    detached=
+    for _ in 1 2 3 4 5; do
+        if hdiutil detach "$dev" >/dev/null 2>&1; then detached=1; break; fi
+        sleep 3
+    done
+    [ -n "$detached" ] || hdiutil detach -force "$dev" >/dev/null
     hdiutil convert "$OUT/$name.rw.dmg" -format UDZO -imagekey zlib-level=9 \
         -o "$OUT/$name.dmg" >/dev/null
     rm -f "$OUT/$name.rw.dmg"
