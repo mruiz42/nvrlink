@@ -132,12 +132,15 @@ Get the latest from the [releases page](https://github.com/mruiz42/nvrlink/relea
 
 - **Windows (64-bit):** unzip and run `nvrlink.exe`. If Windows warns about an unsigned app:
   **More info → Run anyway**.
-- **macOS (Apple Silicon):** unzip. The app isn't notarised yet, so run this once in
-  Terminal, then open it as usual:
+- **macOS (Apple Silicon):** open the `.dmg` and drag nvrlink onto Applications. The app
+  isn't notarised yet, so the first time, right-click nvrlink in Applications and choose
+  **Open**. You can also run this once in Terminal, then open it as usual:
 
   ```bash
-  xattr -dr com.apple.quarantine nvrlink.app
+  xattr -dr com.apple.quarantine /Applications/nvrlink.app
   ```
+
+  A `.zip` of the same app is on the release if you prefer to unzip it.
 
 - **Arch Linux:** `nvrlink-bin` (or `nvrlink-git`) from the AUR.
 - **Other Linux (x86-64):** unpack the `.tar.gz` and run `./nvrlink`. For hardware video

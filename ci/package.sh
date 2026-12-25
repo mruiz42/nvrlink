@@ -2,7 +2,8 @@
 # Build nvrlink in release mode against the minimal FFmpeg from ci/ffmpeg/build.sh and
 # package it with those libraries:
 #   Linux: dist/nvrlink-<ver>-linux-<arch>.tar.gz  (binary + lib/, found via $ORIGIN rpath)
-#   macOS: dist/nvrlink-<ver>-macos-<arch>.zip     (nvrlink.app with Frameworks/)
+#   macOS: dist/nvrlink-<ver>-macos-<arch>.dmg     (drag nvrlink.app onto Applications)
+#          and .zip of the same nvrlink.app (Frameworks/ bundled)
 #
 # Usage: ci/package.sh <ffmpeg-prefix> [out-dir]
 set -euo pipefail
@@ -79,6 +80,55 @@ EOF
     # Ad-hoc signature (no Apple developer ID): Gatekeeper will still warn on first launch.
     codesign --force --deep --sign - "$app"
     (cd "$OUT" && ditto -c -k --keepParent nvrlink.app "$name.zip" && sha "$name.zip" > "$name.zip.sha256")
+
+    # Disk image: open it and drag nvrlink.app onto the Applications folder.
+    stage="$OUT/.dmg-stage"
+    rm -rf "$stage" "$OUT/$name.dmg" "$OUT/$name.rw.dmg"
+    mkdir -p "$stage"
+    ditto "$app" "$stage/nvrlink.app"
+    ln -s /Applications "$stage/Applications"
+    # Read-write first so Finder can save icon positions, then compress to UDZO.
+    hdiutil create -volname "nvrlink" -srcfolder "$stage" -ov -fs HFS+ \
+        -format UDRW "$OUT/$name.rw.dmg" >/dev/null
+    rm -rf "$stage"
+    attach_out="$(hdiutil attach -readwrite -noverify -noautoopen "$OUT/$name.rw.dmg")"
+    mnt="$(printf '%s\n' "$attach_out" | awk -F'\t' '/\/Volumes\// {print $NF; exit}')"
+    [ -n "$mnt" ] || { echo "could not mount $name.rw.dmg" >&2; exit 1; }
+    vol="$(basename "$mnt")"
+    # Best-effort layout. The drag still works if Finder scripting is unavailable.
+    if osascript >/dev/null <<EOF
+tell application "Finder"
+  tell disk "$vol"
+    open
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set the bounds of container window to {200, 120, 760, 440}
+    set viewOptions to the icon view options of container window
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 128
+    set position of item "nvrlink.app" of container window to {160, 180}
+    set position of item "Applications" of container window to {420, 180}
+    close
+    open
+    update without registering applications
+    delay 1
+    close
+  end tell
+end tell
+EOF
+    then
+        :
+    else
+        echo "warning: could not set DMG window layout" >&2
+    fi
+    sync
+    hdiutil detach "$mnt" >/dev/null || hdiutil detach -force "$mnt" >/dev/null
+    hdiutil convert "$OUT/$name.rw.dmg" -format UDZO -imagekey zlib-level=9 \
+        -o "$OUT/$name.dmg" >/dev/null
+    rm -f "$OUT/$name.rw.dmg"
+    (cd "$OUT" && sha "$name.dmg" > "$name.dmg.sha256")
+    echo "$OUT/$name.dmg"
     echo "$OUT/$name.zip"
     ;;
 *)

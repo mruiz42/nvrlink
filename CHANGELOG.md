@@ -8,6 +8,8 @@
   changelog, built into the app, so it always matches the version you have.
 
 ### Packaging
+- **macOS releases include a disk image.** Open the `.dmg` and drag nvrlink into
+  Applications. The `.zip` of the same app is still on the release.
 - **The AUR's `nvrlink-git` builds again** with makepkg's default settings. makepkg's
   LTO option compiled the encryption library's C code into a form Rust's linker can't
   read, so the build stopped with "undefined symbol: ring_core_…" errors.
