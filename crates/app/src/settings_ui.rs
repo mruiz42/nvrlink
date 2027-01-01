@@ -138,6 +138,8 @@ pub struct DeviceRow {
     pub unencrypted_allowed: bool,
     /// Its disks or card (connected devices only).
     pub storage: Option<crate::storage::Reading>,
+    /// How restarting it went, if that was asked for.
+    pub restart: Option<crate::restart::Outcome>,
 }
 
 /// How a device's encryption is listed, with the tooltip that explains it; `None` when not
@@ -197,6 +199,8 @@ pub enum Action {
     Remove(String),
     /// Open the Add device window.
     AddDevice,
+    /// Restart a device (key prefix).
+    Restart(String),
     /// Read a device's disks again (key prefix).
     ReadStorage(String),
     /// Drop the device's encryption exception (key prefix).
@@ -369,6 +373,9 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
                     if clicked.is_some() {
                         *action = clicked;
                     }
+                    if let RowState::Connected = d.state {
+                        restart_button(ui, d, action);
+                    }
                 });
             });
             if let Some(reading) = &d.storage
@@ -415,6 +422,35 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
     });
     if !cx.cameras.is_empty() {
         control_overrides(ui, controls, cx);
+    }
+}
+
+/// The Restart button of a connected device, and how the last restart went.
+fn restart_button(ui: &mut egui::Ui, d: &DeviceRow, action: &mut Option<Action>) {
+    use crate::restart::{Outcome, TAKES};
+    match &d.restart {
+        Some(Outcome::Sending) => {
+            ui.spinner();
+            return;
+        }
+        Some(Outcome::Restarting(at)) => {
+            ui.weak("restarting…");
+            ui.ctx()
+                .request_repaint_after(TAKES.saturating_sub(at.elapsed()));
+            return;
+        }
+        Some(Outcome::Failed(_)) | None => {}
+    }
+    if ui
+        .button("Restart…")
+        .on_hover_text("Restart the device itself (asks first)")
+        .clicked()
+    {
+        *action = Some(Action::Restart(d.prefix.clone()));
+    }
+    if let Some(Outcome::Failed(why)) = &d.restart {
+        ui.colored_label(ERROR_TEXT, "Not restarted")
+            .on_hover_text(why);
     }
 }
 

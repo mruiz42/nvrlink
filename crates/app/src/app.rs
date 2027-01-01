@@ -179,35 +179,47 @@ enum SideAction {
     ToggleAlerts(ChannelKey),
 }
 
-/// Sign out or Remove device, asked for from the sidebar or Settings and done only once the
-/// user confirms (one mis-click would otherwise delete a saved password and the device's
-/// place in the layouts).
+/// What [`Confirm`] asks about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    SignOut,
+    Remove,
+    Restart,
+}
+
+/// Sign out, Remove device or Restart, asked for from the sidebar or Settings and done only
+/// once the user confirms (one mis-click would otherwise delete a saved password and the
+/// device's place in the layouts, or stop its recording).
 struct Confirm {
     /// The device's key prefix.
     prefix: String,
     /// Its name as listed.
     title: String,
-    /// Remove device (else Sign out).
-    remove: bool,
+    what: Ask,
 }
 
 impl Confirm {
     /// The question, what it does, and the button that does it.
     fn text(&self) -> (String, &'static str, &'static str) {
-        if self.remove {
-            (
+        match self.what {
+            Ask::Remove => (
                 format!("Remove {}?", self.title),
                 "This signs out, deletes its saved password from the system keychain, and \
                  drops the device and its cameras from nvrlink and its layouts.",
                 "Remove",
-            )
-        } else {
-            (
+            ),
+            Ask::SignOut => (
                 format!("Sign out of {}?", self.title),
                 "Its cameras stop until you sign in again, and its saved password is deleted \
                  from the system keychain. It stays listed.",
                 "Sign out",
-            )
+            ),
+            Ask::Restart => (
+                format!("Restart {}?", self.title),
+                "It shows and records nothing until it is back, for everyone who uses it. \
+                 That can take a few minutes.",
+                "Restart",
+            ),
         }
     }
 }
@@ -466,6 +478,7 @@ pub struct App {
     camera_settings: Option<CameraSettings>,
     /// The devices' disks, while Settings → Devices is open.
     storage: crate::storage::Storage,
+    restarts: crate::restart::Restarts,
     stream_override: Option<StreamKind>,
     hw: HwMode,
     repaint: Repaint,
@@ -826,6 +839,7 @@ impl App {
             camera_view: Default::default(),
             camera_settings: None,
             storage: Default::default(),
+            restarts: Default::default(),
             stream_override: init.stream_override,
             hw: init.hw,
             repaint: init.repaint,
@@ -1416,6 +1430,19 @@ impl App {
         self.storage = storage;
     }
 
+    /// Restart a signed-in device: the user has said yes.
+    fn restart_device(&mut self, prefix: &str) {
+        let target = if self.fake.is_some() {
+            Some(crate::restart::sample())
+        } else {
+            self.device_opts(prefix).map(crate::restart::Target::Device)
+        };
+        // Signed out meanwhile: nothing to restart.
+        let Some(target) = target else { return };
+        self.restarts
+            .start(self.rt.handle(), self.repaint.clone(), prefix, target);
+    }
+
     /// The connection to a signed-in device, by way of its first camera.
     fn device_opts(&self, prefix: &str) -> Option<LiveOpts> {
         self.channels
@@ -1452,6 +1479,7 @@ impl App {
                     .iter()
                     .any(|k| k.allow_unencrypted && device_prefix(&k.host, k.port) == d.prefix),
                 storage: self.storage.get(&d.prefix),
+                restart: self.restarts.get(&d.prefix),
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
@@ -1549,6 +1577,9 @@ impl App {
         }
         match action {
             Some(settings_ui::Action::Close) => self.settings_open = false,
+            Some(settings_ui::Action::Restart(prefix)) => {
+                self.ask_confirm(prefix, Ask::Restart);
+            }
             Some(settings_ui::Action::ReadStorage(prefix)) => self.storage.forget(&prefix),
             Some(settings_ui::Action::ClearPins) => self.arrangement.pins.clear(),
             Some(settings_ui::Action::Pin(k, Some(p))) => {
@@ -3291,8 +3322,8 @@ impl App {
     fn side_action(&mut self, a: SideAction) {
         match a {
             SideAction::SignIn(info) => self.reconnect(info),
-            SideAction::SignOut(prefix) => self.ask_confirm(prefix, false),
-            SideAction::Remove(prefix) => self.ask_confirm(prefix, true),
+            SideAction::SignOut(prefix) => self.ask_confirm(prefix, Ask::SignOut),
+            SideAction::Remove(prefix) => self.ask_confirm(prefix, Ask::Remove),
             SideAction::Add => self.open_add_device(None, None),
             SideAction::Fold(id) => self.settings.groups.toggle_collapsed(&id),
             SideAction::Pick(key) => {
@@ -3312,8 +3343,8 @@ impl App {
         }
     }
 
-    /// Ask to confirm Sign out (`remove` false) or Remove device before doing it.
-    fn ask_confirm(&mut self, prefix: String, remove: bool) {
+    /// Ask to confirm `what` before doing it.
+    fn ask_confirm(&mut self, prefix: String, what: Ask) {
         let title = self
             .known
             .iter()
@@ -3322,11 +3353,11 @@ impl App {
         self.confirm = Some(Confirm {
             prefix,
             title,
-            remove,
+            what,
         });
     }
 
-    /// The Sign out / Remove device question, while one is pending: a modal over the
+    /// The Sign out / Remove device / Restart question, while one is pending: a modal over the
     /// window. Escape or a click outside cancels it.
     fn show_confirm(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
@@ -3334,7 +3365,11 @@ impl App {
         let answer = ask(ctx, &question, detail, verb);
         if answer == Some(true) {
             let Some(c) = self.confirm.take() else { return };
-            self.remove_device(&c.prefix, true, c.remove);
+            if c.what == Ask::Restart {
+                self.restart_device(&c.prefix);
+                return;
+            }
+            self.remove_device(&c.prefix, true, c.what == Ask::Remove);
             // Removing or signing out of the last device opens the sign-in form.
             if self.login.is_some() {
                 self.settings_open = false;
@@ -5398,17 +5433,28 @@ mod tests {
         let c = Confirm {
             prefix: "192.0.2.10:9000/".into(),
             title: "Garage (192.0.2.10)".into(),
-            remove: true,
+            what: Ask::Remove,
         };
         let (q, detail, verb) = c.text();
         assert_eq!(q, "Remove Garage (192.0.2.10)?");
         assert!(detail.contains("keychain") && detail.contains("layouts"));
         assert_eq!(verb, "Remove");
-        let c = Confirm { remove: false, ..c };
+        let c = Confirm {
+            what: Ask::SignOut,
+            ..c
+        };
         let (q, detail, verb) = c.text();
         assert_eq!(q, "Sign out of Garage (192.0.2.10)?");
         assert!(detail.contains("keychain") && detail.contains("stays listed"));
         assert_eq!(verb, "Sign out");
+        let c = Confirm {
+            what: Ask::Restart,
+            ..c
+        };
+        let (q, detail, verb) = c.text();
+        assert_eq!(q, "Restart Garage (192.0.2.10)?");
+        assert!(detail.contains("records nothing"));
+        assert_eq!(verb, "Restart");
     }
 
     #[test]

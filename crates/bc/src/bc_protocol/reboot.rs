@@ -8,6 +8,12 @@ impl BcCamera {
 	/// Reboot the camera
 	pub async fn reboot(&self) -> Result<()> {
 		self.has_ability_rw("reboot").await?;
+		self.restart().await
+	}
+
+	/// The same without asking for the ability first, so that a device which doesn't list it
+	/// can answer for itself (nvrlink patch).
+	pub async fn restart(&self) -> Result<()> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub = connection.subscribe(MSG_ID_REBOOT, msg_num).await?;
@@ -29,8 +35,10 @@ impl BcCamera {
 		sub.send(msg).await?;
 		let msg = sub.recv().await?;
 
+		// (nvrlink patch: 201 and 300 mean yes too, as in reolink_aio.)
 		if let BcMeta {
-			response_code: 200, ..
+			response_code: 200 | 201 | 300,
+			..
 		} = msg.meta
 		{
 			Ok(())
@@ -70,5 +78,19 @@ mod tests {
 		cam.test_set_ability("reboot", true).await;
 		let err = cam.reboot().await.expect_err("should fail");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
+	}
+
+	#[tokio::test]
+	async fn restart_asks_for_no_ability_and_names_no_channel() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_REBOOT)
+			.reply_with(|req| {
+				assert_eq!(req.body, BcBody::ModernMsg(ModernMsg::default()));
+				reply_200_empty(req)
+			})
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.restart().await.expect("restart should succeed");
 	}
 }
