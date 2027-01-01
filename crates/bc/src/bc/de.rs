@@ -85,8 +85,8 @@ fn bc_legacy_login_msg(buf: &'_ [u8]) -> IResult<&'_ [u8], LegacyMsg> {
 
 /// Say that a message's XML could not be parsed, without saying what was in it: messages
 /// can hold user names, passwords and tokens, and users attach their logs to bug reports
-/// (nvrlink patch). The contents are there at trace level only, and never those with
-/// everyone's password in plain text.
+/// (nvrlink patch). The contents are there at trace level only, and never those that can
+/// hold passwords in plain text.
 fn log_unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Display) {
 	error!("{}", unparsed(part, msg_id, contents, why));
 	if !has_passwords(msg_id) {
@@ -94,9 +94,11 @@ fn log_unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Di
 	}
 }
 
-/// The list of users: devices send their passwords along.
+/// The list of users, which devices send with their passwords, and settings that can hold
+/// those of a server.
 fn has_passwords(msg_id: u32) -> bool {
 	matches!(msg_id, MSG_ID_GET_ABILITY_SUPPORT | MSG_ID_UPDATE_USER_LIST)
+		|| is_private_setting(msg_id)
 }
 
 fn unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Display) -> String {
@@ -278,6 +280,15 @@ fn bc_modern_msg<'a>(
 				let mut xml = parsed.unwrap_or_default();
 				xml.raw = Some(String::from_utf8_lossy(&processed_payload_buf).into_owned());
 				xml
+			} else if is_private_setting(header.msg_id) {
+				// The only struct that is used of these. It has no passwords.
+				BcXml {
+					email_task: parsed.ok().and_then(|xml| xml.email_task),
+					private: Some(super::xml::PrivateXml(
+						String::from_utf8_lossy(&processed_payload_buf).into_owned(),
+					)),
+					..Default::default()
+				}
 			} else {
 				parsed.map_err(|e| {
 					log_unparsed("Payload", header.msg_id, &processed_payload_buf, &e);
@@ -410,6 +421,59 @@ mod tests {
 			assert_eq!(xml.raw.as_deref(), kept.then_some(sent), "{msg_id}");
 			// The structs still work.
 			assert_eq!(xml.led_state.unwrap().state, "auto");
+		}
+	}
+
+	#[test]
+	fn a_section_that_can_hold_passwords_is_kept_and_never_printed() {
+		use bytes::BytesMut;
+		for msg_id in [
+			MSG_ID_GET_EMAIL_TASK,
+			MSG_ID_GET_FTP_TASK,
+			MSG_ID_GET_PUSH_TASK,
+		] {
+			// Also when a struct with passwords in it understands it.
+			let sent = "<?xml version=\"1.0\" ?>\n<body>\n<Email>\n<smtpServer>192.0.2.9\
+				</smtpServer>\n<password>hunter2</password>\n</Email>\n<EmailTask>\n\
+				<enable>1</enable>\n</EmailTask>\n</body>\n";
+			let meta = BcMeta {
+				msg_id,
+				channel_id: 0,
+				msg_num: 1,
+				stream_type: 0,
+				response_code: 200,
+				class: 0x6414,
+			};
+			let msg = Bc::new_from_xml(
+				meta,
+				BcXml {
+					private: Some(PrivateXml(sent.to_owned())),
+					..Default::default()
+				},
+			);
+			let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
+			let wire = msg
+				.serialize(vec![], context.get_encrypted())
+				.expect("serialize");
+			let back = Bc::deserialize(&context, &mut BytesMut::from(&wire[..])).expect("parse");
+			for m in [&msg, &back] {
+				let shown = format!("{m:?} {m:#?}");
+				assert!(
+					!shown.contains("hunter2") && !shown.contains("192.0.2.9"),
+					"{shown}"
+				);
+			}
+			let BcBody::ModernMsg(ModernMsg {
+				payload: Some(BcPayloads::BcXml(xml)),
+				..
+			}) = back.body
+			else {
+				panic!("expected XML");
+			};
+			assert_eq!(xml.private, Some(PrivateXml(sent.to_owned())));
+			assert!(xml.raw.is_none() && xml.email.is_none());
+			assert_eq!(xml.email_task.unwrap().enable, 1);
+			assert!(has_passwords(msg_id) && !is_setting(msg_id));
 		}
 	}
 

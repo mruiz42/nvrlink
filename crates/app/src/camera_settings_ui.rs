@@ -85,6 +85,7 @@ pub fn show(
             }
         }
     });
+    s.show(view.tab);
     ui.add_space(6.0);
 
     // The controls this camera has, by heading.
@@ -105,7 +106,7 @@ pub fn show(
         ui.weak(if s.reading() {
             "Reading…"
         } else {
-            "This camera reports nothing to set here."
+            "This camera reports nothing for this page."
         });
     }
     if view.tab == Tab::Stream && !groups.is_empty() {
@@ -113,6 +114,14 @@ pub fn show(
             ui,
             "Changes what is recorded too, from then on. The picture can stop for a moment \
              while the camera switches.",
+        );
+        ui.add_space(4.0);
+    }
+    if view.tab == Tab::Events && !groups.is_empty() {
+        help(
+            ui,
+            "What the camera does by itself, also when nvrlink isn't running. Addresses, \
+             servers and schedules are set up in Reolink's app.",
         );
         ui.add_space(4.0);
     }
@@ -168,12 +177,14 @@ fn row(ui: &mut egui::Ui, s: &mut CameraSettings, n: usize, c: &Control, value: 
     if let Some(Outcome::Failed(why)) = s.outcome(n) {
         ui.colored_label(ERROR_TEXT, format!("Not changed: {why}"));
     }
-    if let Some((_, question)) = c.confirm
+    if let Some((asked, question)) = c.confirm
         && s.asking.as_ref().is_some_and(|(a, _)| *a == n)
     {
         ui.horizontal(|ui| {
             ui.label(question);
-            if ui.button("Switch off").clicked() {
+            let off = matches!(c.kind, Kind::Switch { off, .. } if off == asked);
+            let yes = if off { "Switch off" } else { "Switch on" };
+            if ui.button(yes).clicked() {
                 s.answer(true);
             }
             if ui.button("Cancel").clicked() {
@@ -223,6 +234,11 @@ fn editor(
                     }
                 });
             picked
+        }
+        Kind::Info(words, after) => {
+            let word = words.iter().find(|(w, _)| *w == value);
+            ui.label(word.map_or_else(|| format!("{value}{after}"), |(_, l)| (*l).to_owned()));
+            None
         }
         Kind::Slider { lo, hi, flip } => {
             let turn = |v: i64| if flip { lo + hi - v } else { v };

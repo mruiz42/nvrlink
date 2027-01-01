@@ -256,6 +256,21 @@ pub struct BcXml {
 	/// fields the structs above don't know survive.
 	#[serde(skip)]
 	pub raw: Option<String>,
+	/// nvrlink patch: the same for a section that can hold passwords (see
+	/// [`crate::bc::model::is_private_setting`]).
+	#[serde(skip)]
+	pub private: Option<PrivateXml>,
+}
+
+/// The text of a section that can hold passwords (nvrlink patch). Printing it shows only how
+/// long it is.
+#[derive(PartialEq, Eq, Clone)]
+pub struct PrivateXml(pub String);
+
+impl std::fmt::Debug for PrivateXml {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "PrivateXml({} bytes)", self.0.len())
+	}
 }
 
 impl BcXml {
@@ -273,7 +288,7 @@ impl BcXml {
 		quick_xml::de::from_reader(s)
 	}
 	pub(crate) fn serialize<W: Write>(&self, mut w: W) -> Result<W, quick_xml::de::DeError> {
-		if let Some(raw) = &self.raw {
+		if let Some(raw) = self.raw.as_ref().or(self.private.as_ref().map(|p| &p.0)) {
 			w.write_all(raw.as_bytes()).map_err(xml_err)?;
 			return Ok(w);
 		}

@@ -43,10 +43,17 @@ impl BcCamera {
 					channel_id: Some(self.channel_id),
 					..Default::default()
 				}),
-				payload: xml.map(|raw| {
-					BcPayloads::BcXml(BcXml {
-						raw: Some(raw),
-						..Default::default()
+				payload: xml.map(|text| {
+					BcPayloads::BcXml(if is_private_setting(msg_id) {
+						BcXml {
+							private: Some(PrivateXml(text)),
+							..Default::default()
+						}
+					} else {
+						BcXml {
+							raw: Some(text),
+							..Default::default()
+						}
 					})
 				}),
 			}),
@@ -104,6 +111,14 @@ impl BcCamera {
 				payload: Some(BcPayloads::BcXml(BcXml { raw: Some(raw), .. })),
 				..
 			}) => Ok(raw),
+			BcBody::ModernMsg(ModernMsg {
+				payload:
+					Some(BcPayloads::BcXml(BcXml {
+						private: Some(PrivateXml(text)),
+						..
+					})),
+				..
+			}) => Ok(text),
 			_ => Err(Error::Other("the camera sent no settings")),
 		}
 	}
@@ -328,6 +343,36 @@ mod tests {
 			write().await,
 			Err(Error::CameraServiceUnavailable { code: 400, .. })
 		));
+	}
+
+	#[tokio::test]
+	async fn a_private_section_goes_back_whole_and_is_not_printed() {
+		let ftp = |on: u8| {
+			format!(
+				"<body>\n<Ftp version=\"1.1\">\n<channelId>0</channelId>\n<enable>{on}</enable>\n\
+				 <password>hunter2</password>\n</Ftp>\n</body>"
+			)
+		};
+		let private = |xml: String| BcXml {
+			private: Some(PrivateXml(xml)),
+			..Default::default()
+		};
+		let (before, after) = (private(ftp(0)), private(ftp(1)));
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_GET_FTP_TASK)
+			.reply_with(move |req| reply_200_xml(req, before))
+			.expect_msg(MSG_ID_SET_FTP_TASK)
+			.reply_with_xml(move |req, xml| {
+				assert_eq!(xml.private, Some(PrivateXml(ftp(1))));
+				assert!(!format!("{req:?}").contains("hunter2"));
+				reply_200_empty(req)
+			})
+			.expect_msg(MSG_ID_GET_FTP_TASK)
+			.reply_with(move |req| reply_200_xml(req, after));
+		let cam = BcCamera::from_mock_connection(mock.build().await).await;
+		let edits = [("Ftp/enable", "1".to_owned())];
+		let got = cam.change_setting(MSG_ID_GET_FTP_TASK, MSG_ID_SET_FTP_TASK, &edits);
+		assert_eq!(got.await.unwrap(), ftp(1));
 	}
 
 	#[tokio::test]

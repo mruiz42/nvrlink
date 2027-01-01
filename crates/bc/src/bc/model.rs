@@ -184,8 +184,50 @@ pub const MSG_ID_GET_AI_ALARM: u32 = 342;
 /// Object detection per type: write
 pub const MSG_ID_SET_AI_ALARM: u32 = 343;
 
+// nvrlink: what a camera does on an event, its sound and its sensors. Numbers from reolink_aio.
+/// Get whether events are uploaded to an FTP server
+pub const MSG_ID_GET_FTP_TASK: u32 = 70;
+/// Set whether events are uploaded to an FTP server
+pub const MSG_ID_SET_FTP_TASK: u32 = 71;
+/// Set whether events are pushed to Reolink's app
+pub const MSG_ID_SET_PUSH_TASK: u32 = 218;
+/// Get whether events are pushed to Reolink's app
+pub const MSG_ID_GET_PUSH_TASK: u32 = 219;
+/// Get whether autofocus is switched off
+pub const MSG_ID_GET_AUTO_FOCUS: u32 = 224;
+/// Set whether autofocus is switched off
+pub const MSG_ID_SET_AUTO_FOCUS: u32 = 225;
+/// Set whether events sound the siren
+pub const MSG_ID_SET_AUDIO_TASK: u32 = 231;
+/// Get whether events sound the siren
+pub const MSG_ID_GET_AUDIO_TASK: u32 = 232;
+/// Get the volumes
+pub const MSG_ID_GET_AUDIO_CFG: u32 = 264;
+/// Set the volumes
+pub const MSG_ID_SET_AUDIO_CFG: u32 = 265;
+/// Get the noise reduction of the microphone
+pub const MSG_ID_GET_AUDIO_NOISE: u32 = 439;
+/// Set the noise reduction of the microphone
+pub const MSG_ID_SET_AUDIO_NOISE: u32 = 440;
+
+/// Whether `msg_id` carries a setting whose section can hold the address and password of a
+/// server, or tokens. Its text is kept for writing it back, in
+/// [`super::xml::BcXml::private`], and never logged or printed.
+pub fn is_private_setting(msg_id: u32) -> bool {
+	matches!(
+		msg_id,
+		MSG_ID_GET_EMAIL_TASK
+			| MSG_ID_SET_EMAIL_TASK
+			| MSG_ID_GET_FTP_TASK
+			| MSG_ID_SET_FTP_TASK
+			| MSG_ID_GET_PUSH_TASK
+			| MSG_ID_SET_PUSH_TASK
+	)
+}
+
 /// Whether the reply to `msg_id` is a camera setting, whose text is kept as it came. Never
-/// one that carries accounts or passwords (sign-in, users, email, services).
+/// one that carries accounts or passwords (sign-in, users, email, services); see also
+/// [`is_private_setting`].
 pub fn is_setting(msg_id: u32) -> bool {
 	matches!(
 		msg_id,
@@ -196,6 +238,12 @@ pub fn is_setting(msg_id: u32) -> bool {
 			| MSG_ID_GET_COMPRESSION
 			| MSG_ID_GET_RECORD_SCHEDULE
 			| MSG_ID_GET_DISKS
+			| MSG_ID_GET_PIR_ALARM
+			| MSG_ID_BATTERY_INFO
+			| MSG_ID_GET_AUTO_FOCUS
+			| MSG_ID_GET_AUDIO_TASK
+			| MSG_ID_GET_AUDIO_CFG
+			| MSG_ID_GET_AUDIO_NOISE
 			| MSG_ID_GET_GENERAL
 			| MSG_ID_STREAM_INFO_LIST
 			| MSG_ID_GET_SUPPORT
