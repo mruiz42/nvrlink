@@ -1,36 +1,44 @@
-# nvrlink handoff, 2026-12-31
+# nvrlink handoff, updated 2026-12-31 (evening)
 
 Working notes for whoever picks this up next. This file lives only on the `handoff` branch; don't merge it.
 Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events rework + camera settings.
 
+This version replaces the earlier one, which said #55 was failing. It no longer is.
+
 ## Where things stand
 
-`main` is untouched since 0.6.1.
+`main` is untouched since 0.6.1. All code is committed and pushed, except the AUR change at the end of this file.
 
-| PR | Branch | What | State |
-|---|---|---|---|
-| #52 | `deps/zbus-advisories` | security updates | ready, goes into `main` first |
-| #47 | `fix/playback-time-and-picking` | right time, right clip, zoom at the cursor | ready |
-| #50 | `fix/playback-and-window-follow-ups` | #31, stacked on #47 | ready |
-| #48 | `fix/connection-reliability` | #32 | ready |
-| #49 | `fix/log-privacy-and-settings` | #35 | ready |
-| #51 | `fix/open-file-limit` | #26 | ready |
-| #53 | `testing` | all of the above, to try on a Mac. Draft, never merge | CI green on all platforms |
-| #54 | `feat/events-rework` | 0.7.0, #46, base `testing`. Draft | Linux and the audit pass; macOS and Windows were still waiting when this was written |
-| #55 | `feat/settings-foundation` | 0.7.0 camera settings, base #54. Draft | **CI fails on all three platforms**, see below |
-| none | `ci/aur-only-for-app-releases` | AUR publishes only for `v*` tags | not on GitHub: the token used lacks the `workflow` scope. Diff at the end |
+| PR | Branch | Base | What | CI |
+|---|---|---|---|---|
+| #52 | `deps/zbus-advisories` | `main` | security updates | green |
+| #47 | `fix/playback-time-and-picking` | `main` | #44, #45: right time, right clip, zoom at the cursor | audit red |
+| #50 | `fix/playback-and-window-follow-ups` | #47 | #31 | audit red |
+| #48 | `fix/connection-reliability` | `main` | #32 | audit red |
+| #49 | `fix/log-privacy-and-settings` | `main` | #35 | audit red |
+| #51 | `fix/open-file-limit` | `main` | #26 | audit red |
+| #53 | `testing` | `main` | all of 0.6.2 together. Draft, never merge | green |
+| #54 | `feat/events-rework` | `testing` | 0.7.0, #46: playback by events. Draft | green |
+| #55 | `feat/settings-foundation` | #54 | 0.7.0: camera settings. Draft | green |
+| #56 | `feat/lens-zoom` | #55 | 0.7.0: optical zoom and focus. Draft | green |
 
-- **#55:** the one error is Clippy's `type_complexity` at `crates/app/src/camera_settings_ui.rs:87` (`Vec<(&str, Vec<(usize, &Control, String)>)>`). CI stopped there, before the tests. Locally the app tests (377) and the new protocol tests passed; the full protocol, probe and detect suites were not run on its last commit.
-- **#47 to #51:** only the dependency audit is red. #52 updates the affected packages.
+- "Audit red" means only the dependency audit fails; #52 updates the affected packages. Linux, macOS and Windows pass.
+- The top of the stack, `feat/lens-zoom`, contains everything. Its build is the one to try: [this run](https://github.com/mruiz42/nvrlink/actions/runs/53091303186), artifact `nvrlink-macos` (also `nvrlink-linux`, `nvrlink-windows`).
 
-Mac build of `testing`: [this run](https://github.com/mruiz42/nvrlink/actions/runs/53073481056), artifact `nvrlink-macos`.
+## Not tested yet
+
+- **#44 is not confirmed on the owner's recorder.** The fix is tested with made-up streams only.
+- **#54:** going from clip to clip has been tried only with a scripted recorder.
+- **#55 and #56: nothing has been tried on a real camera.** Message numbers, names and ranges come from reolink_aio. The spotlight modes are the least certain.
+- **#55:** "View only" is known for motion and the lights by name, and for AI detection and picture by group. The ability names for the spotlight and recording aren't known, so the camera's refusal is shown there.
+- **#56:** the change that keeps **Presets ▾** open hasn't been tried in the app, because it needs a pan/tilt camera. A click on a lens slider that lasts no time at all isn't registered; a normal press is.
 
 ## Next
 
-1. **Owner tries the Mac build.** #44 (marker showed 7:00 for a 15:08 clip) is fixed in theory only. The marker must match the clock in the picture, and the log in `~/Library/Logs/nvrlink` should have a line "frame times are ... corrected". Don't publish 0.6.2 before this is confirmed.
-2. **Once the owner confirms and agrees to merge:** squash into `main` in the order #52, #47, #50 (retarget to `main`), #48, #49, #51, resolving CHANGELOG conflicts. Then close #53, move #54 and #55 to `main`, tick off #31, #32, #35, #37, and triage #33, #34, #36.
-3. **#55:** fix the Clippy error and run all checks; left-align the labels in `row` in `camera_settings_ui.rs`; show values read-only to users who may not change them; try it on a camera (`nvrlink-probe settings`, then `--roundtrip`). Then zones, resolution/bitrate/codec, overlay, siren, zoom, disks, time, users, reboot.
-4. **#54:** skipping from clip to clip has only been tested with a scripted recorder, not a real one.
+1. **The owner tries the Mac build.** Play a clip from the camera that showed 7:00 for a 15:08 clip: the marker must match the clock in the picture, and the log in `~/Library/Logs/nvrlink` should have a line "frame times are ... corrected". Don't publish 0.6.2 before this is confirmed.
+2. **Once the owner confirms and agrees to merge:** squash into `main` in the order #52, #47, #50 (retarget to `main`), #48, #49, #51, resolving CHANGELOG conflicts. Then close #53, move #54 to #56 onto `main`, tick off #31, #32, #35, #37, and triage #33, #34, #36.
+3. **Try #55 and #56 on a camera:** `nvrlink-probe settings` (read-only, private values masked), then a round trip on the camera the owner names, e.g. `nvrlink-probe settings --host <IP> --channels N --roundtrip 208/209:LedState/lightState=open` (it restores the value), then the same in the app.
+4. **Build the rest of 0.7.0**, see below. Best after step 3, because it all uses the same way of reading and changing settings, and several parts need the dump to settle their format.
 5. Release 0.6.2, then 0.7.0. Rewrite #38 to match the roadmap below.
 
 ## Decisions
@@ -40,17 +48,31 @@ Mac build of `testing`: [this run](https://github.com/mruiz42/nvrlink/actions/ru
 - On the owner's recorder, reading is fine. Changes only on a camera they name, and put back afterwards.
 - Push notifications outside the local network are out of scope.
 - The v0.5.2 draft release stays until the owner says to delete it.
+- Commit messages and PR texts don't mention AI tools.
 
 Still needed from the owner for device testing: how to reach the recorder (password in a private file, never in chat or the repo), which camera showed 7:00, and which camera may be changed.
 
 ## Practical
 
+- Start new 0.7.0 work from `feat/lens-zoom`, as a new branch with a draft PR on top of #56.
 - CI runs the checks in `CONTRIBUTING.md`. Clippy must run with `--all-targets -- -D warnings`.
 - CHANGELOG headings must carry a version (`## 0.7.0 (unreleased)`): a test checks it.
+- Working without a camera (`DEVELOPMENT.md`): `NVRLINK_FAKE_DEVICES=1` fills Settings → Cameras, `NVRLINK_FAKE_VIEWER=1` signs in as a user who may only look, `NVRLINK_FAKE_LENS=1` gives a test clip a zoom lens, `NVRLINK_FAKE_PLAYBACK=events` is a day of event-only cameras. They need `--file` test clips.
+- `gh pr edit` failed with a projectCards error; `gh api -X PATCH repos/mruiz42/nvrlink/pulls/N -F body=@file` works.
 
-## Plan for 0.7.0 and after
+### Where the settings code is
 
-The approved plan, from the roadmap and the settings work on. Parts of 2.0 and 2.1 are already in #54 and #55.
+| File | What |
+|---|---|
+| `crates/bc/src/bc/xml_edit.rs` | changes one value in the camera's XML and leaves every other byte alone |
+| `crates/bc/src/bc_protocol/settings.rs` | read, change, write, read back and compare |
+| `crates/bc/src/bc_protocol/ptz.rs` | `get_lens`, `move_lens` |
+| `crates/app/src/camera_settings.rs` | background task per camera; `CONTROLS` has one entry per setting, `Part::read_only` decides "View only" |
+| `crates/app/src/camera_settings_ui.rs` | the Settings → Cameras page |
+| `crates/app/src/lens.rs` | the zoom and focus task behind **Lens ▾** |
+| `crates/probe/src/settings.rs` | `nvrlink-probe settings` and `--roundtrip` |
+
+## Roadmap
 
 | Release | Contents |
 |---|---|
@@ -60,60 +82,27 @@ The approved plan, from the roadmap and the settings work on. Parts of 2.0 and 2
 | 0.9.0 | Battery cameras, doorbells and chimes, Windows on real hardware (#2) |
 | Later | Replay cache (#10), highlight reel (#25) |
 
-### Step 2: 0.7.0
+### 0.7.0: what is left
 
-#### 2.0 Events in playback, reworked (independent of settings)
+Message ids are from reolink_aio (MIT), used as a protocol reference only. "Get / set".
 
-- **Only the cameras on screen.** The list and the event buttons use `event_rows` in `app.rs`, which covers every camera in the layout. Use `visible_rows`, as the timeline does. One camera shown: its events only. A grid: the cameras on that page, each row naming its camera.
-- **Clicking an event in a grid keeps the grid**, and double-click opens that camera alone. Today one click leaves the grid, which would now also change the list under you.
-- **Event-only cameras.** Each clip is one row with its start, length and kinds, even if the recorder lists no event for it. When a clip ends, go straight to the next one. In a grid, a camera with no footage at that time says so instead of jumping ahead.
-- **Easier to hit.** Wider marks for short clips, and the timeline opens zoomed to where the footage is.
-- One shared function picks the clip for timeline clicks, the list and the event buttons, so they can't disagree. The highlight reel (#25) can build on it later.
+| Area | Done | Left | Messages for what is left |
+|---|---|---|---|
+| Detection | motion and AI sensitivity, AI delay | zones | 46/47, 342/343 |
+| Lights, siren, zoom | infrared, status light, spotlight, zoom, focus | siren | 263 |
+| Picture and stream | brightness, contrast, saturation, sharpness, day/night, HDR | name and time overlay; resolution, frame rate, bitrate, codec | 44/45, 56/57; allowed values from 146 |
+| Recording and device | on/off, length after an event, file length | the schedule's hours, disk status, device time, users, reboot | 81/82, 102, 104/105, 58/59, 23 |
 
-#### 2.1 Settings foundation (first settings PR; the others depend on it)
-
-**Keep the device's XML.** The typed structs drop unknown fields: `LedState` has no `IRLedBrightness`, so writing it back would lose that value.
-- `bc/xml.rs`: add a serde-skipped `raw` string to `BcXml`. `bc/de.rs` fills it for settings message ids only (never login); `serialize` writes it verbatim when set.
-- New `bc/xml_edit.rs`: replace the text at a path and leave every other byte alone. A missing path is an error, never an added field.
-- New `bc_protocol/settings.rs`: `read_setting(id)` and `change_setting(get_id, set_id, edits)`: read, edit, write, **read back and compare**. `set_helpers.rs` treats no reply as success, so read-back is the only proof.
-- Move `set_ledstate` onto this path. List the changes in `NOTICE.md`.
-
-**Probe.** New `nvrlink-probe settings`:
-- Default: read-only dump per channel, with names, emails, UIDs, network names and passwords masked.
-- `--roundtrip`: save the original to a file, change one value, read back, restore, and check the XML matches the original.
-
-**App.**
-- New `crates/app/src/camera_settings.rs`: one background task per open camera, modelled on `Ptz` in `ptz.rs` (command queue, shared state, error text), using the shared connection through `pipeline::connect`.
-- New `camera_settings_ui.rs`: a **Cameras** section in `settings_ui.rs` with a camera picker and four tabs. Also opened from a tile's right-click menu.
-- Show only what the camera reports (`get_support`, `get_abilityinfo`, and whether the read succeeded). A user without write permission sees values read-only.
-- Each control shows saving, saved, or the error, and always ends on the device's own value.
-- Offline sample data for tests and screenshots, following `fake.rs`.
-
-#### 2.2 Settings features, one PR each
-
-Message ids are from reolink_aio (MIT), used as a protocol reference. "Get / set".
-
-| PR | Controls | Messages |
-|---|---|---|
-| Detection | Motion sensitivity; per-type AI sensitivity and delay; zones | 46/47, 342/343 |
-| Lights, siren, zoom | Infrared, status light, spotlight, siren, zoom and focus. Live controls sit beside the pan/tilt pad | 208/209, 288, 289 or 438/290, 263, 294/295 |
-| Picture and stream | Brightness, contrast, saturation, sharpness, day/night; name and time overlay; resolution, frame rate, bitrate, codec | 26/25, 44/45, 56/57; allowed values from 146 |
-| Recording and device | Recording on/off, schedule, length after an event; disk status; time; users; reboot | 81/82, 54/55, 102, 104/105, 58/59, 23 |
-
-Unknowns to settle from the probe dump before building the screen:
+Settle from the probe dump before building the screen:
 - **Zones:** the reference only reads sensitivity from 46, so the zone format is unconfirmed. If the recorder doesn't return a usable grid, zones move to 0.8.0 and the rest of Detection ships.
 - **Overlay write (45)** and **writing a full schedule (82)**: not shown in the reference. Same rule.
 
 Safety:
 - Siren, reboot, deleting a user and switching recording off ask first. The signed-in user can't delete itself.
 - Changing resolution or codec restarts that camera's tile; check that live view and playback recover.
-- Fix `set_time`'s mixed UTC/local hours (#36) before exposing device time, and the merged per-channel abilities (#36) before relying on them.
+- Fix `set_time`'s mixed UTC/local hours (#36) before exposing device time.
 
-#### 2.3 Release
-
-README (new section, "What's next"), CHANGELOG, screenshots; rewrite #38 to match this roadmap; open issues for anything deferred and for 0.8.0.
-
-0.7.0 can be cut after any feature PR if one of them stalls.
+To release: README (new section, "What's next"), CHANGELOG, screenshots; rewrite #38; open issues for anything deferred and for 0.8.0. 0.7.0 can be cut after any feature PR if one of them stalls.
 
 ### Checking it on devices
 
