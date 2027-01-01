@@ -37,6 +37,11 @@
   footage.
 - Events from the day before show their date.
 
+### Fixes
+- Talk: when the camera refuses the sound, nvrlink says so. It looked as if it had been played.
+- On a recorder, what you may do with one camera no longer depends on what you may do with the
+  last one it lists.
+
 ## 0.6.2 (unreleased)
 
 ### Security

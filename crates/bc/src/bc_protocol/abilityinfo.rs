@@ -66,7 +66,7 @@ impl BcCamera {
 			debug!("Abilities: {}", info_str);
 		}
 
-		let mut abilities: Vec<String> = vec![];
+		let mut abilities: Vec<(Option<u8>, String)> = vec![];
 
 		let mut tokens: Vec<Option<&AbilityInfoToken>> = vec![
 			info.system.as_ref(),
@@ -88,13 +88,15 @@ impl BcCamera {
 						.ability_value
 						.replace(' ', "")
 						.split(',')
-						.map(|s| s.to_string()),
+						.map(|s| (sub_module.channel_id, s.to_string())),
 				);
 			}
 		}
 
-		let mut locked_abilities = self.abilities.write().await;
-		for ability in abilities.iter() {
+		// nvrlink patch: kept per channel (a recorder lists every channel), the stronger of
+		// two entries, and without what an earlier login could do.
+		let mut found = std::collections::HashMap::new();
+		for (channel, ability) in abilities {
 			// `rsplit_once` so the suffix is the kind and the prefix
 			// (with any embedded underscores intact) is the ability
 			// name. A naive `split('_').next().next()` silently drops
@@ -103,18 +105,17 @@ impl BcCamera {
 			let Some((ability_name, ability_kind)) = ability.rsplit_once('_') else {
 				continue;
 			};
-			match ability_kind {
-				"rw" => {
-					locked_abilities.insert(ability_name.to_string(), super::ReadKind::ReadWrite);
-				}
-				"ro" => {
-					locked_abilities.insert(ability_name.to_string(), super::ReadKind::ReadOnly);
-				}
-				_ => {
-					continue;
-				}
-			}
+			let kind = match ability_kind {
+				"rw" => super::ReadKind::ReadWrite,
+				"ro" => super::ReadKind::ReadOnly,
+				_ => continue,
+			};
+			let entry = found
+				.entry((channel, ability_name.to_string()))
+				.or_insert(kind);
+			*entry = entry.stronger(kind);
 		}
+		*self.abilities.write().await = found;
 
 		Ok(())
 	}
@@ -268,5 +269,63 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock).await;
 		let err = cam.populate_abilities().await.expect_err("err");
 		assert!(matches!(err, Error::CameraServiceUnavailable { .. }));
+	}
+
+	/// nvrlink patch: a recorder lists each ability once per channel.
+	#[tokio::test]
+	async fn abilities_are_kept_per_channel_and_replaced_at_the_next_login() {
+		fn info(subs: &[(Option<u8>, &str)]) -> BcXml {
+			BcXml {
+				ability_info: Some(AbilityInfo {
+					username: "admin".to_string(),
+					ptz: Some(AbilityInfoToken {
+						sub_module: subs
+							.iter()
+							.map(|(channel_id, v)| AbilityInfoSubModule {
+								channel_id: *channel_id,
+								ability_value: v.to_string(),
+							})
+							.collect(),
+					}),
+					..Default::default()
+				}),
+				..Default::default()
+			}
+		}
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_ABILITY_INFO)
+			.reply_with(|req| {
+				reply_200_xml(
+					req,
+					info(&[
+						(None, "general_ro"),
+						(Some(0), "control_rw"),
+						(Some(1), "control_ro"),
+						(Some(0), "control_ro"),
+						(Some(2), "version_ro"),
+					]),
+				)
+			})
+			.expect_msg(MSG_ID_ABILITY_INFO)
+			.reply_with(|req| reply_200_xml(req, info(&[(Some(0), "version_ro")])))
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.populate_abilities().await.expect("ok");
+		// Channel 0 may move its camera although channel 1, listed later, may not; and
+		// the second, weaker entry for channel 0 takes nothing away.
+		cam.has_ability_rw("control").await.expect("channel 0");
+		let one = cam.for_channel(1).await;
+		one.has_ability_ro("control").await.expect("may look");
+		one.has_ability_rw("control").await.expect_err("may not move");
+		// What belongs to no channel counts for all.
+		one.has_ability_ro("general").await.expect("general");
+		// A channel without an entry: as before, whatever the recorder lists. It says no
+		// itself if need be.
+		let two = cam.for_channel(2).await;
+		two.has_ability_rw("control").await.expect("listed somewhere");
+		// Signing in again replaces the list.
+		cam.populate_abilities().await.expect("ok");
+		cam.has_ability_ro("control").await.expect_err("gone");
 	}
 }

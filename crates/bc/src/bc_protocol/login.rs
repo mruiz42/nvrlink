@@ -68,6 +68,9 @@ impl BcCamera {
 			let connection = self.get_connection();
 			let msg_num = self.new_message_num();
 			let mut sub_login = connection.subscribe(MSG_ID_LOGIN, msg_num).await?;
+			// What an earlier login agreed on says nothing about this one (nvrlink patch).
+			self.encryption
+				.store(crate::bc_protocol::Encryption::UNKNOWN, Ordering::Relaxed);
 
 			// Login flow is: Send legacy login message, expect back a modern message with Encryption
 			// details.  Then, re-send the login as a modern login message.  Expect back a device info
@@ -538,5 +541,20 @@ mod tests {
 			.await
 			.expect_err("err");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
+	}
+
+	/// nvrlink patch: a reply that names no encryption is not taken for AES.
+	#[tokio::test]
+	async fn login_require_aes_refuses_a_reply_that_names_no_encryption() {
+		use crate::bc_protocol::{Credentials, Encryption};
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_LOGIN)
+			.reply_with(|req| reply_200_xml(req, encryption_reply("abc123")))
+			.build()
+			.await;
+		let creds = Credentials::new("admin", Some("hunter2"));
+		let cam = BcCamera::from_mock_connection_with_credentials(mock, creds).await;
+		let err = cam.login_require_aes().await.expect_err("err");
+		assert!(matches!(err, Error::WeakEncryption(Encryption::Unknown)), "{err:?}");
 	}
 }

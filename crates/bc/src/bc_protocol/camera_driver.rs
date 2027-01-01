@@ -486,16 +486,25 @@ mod tests {
 			let now = time::OffsetDateTime::now_utc();
 			let _ = run(dr.set_time(now)).await;
 		}
-		// get_users: err_code 500.
+		// get_users: err_code 500. nvrlink patch: this named the wrong message, and passed
+		// because the missing ability ended the call before it was sent.
 		{
 			let mock = MockConnection::new()
-				.expect_msg(MSG_ID_UPDATE_USER_LIST)
+				.expect_msg(MSG_ID_GET_ABILITY_SUPPORT)
 				.reply_with(|req| reply_err_code(req, 500))
 				.build()
 				.await;
 			let cam = BcCamera::from_mock_connection(mock).await;
+			cam.test_set_ability("user", false).await;
 			let dr: &dyn CameraDriver = &cam;
-			let _ = run(dr.get_users()).await;
+			let r = run(dr.get_users()).await;
+			assert!(
+				matches!(
+					r,
+					Ok(Err(crate::Error::CameraServiceUnavailable { code: 500, .. }))
+				),
+				"{r:?}"
+			);
 		}
 		// add_user / modify_user / delete_user: send-only commands —
 		// even with empty mock the send-then-recv recv blocks, so 200 ms

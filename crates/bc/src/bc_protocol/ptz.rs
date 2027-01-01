@@ -141,6 +141,14 @@ impl BcCamera {
 		sub_set.send(send).await?;
 		let msg = sub_set.recv().await?;
 
+		// nvrlink patch: say that it refused.
+		if msg.meta.response_code != 200 {
+			return Err(Error::CameraServiceUnavailable {
+				id: msg.meta.msg_id,
+				code: msg.meta.response_code,
+			});
+		}
+
 		if let BcBody::ModernMsg(ModernMsg {
 			payload: Some(BcPayloads::BcXml(BcXml {
 				ptz_preset: Some(ptz_preset),
@@ -814,5 +822,22 @@ mod tests {
 		cam.test_set_ability("control", true).await;
 		let err = cam.zoom_to(1500).await.expect_err("should fail");
 		assert!(matches!(err, Error::UnintelligibleReply { .. }));
+	}
+
+	/// nvrlink patch: a refusal is reported as one, with its code.
+	#[tokio::test]
+	async fn get_ptz_preset_says_when_the_camera_refuses() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_GET_PTZ_PRESET)
+			.reply_with(|req| reply_err_code(req, 405))
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("control", false).await;
+		let err = cam.get_ptz_preset().await.expect_err("refused");
+		assert!(
+			matches!(err, Error::CameraServiceUnavailable { code: 405, .. }),
+			"{err:?}"
+		);
 	}
 }
