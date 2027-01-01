@@ -5,6 +5,7 @@ use eframe::egui::{self, Color32, RichText};
 use crate::app::ERROR_TEXT;
 use crate::camera_settings::{CONTROLS, CameraSettings, Control, Kind, Outcome, Tab};
 use crate::settings_ui::{Camera, group, help, title};
+use crate::stream_settings;
 
 /// What the section remembers while the window is open.
 #[derive(Default)]
@@ -94,7 +95,7 @@ pub fn show(
         .filter(|(_, c)| c.tab == view.tab)
     {
         let Some(value) = s.value(n) else { continue };
-        let heading = c.part.title();
+        let heading = c.heading();
         match groups.last_mut() {
             Some((h, list)) if *h == heading => list.push((n, c, value)),
             _ => groups.push((heading, vec![(n, c, value)])),
@@ -106,6 +107,14 @@ pub fn show(
         } else {
             "This camera reports nothing to set here."
         });
+    }
+    if view.tab == Tab::Stream && !groups.is_empty() {
+        help(
+            ui,
+            "Changes what is recorded too, from then on. The picture can stop for a moment \
+             while the camera switches.",
+        );
+        ui.add_space(4.0);
     }
     for (heading, controls) in groups {
         group(ui, |ui| {
@@ -189,17 +198,27 @@ fn editor(
                 .changed()
                 .then(|| if checked { on } else { off }.to_owned())
         }
-        Kind::Choice(all) => {
+        Kind::Choice(_) | Kind::Stream(_) => {
+            let all = s.choices(n);
             let mut picked = None;
-            let named = all.iter().find(|(v, _)| *v == value);
+            let named = match c.kind {
+                Kind::Stream(v) => Some(stream_settings::label(v, value)),
+                _ => all.iter().find(|(v, _)| v == value).map(|(_, l)| l.clone()),
+            };
+            let named = named.unwrap_or_else(|| value.to_owned());
+            if all.iter().all(|(v, _)| v == value) {
+                // Nothing else to pick.
+                ui.label(named);
+                return None;
+            }
             egui::ComboBox::from_id_salt(("camera-setting", n))
                 .width(180.0)
                 // One this list doesn't know stays as it is until another is picked.
-                .selected_text(named.map_or(value, |(_, l)| *l))
+                .selected_text(named)
                 .show_ui(ui, |ui| {
                     for (v, l) in all {
-                        if ui.selectable_label(*v == value, *l).clicked() && *v != value {
-                            picked = Some((*v).to_owned());
+                        if ui.selectable_label(v == value, l).clicked() && v != value {
+                            picked = Some(v);
                         }
                     }
                 });

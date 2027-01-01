@@ -2190,6 +2190,13 @@ pub struct SupportItem {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub audio_version: Option<u32>,
+	/// Lets the user pick the codec of its streams (nvrlink patch)
+	#[serde(
+		default,
+		rename = "supportEncoderSelect",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub encoder_select: Option<u32>,
 	/// Supports LED control
 	#[serde(default, rename = "ledCtrl", skip_serializing_if = "Option::is_none")]
 	pub led_ctrl: Option<u32>,
