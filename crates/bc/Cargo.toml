@@ -121,6 +121,10 @@ features = [
     "local-offset",
 ]
 
+[dependencies.socket2]
+version = "0.6"
+features = ["all"]
+
 [dependencies.tokio]
 version = "1.27.0"
 features = ["full"]
