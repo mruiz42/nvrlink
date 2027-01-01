@@ -574,6 +574,7 @@ dependencies = [
  "rand 0.8.8",
  "regex",
  "serde",
+ "socket2",
  "thiserror 2.0.21",
  "time",
  "tokio",
