@@ -68,8 +68,12 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
 <details>
 <summary>More</summary>
 
-- Drag on the timeline to jump, scroll over it to zoom. ⏪ / ⏩ skip 30 seconds, 1× to 8×
-  set the speed. ◀ Event / Event ▶ jump between events; the ■ buttons hide a kind.
+- Drag on the timeline to jump. Scroll or pinch over it to zoom in on the pointer; scroll
+  sideways (or Shift and the wheel) to move along.
+- Between two recordings, a click plays the nearest one on that camera's row; hover to see
+  which. On a wide event mark, a click plays that moment, and its left edge the start.
+- ⏪ / ⏩ skip 30 seconds, 1× to 8× set the speed. ◀ Event / Event ▶ jump between events;
+  the ■ buttons hide a kind.
 - **🔔** lists the events. Click one to watch that camera alone, **↑** / **↓** to step
   through them, **‹ Back to grid** (or Esc) to return.
 - Playback opens on one camera; **←** / **→** switch. A bigger layout plays several in step,

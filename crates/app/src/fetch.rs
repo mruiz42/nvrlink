@@ -13,7 +13,7 @@ use bc::bc_protocol::{BcCamera, StreamKind};
 use bc::bcmedia::model::{BcMedia, VideoType};
 use video::{AudioCodec, Codec, Mp4Writer};
 
-use crate::clock::{Day, from_xml, to_xml};
+use crate::clock::{Day, FrameClock, from_xml, to_xml};
 use crate::pipeline::{LoginGuard, device_offset};
 
 /// Longest wait for a recorder reply (search, starting a download, its first data).
@@ -184,14 +184,17 @@ impl Cutter {
 
 /// Turns a download's packets into positioned items (as playback does: key frames carry
 /// Unix seconds, every frame camera microseconds).
-#[derive(Default)]
 struct Positions {
-    base: Option<(i64, u32)>,
+    times: FrameClock,
     last: Option<i64>,
 }
 
 impl Positions {
-    fn item(&mut self, media: BcMedia, offset: i64) -> Option<Item> {
+    fn new(times: FrameClock) -> Self {
+        Self { times, last: None }
+    }
+
+    fn item(&mut self, media: BcMedia) -> Option<Item> {
         let (data, key, vt, us, time) = match media {
             BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
             BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
@@ -199,11 +202,12 @@ impl Positions {
             BcMedia::Adpcm(a) => return self.audio(AudioCodec::Adpcm, a.data),
             _ => return None,
         };
-        if let (true, Some(t)) = (key, time) {
-            self.base = Some((i64::from(t), us));
+        if let (true, Some(t)) = (key, time)
+            && let Some(c) = self.times.key_frame(i64::from(t), us)
+        {
+            log::info!("clip download: frame times are {c:+} s off their recording; corrected");
         }
-        let (t, us0) = self.base?;
-        let pos = (t + offset) * 1000 + i64::from(us.wrapping_sub(us0) / 1_000);
+        let pos = self.times.position_ms(us)?;
         self.last = Some(pos);
         let codec = match vt {
             VideoType::H264 => Codec::H264,
@@ -532,7 +536,8 @@ async fn download_into(
             .context("starting the download")?;
             data
         };
-        let mut positions = Positions::default();
+        let mut positions =
+            Positions::new(FrameClock::new(offset, recording_around(&recs, (s, e)), s));
         let mut got_any = false;
         loop {
             if progress.cancelled() {
@@ -549,7 +554,7 @@ async fn download_into(
                 Ok(Ok(Ok(m))) => m,
             };
             got_any = true;
-            let Some(item) = positions.item(media, offset) else {
+            let Some(item) = positions.item(media) else {
                 continue;
             };
             match cutter.push(item) {
@@ -572,6 +577,14 @@ async fn download_into(
         let _ = data.shutdown().await;
     }
     Ok(true)
+}
+
+/// The whole recording that piece `s..=e` (see [`pieces`]) was cut from: the device may send
+/// from its start.
+fn recording_around(recs: &[(i64, i64)], (s, e): (i64, i64)) -> (i64, i64) {
+    recs.iter()
+        .filter(|(a, b)| (*a..=*b).contains(&s))
+        .fold((s, e), |(s, e), &(a, b)| (s.min(a), e.max(b)))
 }
 
 /// A display-time range in the device's own time (device = display + `shift`), and the
@@ -748,7 +761,8 @@ mod tests {
         // 6 s of video from Unix 1_764_000_000; the device is an hour ahead of UTC.
         let (unix0, offset) = (1_764_000_000i64, 3600);
         let local0 = unix0 + offset;
-        let mut positions = Positions::default();
+        let mut positions =
+            Positions::new(FrameClock::new(offset, (local0, local0 + 6), local0 + 2));
         // Ask for 2.5 s – 4.5 s: written from the key frame at 2.0 s to 4.5 s.
         let mut cutter = Cutter::new(local0 * 1000 + 2500, local0 * 1000 + 4500);
         let out_path = dir.join("out.mp4");
@@ -781,7 +795,7 @@ mod tests {
             let mut block = vec![0, 0, 0, 0];
             block.extend((0..400).map(|j| if j / 40 % 2 == 0 { 0x33 } else { 0xBB }));
             let sound = BcMedia::Adpcm(BcMediaAdpcm { data: block });
-            let items = [media, sound].map(|m| positions.item(m, offset).unwrap());
+            let items = [media, sound].map(|m| positions.item(m).unwrap());
             for item in items {
                 match cutter.push(item) {
                     Step::Write(items) => {
