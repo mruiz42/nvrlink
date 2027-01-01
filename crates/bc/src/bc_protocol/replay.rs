@@ -561,7 +561,7 @@ impl BcCamera {
 					// The recording was opened for this: without a stop it stays open on
 					// the device, which has room for only a few (nvrlink patch).
 					if let Some(stop) = stop {
-						send_stop(&connection, stop).await;
+						let _ = connection.send_stop(stop).await;
 					}
 					let _ = ready_tx.send(Err(e));
 					return Ok(());
@@ -599,7 +599,7 @@ impl BcCamera {
 			}
 			drop(sub);
 			if let Some(stop) = stop {
-				send_stop(&connection, stop).await;
+				let _ = connection.send_stop(stop).await;
 			}
 			Ok(())
 		});
@@ -611,26 +611,16 @@ impl BcCamera {
 	}
 }
 
-/// Send `stop` and wait a moment for the answer (best effort).
-async fn send_stop(connection: &super::BcConnection, stop: Bc) {
-	let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-		let mut s = connection.subscribe(stop.meta.msg_id, stop.meta.msg_num).await?;
-		s.send(stop).await?;
-		s.recv().await.map(|_| ())
-	})
-	.await;
-}
-
-/// Parse BcMedia out of a stream of payload chunks. Unlike the live-view codec, which
-/// discards its whole buffer on a parse error, this skips to the next packet magic: downloads
-/// carry a non-media block after the stream info, and the media continues right after it.
+/// Parse BcMedia out of a stream of payload chunks. Like the live-view codec, this skips to
+/// the next packet magic on a parse error: downloads carry a non-media block after the stream
+/// info, and the media continues right after it.
 fn media_stream<'a, S>(
 	chunks: S,
 ) -> impl futures::Stream<Item = Result<crate::bcmedia::model::BcMedia>> + 'a
 where
 	S: futures::Stream<Item = std::io::Result<Vec<u8>>> + Unpin + Send + 'a,
 {
-	use crate::bcmedia::model::BcMedia;
+	use crate::bcmedia::{codex::find_media_start, model::BcMedia};
 	let state = (chunks, bytes::BytesMut::new(), 0usize);
 	futures::stream::unfold(state, |(mut chunks, mut buf, mut skipped)| async move {
 		loop {
@@ -666,14 +656,6 @@ where
 	})
 }
 
-/// Offset of the first BcMedia packet magic in `buf`.
-fn find_media_start(buf: &[u8]) -> Option<usize> {
-	buf.windows(4).position(|w| {
-		matches!(w, b"1001" | b"1002" | b"05wb" | b"01wb")
-			|| (w[0].is_ascii_digit() && matches!(w[1], b'0' | b'1') && &w[2..] == b"dc")
-	})
-}
-
 fn reply_xml(reply: &Bc) -> Option<&BcXml> {
 	match &reply.body {
 		BcBody::ModernMsg(ModernMsg {
@@ -694,6 +676,7 @@ fn reply_files(reply: &Bc) -> Vec<FileInfo> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::bcmedia::codex::find_media_start;
 
 	fn t(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> XmlTime {
 		XmlTime {

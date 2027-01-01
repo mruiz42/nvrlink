@@ -325,7 +325,10 @@ pub struct BcMeta {
 #[derive(Debug)]
 pub(crate) struct BcContext {
 	pub(crate) credentials: Credentials,
-	pub(crate) in_bin_mode: HashSet<u16>,
+	/// Messages whose payload is binary until the device says otherwise, by id and number.
+	/// nvrlink patch: it was the number alone. That comes round again after 65536 messages,
+	/// and the answer to another command then arrived as raw bytes.
+	pub(crate) in_bin_mode: HashSet<(u32, u16)>,
 	pub(crate) encryption_protocol: EncryptionProtocol,
 	pub(crate) debug: bool,
 }
@@ -393,13 +396,12 @@ impl BcContext {
 		&self.encryption_protocol
 	}
 
-	pub(crate) fn binary_on(&mut self, msg_id: u16) {
-		self.in_bin_mode.insert(msg_id);
+	pub(crate) fn binary_on(&mut self, msg_id: u32, msg_num: u16) {
+		self.in_bin_mode.insert((msg_id, msg_num));
 	}
 
-	#[allow(unused)] // Used in tests
-	pub(crate) fn binary_off(&mut self, msg_id: u16) {
-		self.in_bin_mode.remove(&msg_id);
+	pub(crate) fn binary_off(&mut self, msg_id: u32, msg_num: u16) {
+		self.in_bin_mode.remove(&(msg_id, msg_num));
 	}
 
 	pub(crate) fn debug_on(&mut self) {

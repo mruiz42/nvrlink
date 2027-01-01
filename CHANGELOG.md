@@ -77,6 +77,12 @@
   taken, not when the check was done.
 - A camera that refuses video for a moment, as it may after a change of resolution, is tried
   again at once. Its tile waited a minute, saying that no camera was there.
+- One damaged piece of a live stream no longer takes the good pictures and sound next to it
+  along.
+- Stopping a stream waits for the device to confirm it, for at most a few seconds. Before, the
+  connection could close before the device had been told.
+- After days on one connection, when its message numbers start again, an answer is no longer
+  misread as video or given to another request.
 
 ## 0.6.2 (unreleased)
 

@@ -4,7 +4,7 @@
 //!
 use crate::bcmedia::model::*;
 use crate::{Error, Result};
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use log::*;
 use tokio_util::codec::{Decoder, Encoder};
 
@@ -22,6 +22,14 @@ impl BcMediaCodex {
 			amount_skipped: 0,
 		}
 	}
+}
+
+/// Offset of the first BcMedia packet magic in `buf`.
+pub(crate) fn find_media_start(buf: &[u8]) -> Option<usize> {
+	buf.windows(4).position(|w| {
+		matches!(w, b"1001" | b"1002" | b"05wb" | b"01wb")
+			|| (w[0].is_ascii_digit() && matches!(w[1], b'0' | b'1') && &w[2..] == b"dc")
+	})
 }
 
 impl Encoder<BcMedia> for BcMediaCodex {
@@ -75,9 +83,13 @@ impl Decoder for BcMediaCodex {
 							debug!("Error in stream attempting to restore");
 							trace!("   Stream Error: {:?}", e);
 						}
-						// Drop the whole packet and wait for a packet that starts with magic
-						self.amount_skipped += src.len();
-						src.clear();
+						// nvrlink patch: go on at the next packet's magic (all that had arrived
+						// was dropped, good packets too). Without one, keep the last bytes: a
+						// magic may have arrived in part.
+						let skip = find_media_start(&src[1..])
+							.map_or(src.len().saturating_sub(3).max(1), |p| p + 1);
+						self.amount_skipped += skip;
+						src.advance(skip);
 						continue;
 					}
 				}
@@ -179,11 +191,39 @@ mod tests {
 	fn decode_non_strict_skips_garbage_and_returns_none() {
 		let mut codec = BcMediaCodex::new(false);
 		// Garbage bytes with no valid magic — non-strict should drain
-		// and return None (buffer cleared, ready for resync).
+		// and return None (but for what may be the start of a magic).
 		let mut buf = BytesMut::from(&[0xffu8, 0xff, 0xff, 0xff][..]);
 		let out = codec.decode(&mut buf).expect("decode ok");
 		assert!(out.is_none());
-		assert!(buf.is_empty(), "non-strict decode should clear buffer");
+		assert!(buf.len() < 4, "non-strict decode should drop the garbage");
+	}
+
+	#[test]
+	fn a_damaged_packet_costs_only_itself() {
+		let mut codec = BcMediaCodex::new(false);
+		let mut buf = BytesMut::from(&[0xffu8; 50][..]);
+		codec.encode(sample_iframe(), &mut buf).unwrap();
+		codec
+			.encode(BcMedia::Aac(BcMediaAac { data: vec![0u8; 8] }), &mut buf)
+			.unwrap();
+		assert!(matches!(codec.decode(&mut buf), Ok(Some(BcMedia::Iframe(_)))));
+		assert!(matches!(codec.decode(&mut buf), Ok(Some(BcMedia::Aac(_)))));
+		assert!(matches!(codec.decode(&mut buf), Ok(None)));
+	}
+
+	#[test]
+	fn a_magic_that_arrives_in_two_parts_is_found() {
+		let mut codec = BcMediaCodex::new(false);
+		let mut good = BytesMut::new();
+		codec.encode(sample_iframe(), &mut good).unwrap();
+		for part in 1..4 {
+			let mut buf = BytesMut::from(&[0xffu8; 50][..]);
+			buf.extend_from_slice(&good[..part]);
+			assert!(matches!(codec.decode(&mut buf), Ok(None)));
+			buf.extend_from_slice(&good[part..]);
+			let got = codec.decode(&mut buf);
+			assert!(matches!(got, Ok(Some(BcMedia::Iframe(_)))), "{part}: {got:?}");
+		}
 	}
 
 	#[test]
@@ -201,18 +241,6 @@ mod tests {
 		let out = codec.decode(&mut buf).expect("decode ok").expect("some");
 		assert!(matches!(out, BcMedia::Iframe(_)));
 	}
-
-	// Coverage note: lines 56-57 (Ok with amount_skipped>0 reset) and
-	// line 72 (non-strict `src.is_empty()` return after Err(e)) are
-	// defensive dead code. The non-strict error path calls
-	// `src.clear()` then `continue;`, so the next iteration always
-	// sees an empty src — which produces NomIncomplete (covered by
-	// lines 62-64), not the generic `Err(e)` arm. By the time control
-	// could reach line 72, amount_skipped has been reset in the
-	// NomIncomplete branch. Similarly, the Ok-arm reset at 56-57 would
-	// need the buffer to contain garbage *then* a valid frame, but
-	// `src.clear()` discards both. Leaving these three lines
-	// uncovered keeps codex.rs at 29/32 (90.6%).
 
 	#[test]
 	fn decode_non_strict_amount_skipped_reset_on_incomplete() {
