@@ -67,24 +67,19 @@ impl StreamData {
 
 	/// Pull data from the camera's buffer
 	/// This returns raw BcMedia packets
+	///
+	/// nvrlink patch: what had arrived when the background task ended is still handed out
+	/// (the last moments of a recording were lost), and the task's handle is taken before it
+	/// is awaited: `shutdown` awaited it a second time, which panics.
 	pub async fn get_data(&mut self) -> Result<Result<BcMedia>> {
-		if let Some(handle) = self.handle.as_mut() {
-			if handle.is_finished() {
-				self.abort_handle.cancel();
-				handle.await??;
-				return Err(Error::StreamFinished);
-			}
-		} else {
-			self.abort_handle.cancel();
-			return Err(Error::StreamFinished);
+		if let Some(data) = self.rx.recv().await {
+			return Ok(data);
 		}
-		match self.rx.recv().await {
-			Some(data) => Ok(data),
-			None => {
-				self.abort_handle.cancel();
-				Err(Error::StreamFinished)
-			}
+		self.abort_handle.cancel();
+		if let Some(handle) = self.handle.take() {
+			handle.await??;
 		}
+		Err(Error::StreamFinished)
 	}
 
 	/// Attempts to gracefully shutdown this will cancel the background task and send
@@ -780,6 +775,33 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn a_finished_stream_hands_out_what_arrived_and_can_still_be_shut_down() {
+		let (tx, rx) = channel(4);
+		let task = tokio::spawn(async move {
+			for us in [1, 2] {
+				let frame = BcMedia::Pframe(crate::bcmedia::model::BcMediaPframe {
+					video_type: crate::bcmedia::model::VideoType::H264,
+					microseconds: us,
+					data: vec![0; 4],
+				});
+				let _ = tx.send(Ok(frame)).await;
+			}
+			Ok(())
+		});
+		let mut sd = StreamData::from_parts(task, rx, CancellationToken::new());
+		while !sd.handle.as_ref().is_some_and(|h| h.is_finished()) {
+			tokio::task::yield_now().await;
+		}
+		for _ in 0..2 {
+			sd.get_data().await.expect("not lost").expect("a frame");
+		}
+		assert!(matches!(sd.get_data().await, Err(Error::StreamFinished)));
+		// Used to panic: the finished task was awaited twice.
+		sd.shutdown().await.expect("nothing left to stop");
+		assert!(matches!(sd.get_data().await, Err(Error::StreamFinished)));
+	}
+
+	#[tokio::test]
 	async fn start_video_get_data_after_task_finished_covers_is_finished_branch() {
 		// Handshake rejects with 500; the best-effort stop_video that
 		// runs after the failure is scripted so the task drains
@@ -867,25 +889,21 @@ mod tests {
 			.start_video(StreamKind::Main, 4, false)
 			.await
 			.expect("start_video task spawn ok");
-		// Drain the task. Once both scripted expectations are
-		// consumed, the task either completes or the next recv
-		// blocks — either way the stop_video request was sent.
-		let _ = tokio::time::timeout(tokio::time::Duration::from_millis(500), async {
-			while sd.get_data().await.is_ok() {}
-		})
-		.await;
-		// Confirm the spawned task has actually consumed the stop
-		// expectation by yielding until it terminates.
-		for _ in 0..100 {
-			if sd.handle.as_ref().is_some_and(|h| h.is_finished()) {
-				break;
+		// The stream only ends once the task has: after the stop was sent and answered.
+		let end = tokio::time::timeout(tokio::time::Duration::from_millis(500), async {
+			loop {
+				if let Err(e) = sd.get_data().await {
+					return e;
+				}
 			}
-			tokio::task::yield_now().await;
-		}
+		})
+		.await
+		.expect("task should have finished after consuming both scripted exchanges");
 		assert!(
-			sd.handle.as_ref().is_some_and(|h| h.is_finished()),
-			"task should have finished after consuming both scripted exchanges"
+			matches!(end, Error::UnintelligibleReply { .. }),
+			"the refusal is reported: {end}"
 		);
+		assert!(sd.handle.is_none());
 	}
 
 	#[tokio::test]

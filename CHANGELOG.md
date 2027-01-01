@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.2 (unreleased)
+
+### Connection
+- **A device that loses power or its network is noticed** in about 30 seconds and
+  reconnected. Before, nothing said it was gone and every request waited.
+- One stream that stops being read no longer freezes the others from the same recorder.
+- A recording the recorder refuses to start is closed again, instead of using up one of its
+  few playback slots. The last moments of a recording are no longer lost.
+
 ## 0.6.1 (2026-12-25)
 
 ### What's new
