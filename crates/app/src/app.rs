@@ -4488,14 +4488,16 @@ impl App {
             self.zoom_for = alone;
         }
         self.bandwidth.sample(&self.running);
-        // The playhead follows the first camera on screen that reports a position.
+        // The playhead follows the camera last picked on the timeline or in the event list,
+        // else the first camera on screen that reports a position.
         if self.playback_on {
-            let pos = self
-                .arrangement
-                .visible()
-                .into_iter()
-                .flatten()
-                .filter_map(|k| self.channel(&k))
+            let follow = self.playback.as_ref().and_then(|pb| pb.follow.clone());
+            let mut keys: Vec<ChannelKey> =
+                self.arrangement.visible().into_iter().flatten().collect();
+            keys.sort_by_key(|k| Some(k) != follow.as_ref());
+            let pos = keys
+                .iter()
+                .filter_map(|k| self.channel(k))
                 .find_map(|c| self.status_of(c).and_then(|s| s.pos));
             // Video from the current seek is on screen: queued timeline clicks may proceed.
             let video = self
