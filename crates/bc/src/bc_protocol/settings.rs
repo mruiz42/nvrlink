@@ -17,7 +17,7 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(8);
 const SET_TIMEOUT: Duration = Duration::from_secs(3);
 /// When to look whether a change was taken. Some cameras still report the old value for a
 /// moment.
-const READ_BACK: [Duration; 4] = [
+pub(super) const READ_BACK: [Duration; 4] = [
 	Duration::ZERO,
 	Duration::from_millis(300),
 	Duration::from_secs(1),

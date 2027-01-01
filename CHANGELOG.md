@@ -32,6 +32,13 @@
 - **⚙ Settings → Devices → Restart…** restarts a recorder or camera, after asking. Its cameras
   connect again by themselves once it is back.
 
+### Users of a device
+- **⚙ Settings → Devices → Users…** lists who can sign in to a recorder or camera, and lets an
+  administrator add a user, give one a new password, or delete one, after asking.
+- The list is read from the device again after every change, and no other user is touched.
+- The user you are signed in as can't be changed here. To change someone's level, delete the
+  user and add them again.
+
 ### Siren
 - **Siren…** in the toolbar, for a camera shown alone that has one. It asks first, then sounds
   once and stops by itself.

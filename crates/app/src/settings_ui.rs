@@ -205,6 +205,14 @@ pub enum Action {
     AddDevice,
     /// Restart a device (key prefix).
     Restart(String),
+    /// Show a device's users, or stop showing them (key prefix).
+    Users(String),
+    /// Ask the device for its users again (key prefix).
+    ReadUsers(String),
+    /// Delete the named user of a device (key prefix).
+    DeleteUser(String, String),
+    /// Add the user, or change the password, that the form is filled in for.
+    SendUserForm,
     /// Read a device's disks again (key prefix).
     ReadStorage(String),
     /// Read a device's clock again (key prefix).
@@ -223,7 +231,7 @@ pub enum Action {
 
 const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
 /// The tiles' "not encrypted" orange.
-const WARNING_TEXT: Color32 = Color32::from_rgb(255, 180, 90);
+pub(crate) const WARNING_TEXT: Color32 = Color32::from_rgb(255, 180, 90);
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -232,6 +240,7 @@ pub fn show(
     cx: &Context,
     camera_view: &mut crate::camera_settings_ui::View,
     camera_settings: Option<&mut crate::camera_settings::CameraSettings>,
+    users: &mut crate::users::Users,
 ) -> Option<Action> {
     let mut action = None;
     ui.add_space(10.0);
@@ -277,7 +286,7 @@ pub fn show(
                     ui.set_max_width(640.0);
                     ui.add_space(4.0);
                     match section {
-                        Section::Account => account(ui, &mut s.controls, cx, &mut action),
+                        Section::Account => account(ui, &mut s.controls, cx, users, &mut action),
                         Section::Cameras => crate::camera_settings_ui::show(
                             ui,
                             camera_view,
@@ -324,7 +333,13 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, description: &str) {
     ui.add_space(4.0);
 }
 
-fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mut Option<Action>) {
+fn account(
+    ui: &mut egui::Ui,
+    controls: &mut Controls,
+    cx: &Context,
+    users: &mut crate::users::Users,
+    action: &mut Option<Action>,
+) {
     title(ui, "Devices");
     group(ui, |ui| {
         if cx.files_only {
@@ -383,6 +398,13 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
                     }
                     if let RowState::Connected = d.state {
                         restart_button(ui, d, action);
+                        if ui
+                            .button("Users…")
+                            .on_hover_text("Who can sign in to this device")
+                            .clicked()
+                        {
+                            *action = Some(Action::Users(d.prefix.clone()));
+                        }
                     }
                 });
             });
@@ -394,6 +416,7 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
             {
                 *action = Some(Action::ReadStorage(d.prefix.clone()));
             }
+            crate::users_ui::show(ui, users, &d.prefix, d.encryption, action);
             if d.unencrypted_allowed {
                 ui.indent(("exception", &d.prefix), |ui| {
                     ui.horizontal(|ui| {

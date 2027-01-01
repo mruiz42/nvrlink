@@ -62,6 +62,7 @@ pub use pirstate::PirState;
 pub use ptz::{Direction, LensPart};
 pub use pushinfo::PhoneType;
 pub use resolution::*;
+pub use users::{own_entry, UserChange, LEVEL_ADMIN, LEVEL_USER};
 use std::sync::Arc;
 pub use replay::Recording;
 pub use alarms::{alarm_updates, AlarmUpdate};

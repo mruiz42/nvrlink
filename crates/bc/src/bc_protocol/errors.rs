@@ -264,6 +264,10 @@ pub enum Error {
 		got: String,
 	},
 
+	/// A change to the device's users that isn't made, or went wrong (nvrlink patch)
+	#[error("{0}")]
+	Users(&'static str),
+
 	/// A generic catch all error
 	#[error("Other error: {0}")]
 	Other(&'static str),

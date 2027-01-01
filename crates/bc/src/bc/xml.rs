@@ -2514,7 +2514,7 @@ pub struct UserList {
 }
 
 /// A struct for reading and writing camera user records
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Default, Clone, Deserialize, Serialize)]
 pub struct User {
 	/// The user_name is used to identify the user in the API
 	#[serde(default, rename = "userName")]
@@ -2550,6 +2550,20 @@ pub struct User {
 	/// | modify | Indicates that the user should be modified. It seems like only the password can be changed.                        |
 	#[serde(default, rename = "userSetState")]
 	pub user_set_state: String,
+}
+
+/// Without the password (nvrlink patch): a message may be printed with an error.
+impl std::fmt::Debug for User {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("User")
+			.field("user_name", &self.user_name)
+			.field("password", &self.password.as_ref().map(|_| "******"))
+			.field("user_id", &self.user_id)
+			.field("user_level", &self.user_level)
+			.field("login_state", &self.login_state)
+			.field("user_set_state", &self.user_set_state)
+			.finish()
+	}
 }
 
 /// Convience function to return the xml version used throughout the library
