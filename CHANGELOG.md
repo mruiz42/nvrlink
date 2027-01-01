@@ -23,6 +23,11 @@
 - **⚙ Settings → Devices** shows each device's hard disks or SD card: how big, how much is
   free, and a warning for one it can't record on, or when there is none.
 
+### The devices' clocks
+- **⚙ Settings → Devices** shows each device's own clock, its zone, and how far it is off.
+  **Set to this computer's time** sets it, and asks first when it jumps by more than a minute.
+  Only the clock changes: a device in another zone keeps its zone and shows the time there.
+
 ### Restarting a device
 - **⚙ Settings → Devices → Restart…** restarts a recorder or camera, after asking. Its cameras
   connect again by themselves once it is back.

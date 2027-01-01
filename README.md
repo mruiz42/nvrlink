@@ -54,8 +54,9 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
 - If pan, tilt or talk shows up on the wrong camera, set it to **Always show** or **Never
   show** in **⚙ Settings → Devices → Controls**.
 - To add another NVR or camera, click **+ Add device** in the sidebar.
-- **⚙ Settings → Devices** shows the disks or card in each device, and how full they are.
-  **Restart…** there restarts the device, after asking.
+- **⚙ Settings → Devices** shows the disks or card in each device, and how full they are,
+  and its clock, which **Set to this computer's time** sets. **Restart…** there restarts the
+  device, after asking.
 
 </details>
 

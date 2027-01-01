@@ -473,6 +473,8 @@ pub struct LoginGuard {
     replay_turn: tokio::sync::Mutex<()>,
     /// The device's UTC offset in seconds (read at sign-in; `i64::MIN` until then).
     offset: std::sync::atomic::AtomicI64,
+    /// Setting the device's clock changed `offset` (see [`clock_was_set`]).
+    offset_moved: AtomicBool,
     /// Accept a device that doesn't agree to AES (`--allow-unencrypted`, or the device's
     /// exception). Atomic so Remove exception can revoke it for a running session's later
     /// reconnects (see `require_aes`).
@@ -494,6 +496,7 @@ impl LoginGuard {
             suspect: AtomicBool::new(false),
             replay_turn: tokio::sync::Mutex::new(()),
             offset: std::sync::atomic::AtomicI64::new(i64::MIN),
+            offset_moved: AtomicBool::new(false),
             allow_weak: AtomicBool::new(allow_weak),
             refused_encryption: AtomicBool::new(false),
             encryption: Mutex::new(None),
@@ -527,6 +530,15 @@ impl LoginGuard {
     /// The device's UTC offset in seconds, once read.
     pub fn offset(&self) -> Option<i64> {
         Some(self.offset.load(Ordering::Relaxed)).filter(|&o| o != i64::MIN)
+    }
+    #[cfg(test)]
+    pub fn set_offset(&self, offset: i64) {
+        self.offset.store(offset, Ordering::Relaxed);
+    }
+    /// Whether the offset moved because the clock was set, once per time: what was worked
+    /// out with the old one is wrong now.
+    pub fn take_offset_moved(&self) -> bool {
+        self.offset_moved.swap(false, Ordering::Relaxed)
     }
     /// Take the session's turn to set up a playback or search recordings (see
     /// `replay_turn`).
@@ -1314,6 +1326,30 @@ pub(crate) async fn device_offset(guard: &LoginGuard, cam: &BcCamera) -> Result<
     Ok(o)
 }
 
+/// The device's clock was set, or may have been: read its offset again. Until that works
+/// nobody gets the old one; the next to need it reads it (see [`device_offset`]).
+pub(crate) async fn clock_was_set(guard: &LoginGuard, cam: &BcCamera) {
+    // Without one, playback took the device to be at UTC.
+    let before = guard.offset.swap(i64::MIN, Ordering::Relaxed);
+    let before = Some(before).filter(|o| *o != i64::MIN);
+    // A few times: what runs all along, like the alerts, goes by what is found here.
+    for wait in [0, 2, 5] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        match read_offset(cam).await {
+            Ok(Some(o)) => guard.offset.store(o, Ordering::Relaxed),
+            Ok(None) => {}
+            Err(e) => {
+                log::info!("the device's clock after setting it: {e:#}");
+                continue;
+            }
+        }
+        break;
+    }
+    if guard.offset() != before {
+        guard.offset_moved.store(true, Ordering::Relaxed);
+    }
+}
+
 /// How far a device's local time is ahead of the display time, in seconds: device time =
 /// display time + shift. Learns the device's offset if it isn't known yet.
 pub(crate) async fn shift(guard: &LoginGuard, cam: &BcCamera) -> Result<i64> {
@@ -1351,7 +1387,7 @@ async fn read_offset(cam: &BcCamera) -> Result<Option<i64>> {
 }
 
 /// Most clock drift a device's shown time may have for it to count as a time zone.
-const CLOCK_SLACK: i64 = 120;
+pub(crate) const CLOCK_SLACK: i64 = 120;
 
 /// The device's UTC offset: the `reported` zone, unless the `shown` wall-clock time sits
 /// on another whole quarter hour from the real time `unix`, within `CLOCK_SLACK`. A
@@ -2939,6 +2975,60 @@ mod tests {
         assert_eq!(choose_offset(unix + 600, unix, pst), pst);
         // A clock days off: the reported zone.
         assert_eq!(choose_offset(unix + 3 * 86_400, unix, pst), pst);
+    }
+
+    /// Setting a clock that was days off, in summer: the zone without daylight saving was
+    /// all there was to go by before.
+    #[tokio::test]
+    async fn a_set_clock_replaces_the_offset_everyone_uses() {
+        use bc::bc::model::MSG_ID_GET_GENERAL;
+        use bc::bc::xml::{BcXml, SystemGeneral};
+        use bc::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
+        let shows = |offset: i64| {
+            move |req: &bc::bc::model::Bc| {
+                let t = crate::clock::to_xml(crate::clock::now_local(offset));
+                let general = SystemGeneral {
+                    time_zone: Some(-3600),
+                    year: Some(t.year),
+                    month: Some(t.month),
+                    day: Some(t.day),
+                    hour: Some(t.hour),
+                    minute: Some(t.minute),
+                    second: Some(t.second),
+                    ..Default::default()
+                };
+                let system_general = Some(general);
+                reply_200_xml(
+                    req,
+                    BcXml {
+                        system_general,
+                        ..Default::default()
+                    },
+                )
+            }
+        };
+        let script = MockConnection::new()
+            .expect_msg(MSG_ID_GET_GENERAL)
+            .reply_with(shows(3600 - 3 * 86_400))
+            // Busy right after: asked again.
+            .expect_msg(MSG_ID_GET_GENERAL)
+            .reply_with(|req| reply_err_code(req, 400))
+            .expect_msg(MSG_ID_GET_GENERAL)
+            .reply_with(shows(7200))
+            .expect_msg(MSG_ID_GET_GENERAL)
+            .reply_with(shows(7200));
+        let cam = BcCamera::from_mock_connection(script.build().await).await;
+        cam.test_set_ability("general", false).await;
+        let guard = LoginGuard::new(false);
+        assert_eq!(device_offset(&guard, &cam).await.unwrap(), Some(3600));
+        clock_was_set(&guard, &cam).await;
+        assert_eq!(guard.offset(), Some(7200));
+        assert!(guard.take_offset_moved());
+        assert!(!guard.take_offset_moved(), "told once");
+        // The same offset as before: nothing is out of date.
+        clock_was_set(&guard, &cam).await;
+        assert_eq!(guard.offset(), Some(7200));
+        assert!(!guard.take_offset_moved());
     }
 
     #[test]

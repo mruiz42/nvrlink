@@ -2227,7 +2227,7 @@ impl Playback {
 
 const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
 
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",

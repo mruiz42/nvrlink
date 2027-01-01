@@ -34,6 +34,31 @@ pub fn display_offset() -> i64 {
     }
 }
 
+/// This computer's UTC offset in seconds right now. Unlike the display offset it changes with
+/// daylight saving while the app runs: for what has to be right now, like a device's clock.
+pub fn computer_offset() -> i64 {
+    offset_now().unwrap_or_else(display_offset)
+}
+
+#[cfg(unix)]
+fn offset_now() -> Option<i64> {
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let now = libc::time_t::try_from(now).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: both pointers are valid for the call, and all zeros is a valid `tm`. It reads
+    // `TZ`, which nothing in this app changes: that is what makes it unsafe with threads.
+    let local = unsafe {
+        (!libc::localtime_r(&now, local.as_mut_ptr()).is_null()).then(|| local.assume_init())
+    }?;
+    Some(local.tm_gmtoff)
+}
+
+#[cfg(not(unix))]
+fn offset_now() -> Option<i64> {
+    let offset = time::UtcOffset::current_local_offset().ok()?;
+    Some(i64::from(offset.whole_seconds()))
+}
+
 /// Display local seconds right now.
 pub fn now_display() -> i64 {
     now_local(display_offset())
