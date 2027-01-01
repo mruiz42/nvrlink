@@ -1906,17 +1906,6 @@ impl App {
             .collect()
     }
 
-    /// Every camera in the layout, in slot order: the event list and event stepping cover
-    /// them all, so an event can be picked on a camera that isn't on screen.
-    fn event_rows(&self) -> Vec<(ChannelKey, String)> {
-        self.arrangement
-            .slots
-            .iter()
-            .flatten()
-            .filter_map(|k| self.channel(k).map(|c| (k.clone(), c.name.clone())))
-            .collect()
-    }
-
     fn status(&self, key: &str) -> Option<TileStatus> {
         self.running.get(key).map(|r| r.tile.status())
     }
@@ -1951,7 +1940,7 @@ impl App {
             if files_only {
                 let keys: Vec<_> = self.channels.iter().map(|c| c.key.clone()).collect();
                 if let Some(pb) = &mut self.playback {
-                    pb.seed_demo(&keys);
+                    pb.seed_demo(&keys, fake::playback_events_only());
                 }
             } else {
                 log::warn!("NVRLINK_FAKE_PLAYBACK works with --file test clips only; ignored");
@@ -3446,7 +3435,17 @@ impl App {
         }
         let error = st.as_ref().and_then(|s| s.error.clone());
         let has_video = self.has_video.contains(&id);
-        if !has_video || error.is_some() {
+        // Nothing recorded at the time the other cameras play: say so, over its last
+        // picture, which isn't of this time.
+        if let (None, Some(gap)) = (&error, st.as_ref().and_then(|s| s.gap)) {
+            if has_video {
+                painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            }
+            let now = self.playback.as_ref().map_or(0, Playback::position);
+            let title = gap_text(gap, now);
+            let color = Color32::from_gray(200);
+            status_block(ui, rect, &title, None, color, false, has_video);
+        } else if !has_video || error.is_some() {
             let state = st.as_ref().map_or("starting…", |s| s.state.as_str());
             // Settled states with nothing to wait for get no spinner.
             let settled = state.contains("no camera") || state.contains("no more recordings");
@@ -3847,6 +3846,23 @@ fn sentence_case(s: &str) -> String {
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
         .unwrap_or_default()
+}
+
+/// What a playback tile without footage at `now` says.
+fn gap_text(gap: pipeline::Gap, now: i64) -> String {
+    use crate::clock::{Day, hms};
+    match gap {
+        pipeline::Gap::Until(t) => {
+            let (day, today) = (Day::from_local(t), Day::from_local(now));
+            let date = if day == today {
+                String::new()
+            } else {
+                format!("{:04}-{:02}-{:02} ", day.year, day.month, day.day)
+            };
+            format!("No footage until {date}{}", hms(t))
+        }
+        pipeline::Gap::Over => "No more recordings".into(),
+    }
 }
 
 /// A tile's state, centred: an optional spinner, a title and an optional detail line.
@@ -4504,7 +4520,13 @@ impl App {
             let pos = keys
                 .iter()
                 .filter_map(|k| self.channel(k))
-                .find_map(|c| self.status_of(c).and_then(|s| s.pos));
+                .filter_map(|c| self.status_of(c))
+                // Not from one that waits for its next footage while others play.
+                .find_map(|s| s.pos.filter(|_| s.gap.is_none()));
+            let waiting = keys
+                .iter()
+                .filter_map(|k| self.channel(k))
+                .any(|c| self.status_of(c).is_some_and(|s| s.gap.is_some()));
             // Video from the current seek is on screen: queued timeline clicks may proceed.
             let video = self
                 .arrangement
@@ -4514,6 +4536,8 @@ impl App {
                 .filter_map(|k| self.channel(&k))
                 .any(|c| self.status_of(c).is_some_and(|s| s.state == "playing"));
             if let Some(pb) = &mut self.playback {
+                // All of them waiting: where the clock is going.
+                let pos = pos.or_else(|| waiting.then(|| pb.clock.reached_ms().div_euclid(1000)));
                 pb.report_position(pos);
                 pb.settle(video);
             }
@@ -4687,7 +4711,7 @@ impl eframe::App for App {
             }
             // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
             if self.playback_on && (up || down) {
-                let rows = self.event_rows();
+                let rows = self.visible_rows();
                 if let Some(pb) = &mut self.playback {
                     pb.step_event(&rows, up);
                 }
@@ -4721,12 +4745,11 @@ impl eframe::App for App {
         if self.playback_on {
             let cams = self.cameras();
             let rows = self.visible_rows();
-            let event_rows = self.event_rows();
             if let Some(pb) = &mut self.playback {
                 pb.update(&cams, self.rt.handle(), &self.repaint);
                 egui::Panel::bottom("timeline").show(ui, |ui| {
                     ui.add_space(4.0);
-                    pb.controls(ui, &event_rows);
+                    pb.controls(ui, &rows);
                     ui.add_space(2.0);
                     pb.timeline(ui, &rows);
                     ui.add_space(4.0);
@@ -4746,7 +4769,7 @@ impl eframe::App for App {
             pb.event_list_closed();
         }
         if self.panel_open {
-            let rows = self.event_rows();
+            let rows = self.visible_rows();
             egui::Panel::right("events")
                 .resizable(true)
                 .default_size(260.0)
@@ -4775,7 +4798,17 @@ impl eframe::App for App {
         if let Some((key, a, b)) = self.playback.as_mut().and_then(|pb| pb.clip_request.take()) {
             self.save_clip(key.as_deref(), crate::clips::Span::Range(a, b));
         }
-        // An event was picked (list, timeline, ↑/↓): show its camera alone.
+        // An event was picked (list, timeline, ↑/↓): its camera is the selected one, for
+        // sound and "Save clip". The grid stays.
+        if let Some(k) = self
+            .playback
+            .as_mut()
+            .and_then(|pb| pb.select_request.take())
+            && self.playback_on
+        {
+            self.arrangement.select(&k);
+        }
+        // It was double-clicked: show its camera alone.
         if let Some(k) = self
             .playback
             .as_mut()

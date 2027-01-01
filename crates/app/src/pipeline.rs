@@ -51,6 +51,39 @@ pub struct TileStatus {
     pub encryption: Option<bc::bc_protocol::Encryption>,
     /// Waiting to try again after `error`.
     pub retry: Option<Retry>,
+    /// Playback: nothing to show at the time the other cameras play.
+    pub gap: Option<Gap>,
+}
+
+/// Why a playback tile has nothing to show right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// Its next footage starts then (display seconds).
+    Until(i64),
+    /// It has no later footage.
+    Over,
+}
+
+/// What a playback tile knows of its next picture (positions in display ms), so that the
+/// shared clock can skip a time none of the tiles has footage for.
+#[derive(Default)]
+struct Ahead {
+    /// The decoder holds this frame, waiting for its turn.
+    frame: Option<i64>,
+    /// The reader waits with the recording that starts at `.0`. The frames it read before
+    /// end at `.1`.
+    clip: Option<(i64, Option<i64>)>,
+    /// Nothing more will come (unless the user presses Retry).
+    over: bool,
+}
+
+/// A tile's next picture, as far as the clock is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// It may come any moment: playing, or still loading.
+    Soon,
+    At(i64),
+    Never,
 }
 
 /// A pipeline waiting before its next connection attempt.
@@ -100,6 +133,8 @@ pub struct Tile {
     /// Playback fell too far behind the shared clock: the reader should start again at
     /// the clock's position.
     behind: AtomicBool,
+    /// What the playback clock needs to know of the next picture.
+    ahead: Mutex<Ahead>,
     /// The AI-label capture's copy of the newest frame (see [`Tile::tap`]). Kept apart from
     /// `latest`, which the renderer empties.
     tap: Mutex<Option<(u64, Arc<Frame>)>>,
@@ -183,6 +218,7 @@ impl Tile {
             audio: Mutex::new(None),
             has_audio: AtomicBool::new(false),
             behind: AtomicBool::new(false),
+            ahead: Mutex::new(Ahead::default()),
             tap: Mutex::new(None),
             tap_wanted: AtomicUsize::new(0),
             tap_seq: AtomicU64::new(0),
@@ -337,6 +373,33 @@ impl Tile {
     }
     fn set_error(&self, err: impl Into<String>) {
         lock(&self.status).error = Some(err.into());
+    }
+    fn set_gap(&self, gap: Option<Gap>) {
+        lock(&self.status).gap = gap;
+    }
+    /// Its next picture, with the playback clock at `clock_ms`.
+    fn next_picture(&self, clock_ms: i64) -> Next {
+        // The decoder may lag the clock this much, and keep the very last frames to itself.
+        const LAG_MS: i64 = BEHIND_MS;
+        const KEPT_MS: i64 = 1_500;
+        let shown = lock(&self.status).pos.map(|p| p * 1000);
+        let a = lock(&self.ahead);
+        match *a {
+            Ahead { frame: Some(p), .. } => Next::At(p),
+            Ahead {
+                clip: Some((start, read_to)),
+                ..
+            } => {
+                // What was read before must have been shown first.
+                let done = read_to.is_none_or(|end| {
+                    clock_ms >= end + LAG_MS || shown.is_some_and(|s| s + KEPT_MS >= end)
+                });
+                if done { Next::At(start) } else { Next::Soon }
+            }
+            // The decoder ends once it has shown what it was given.
+            Ahead { over: true, .. } if self.decoder_done() => Next::Never,
+            _ => Next::Soon,
+        }
     }
 }
 
@@ -683,15 +746,23 @@ pub fn spawn(
 /// for goes on to its next recording, and if its picture came first the clock started there
 /// and took the others along. So a frame well past the start waits a little for the others
 /// (see `may_start`).
+///
+/// A time that none of the tiles has footage for is skipped (see `skip_gap`): on cameras
+/// that record events only, one clip follows the other.
 pub struct PlayClock {
     speed: u32,
-    /// Where this run was asked to start, in ms, and when.
+    run: Mutex<Run>,
+    /// The tiles playing by this clock.
+    tiles: Mutex<Vec<std::sync::Weak<Tile>>>,
+}
+
+/// One uninterrupted stretch of a [`PlayClock`].
+struct Run {
+    /// Where it was asked to start, in ms, and when.
     from_ms: i64,
     created: Instant,
-    /// The tiles playing by this clock.
-    tiles: AtomicUsize,
     /// (wall time, position in ms) the clock counts from, once started.
-    anchor: Mutex<Option<(Instant, i64)>>,
+    anchor: Option<(Instant, i64)>,
 }
 
 impl PlayClock {
@@ -699,11 +770,25 @@ impl PlayClock {
     pub fn new(speed: u32, from: i64) -> Arc<Self> {
         Arc::new(Self {
             speed: speed.max(1),
-            from_ms: from * 1000,
-            created: Instant::now(),
-            tiles: AtomicUsize::new(0),
-            anchor: Mutex::new(None),
+            run: Mutex::new(Run {
+                from_ms: from * 1000,
+                created: Instant::now(),
+                anchor: None,
+            }),
+            tiles: Mutex::default(),
         })
+    }
+
+    /// `tile` plays by this clock from now on (until it stops).
+    fn join(&self, tile: &Arc<Tile>) {
+        lock(&self.tiles).push(Arc::downgrade(tile));
+    }
+
+    /// The tiles playing by this clock now.
+    fn tiles(&self) -> Vec<Arc<Tile>> {
+        let mut tiles = lock(&self.tiles);
+        tiles.retain(|t| t.upgrade().is_some_and(|t| !t.stopped()));
+        tiles.iter().filter_map(std::sync::Weak::upgrade).collect()
     }
 
     /// Whether a frame at `pos_ms` may be shown, and start the clock if it hasn't started.
@@ -712,15 +797,21 @@ impl PlayClock {
     fn may_start(&self, pos_ms: i64, now: Instant) -> bool {
         const NEAR_MS: i64 = 10_000;
         const WAIT: Duration = Duration::from_secs(5);
-        pos_ms <= self.from_ms + NEAR_MS
-            || self.tiles.load(Ordering::Relaxed) < 2
-            || now.saturating_duration_since(self.created) >= WAIT
-            || lock(&self.anchor).is_some()
+        {
+            let run = lock(&self.run);
+            if run.anchor.is_some()
+                || pos_ms <= run.from_ms + NEAR_MS
+                || now.saturating_duration_since(run.created) >= WAIT
+            {
+                return true;
+            }
+        }
+        self.tiles().len() < 2
     }
 
     /// When to show a frame at `pos_ms` (starting the clock if it hasn't started).
     fn due(&self, pos_ms: i64, now: Instant) -> Instant {
-        let (t0, p0) = *lock(&self.anchor).get_or_insert((now, pos_ms));
+        let (t0, p0) = *lock(&self.run).anchor.get_or_insert((now, pos_ms));
         let ahead = (pos_ms - p0) as f64 / f64::from(self.speed) / 1000.0;
         if ahead >= 0.0 {
             t0 + Duration::from_secs_f64(ahead)
@@ -744,10 +835,110 @@ impl PlayClock {
 
     /// The clock's position at `now`, once started.
     fn position_ms(&self, now: Instant) -> Option<i64> {
-        let (t0, p0) = (*lock(&self.anchor))?;
-        let played = now.saturating_duration_since(t0).as_secs_f64() * f64::from(self.speed);
+        lock(&self.run).position_ms(self.speed, now)
+    }
+
+    /// The clock's position now, or where it is about to start.
+    pub fn reached_ms(&self) -> i64 {
+        let run = lock(&self.run);
+        run.position_ms(self.speed, Instant::now())
+            .unwrap_or(run.from_ms)
+    }
+
+    /// Go straight to the next footage when no tile has any for a while: the clock starts
+    /// again there, with the first picture. Whether it did.
+    fn skip_gap(&self, now: Instant) -> bool {
+        let at = self.reached_ms();
+        let mut next: Option<i64> = None;
+        for t in self.tiles() {
+            match t.next_picture(at) {
+                Next::Soon => return false,
+                Next::At(p) => next = Some(next.map_or(p, |n| n.min(p))),
+                Next::Never => {}
+            }
+        }
+        let Some(next) = next else { return false };
+        let mut run = lock(&self.run);
+        // Measured again: another tile may have skipped it just now.
+        let at = run.position_ms(self.speed, now).unwrap_or(run.from_ms);
+        if next - at <= GAP_MS * i64::from(self.speed) {
+            return false;
+        }
+        log::debug!("playback: nothing for {} s, skipped", (next - at) / 1000);
+        *run = Run {
+            from_ms: next,
+            created: now,
+            anchor: None,
+        };
+        true
+    }
+}
+
+impl Run {
+    fn position_ms(&self, speed: u32, now: Instant) -> Option<i64> {
+        let (t0, p0) = self.anchor?;
+        let played = now.saturating_duration_since(t0).as_secs_f64() * f64::from(speed);
         Some(p0 + (played * 1000.0) as i64)
     }
+}
+
+/// A time without footage on any tile is skipped when it would take longer than this to
+/// pass, in real time.
+const GAP_MS: i64 = 1_500;
+
+/// A tile whose next recording is further off than this (in real time) doesn't open it
+/// until the clock is within [`OPEN_MS`] of it, when other tiles play meanwhile: the
+/// recorder has few playback slots, and would send it all long before its time.
+const HOLD_MS: i64 = 20_000;
+const OPEN_MS: i64 = 5_000;
+
+/// What to do with a decoded playback frame.
+enum Turn {
+    Show,
+    /// The tile is too far behind the clock.
+    Behind,
+    Stopped,
+}
+
+/// Wait until the frame at `pos` is due.
+fn wait_turn(tile: &Tile, c: &PlayClock, pos: i64) -> Turn {
+    lock(&tile.ahead).frame = Some(pos);
+    let turn = loop {
+        if tile.stopped() {
+            break Turn::Stopped;
+        }
+        let now = Instant::now();
+        let mut wait = Duration::from_millis(50);
+        if c.may_start(pos, now) {
+            if let Some(n) = c.position_ms(now)
+                && n - pos > c.behind_limit_ms()
+            {
+                log::debug!(
+                    "playback {}: {} s behind, starting again at the clock",
+                    tile.name,
+                    (n - pos) / 1000
+                );
+                break Turn::Behind;
+            }
+            let left = c.due(pos, now).saturating_duration_since(now);
+            if left.is_zero() {
+                break Turn::Show;
+            }
+            wait = wait.min(left);
+            if left <= Duration::from_millis(GAP_MS as u64) {
+                std::thread::sleep(wait);
+                continue;
+            }
+        }
+        // A while to go: everyone's gap, or only this camera's.
+        if c.skip_gap(now) {
+            continue;
+        }
+        tile.set_gap(Some(Gap::Until(pos.div_euclid(1000))));
+        std::thread::sleep(wait);
+    };
+    lock(&tile.ahead).frame = None;
+    turn
 }
 
 /// Longest wait for the recorder to answer a playback search or start.
@@ -817,20 +1008,6 @@ impl DeliveryRate {
             ..Self::new()
         };
         Some(line)
-    }
-}
-
-/// Sleep until `due`, waking early if the tile stops. False if it stopped.
-fn wait_until(tile: &Tile, due: Instant) -> bool {
-    loop {
-        if tile.stopped() {
-            return false;
-        }
-        let left = due.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return true;
-        }
-        std::thread::sleep(left.min(Duration::from_millis(50)));
     }
 }
 
@@ -938,38 +1115,20 @@ fn decode_loop(
                     drop(s);
                     let pos = f.pts_us.and_then(|p| positions.remove(&p));
                     if let (Some(c), Some(pos)) = (&clock, pos) {
-                        while !c.may_start(pos, Instant::now()) {
-                            if !wait_until(tile, Instant::now() + Duration::from_millis(50)) {
-                                return;
+                        match wait_turn(tile, c, pos) {
+                            Turn::Show => {}
+                            Turn::Stopped => return,
+                            Turn::Behind => {
+                                tile.behind.store(true, Ordering::Relaxed);
+                                catching_up = true;
+                                break;
                             }
-                        }
-                        let now = Instant::now();
-                        if c.position_ms(now)
-                            .is_some_and(|n| n - pos > c.behind_limit_ms())
-                        {
-                            log::debug!(
-                                "playback {}: {} s behind, starting again at the clock",
-                                tile.name,
-                                (c.position_ms(now).unwrap_or(pos) - pos) / 1000
-                            );
-                            tile.behind.store(true, Ordering::Relaxed);
-                            catching_up = true;
-                            break;
-                        }
-                        let due = c.due(pos, now);
-                        if due > now + Duration::from_secs(3) {
-                            log::debug!(
-                                "playback {}: frame {} s ahead of the clock, waiting",
-                                tile.name,
-                                (due - now).as_secs()
-                            );
-                        }
-                        if !wait_until(tile, due) {
-                            return;
                         }
                     }
                     if let Some(pos) = pos {
-                        lock(&tile.status).pos = Some(pos.div_euclid(1000));
+                        let mut s = lock(&tile.status);
+                        s.pos = Some(pos.div_euclid(1000));
+                        s.gap = None;
                     }
                     let f = Arc::new(f);
                     tile.offer_tap(&f);
@@ -1437,12 +1596,18 @@ async fn stream_live(
 
 /// A playback tile. A stop ends it at once, even mid-wait (see `live_loop`).
 async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder) {
+    opts.clock.join(&tile);
+    play_recordings(&tile, &opts, new_decoder).await;
+    // Nothing more comes from this one: the others needn't wait for it.
+    lock(&tile.ahead).over = true;
+}
+
+async fn play_recordings(tile: &Arc<Tile>, opts: &ReplayOpts, new_decoder: NewDecoder) {
     // A busy recorder can refuse or drop a playback session; retry a few times, resuming
     // where the other tiles are by now so this one stays in step with the timeline.
     // After the last one, the tile waits for the user's Retry, then tries as many again.
     const ATTEMPTS: u32 = 5;
     let mut dec = new_decoder();
-    opts.clock.tiles.fetch_add(1, Ordering::Relaxed);
     let mut from = opts.from;
     // Attempts so far, across rounds (shown on the tile), and within this round.
     let (mut total, mut attempt) = (0, 0);
@@ -1453,12 +1618,21 @@ async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder)
         let ended = tokio::select! {
             biased;
             _ = tile.until_stopped() => return,
-            r = run_replay(&tile, &mut dec, &opts, from) => r,
+            r = run_replay(tile, &mut dec, opts, from) => r,
         };
         match ended {
             Ok(ReplayEnd::Finished) if tile.stopped() => return,
             Ok(ReplayEnd::Finished) => {
                 log::debug!("playback {}: no more recordings", tile.name);
+                // Its last pictures first: the decoder ends when it has shown them.
+                drop(dec);
+                while !tile.decoder_done() {
+                    if tile.stopped() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tile.set_gap(Some(Gap::Over));
                 return tile.set_state("no more recordings");
             }
             Ok(ReplayEnd::DecoderGone) => {
@@ -1489,7 +1663,16 @@ async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder)
                     at: (attempt < ATTEMPTS).then(|| Instant::now() + backoff),
                     attempt: total + 1,
                 };
-                if !tile.wait_retry(retry).await {
+                // (Kept waiting for the user, its decoder has nothing to show either.)
+                if retry.at.is_none() {
+                    drop(dec);
+                    lock(&tile.ahead).over = true;
+                    if !tile.wait_retry(retry).await {
+                        return;
+                    }
+                    lock(&tile.ahead).over = false;
+                    dec = new_decoder();
+                } else if !tile.wait_retry(retry).await {
                     return;
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(8));
@@ -1501,10 +1684,7 @@ async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder)
         tile.set_state(connecting(total + 1));
         // Resume where the other tiles are by now, or at the start if nothing has played
         // yet: counting the time spent trying went past a short clip, on to the next one.
-        from = opts
-            .clock
-            .position_ms(Instant::now())
-            .map_or(opts.from, |ms| ms.div_euclid(1000));
+        from = opts.clock.reached_ms().div_euclid(1000);
     }
 }
 
@@ -1644,6 +1824,8 @@ async fn stream_replay(
     // The day's recordings, kept: catching up with the clock or moving to the next
     // recording needs no new search unless the list has nothing further.
     let mut listed: Option<(Day, Vec<bc::bc_protocol::Recording>)> = None;
+    // Where the frames read so far end (display ms).
+    let mut read_to: Option<i64> = None;
     while !tile.stopped() {
         let day = Day::from_local(at);
         let turn = o.live.guard.replay_turn().await;
@@ -1686,7 +1868,48 @@ async fn stream_replay(
         empty_days = 0;
         let start = at.max(from_xml(&rec.start));
         let end = from_xml(&rec.end);
-        lock(&tile.status).pos = Some(start - shift);
+        let start_ms = (start - shift) * 1000;
+        let speed = i64::from(o.speed.max(1));
+        if start_ms - o.clock.reached_ms() > HOLD_MS * speed && o.clock.tiles().len() > 1 {
+            // Others can set up theirs meanwhile.
+            drop(turn);
+            log::debug!(
+                "playback {}: next recording at {}, waiting",
+                tile.name,
+                clock::hms(start)
+            );
+            tile.set_state("no footage at this time");
+            while start_ms - o.clock.reached_ms() > OPEN_MS * speed {
+                if tile.stopped() {
+                    return Ok(ReplayEnd::Finished);
+                }
+                if !backlog.feed(&dec.tx)
+                    || dec.exited.try_recv()
+                        == Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                {
+                    lock(&tile.ahead).clip = None;
+                    return Ok(ReplayEnd::DecoderGone);
+                }
+                if backlog.is_empty() {
+                    lock(&tile.ahead).clip = Some((start_ms, read_to));
+                    let at = o.clock.reached_ms();
+                    if tile.next_picture(at) == Next::At(start_ms)
+                        && !o.clock.skip_gap(Instant::now())
+                    {
+                        tile.set_gap(Some(Gap::Until(start - shift)));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            lock(&tile.ahead).clip = None;
+            at = start;
+            continue;
+        }
+        // Until the first picture, the playhead shows where that will be. Later ones come
+        // while the end of the last recording still plays.
+        if read_to.is_none() {
+            lock(&tile.status).pos = Some(start - shift);
+        }
         tile.set_state("loading…");
         log::debug!(
             "playback {}: recording {}–{}, from {}",
@@ -1735,10 +1958,14 @@ async fn stream_replay(
                 return Ok(ReplayEnd::DecoderGone);
             }
             // With frames waiting for the decoder, look back often to hand them over.
-            let wait = if backlog.is_empty() {
-                Duration::from_secs(15)
-            } else {
+            let wait = if !backlog.is_empty() {
                 Duration::from_millis(10)
+            } else if read_to.is_some_and(|p| p + shift * 1000 >= end * 1000 - 1_500) {
+                // At its end. Not every device says so; waiting for more would hold up the
+                // next recording.
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(15)
             };
             // A dead decoder must not read as "the device stopped sending" (the end).
             let got = tokio::select! {
@@ -1789,6 +2016,7 @@ async fn stream_replay(
                 break;
             }
             let pos = pos.map(|p| p - shift * 1000);
+            read_to = pos.or(read_to);
             let codec = Some(match vt {
                 VideoType::H264 => Codec::H264,
                 VideoType::H265 => Codec::Hevc,
@@ -1854,13 +2082,14 @@ mod tests {
     #[test]
     fn a_camera_that_skipped_ahead_does_not_start_the_clock_for_the_others() {
         let c = PlayClock::new(1, 1_000);
-        let t0 = c.created;
+        let t0 = lock(&c.run).created;
         let (near, far) = (1_004_000, 1_480_000);
         // Alone, whatever comes is what there is to show.
-        c.tiles.store(1, Ordering::Relaxed);
+        let tiles = [1, 2].map(|n| Tile::new(n, "test".into()));
+        c.join(&tiles[0]);
         assert!(c.may_start(far, t0));
         // With another camera, it waits for that one's picture…
-        c.tiles.store(2, Ordering::Relaxed);
+        c.join(&tiles[1]);
         assert!(!c.may_start(far, t0));
         assert!(c.may_start(near, t0));
         // …but not for good.
@@ -1868,6 +2097,127 @@ mod tests {
         // Once the clock runs, `due` keeps it in step.
         c.due(near, t0);
         assert!(c.may_start(far, t0));
+    }
+
+    /// A clock at 1× from `from` s with two tiles on it.
+    fn shared_clock(from: i64) -> (Arc<PlayClock>, [Arc<Tile>; 2]) {
+        let c = PlayClock::new(1, from);
+        let tiles = [1, 2].map(|n| Tile::new(n, "test".into()));
+        tiles.iter().for_each(|t| c.join(t));
+        (c, tiles)
+    }
+
+    #[test]
+    fn a_gap_is_skipped_only_when_no_tile_has_footage() {
+        let (c, [a, b]) = shared_clock(1_000);
+        let t0 = Instant::now();
+        c.due(1_000_000, t0);
+        // `a` waits with its next clip; `b` may show something any moment.
+        lock(&a.ahead).frame = Some(1_480_000);
+        assert!(!c.skip_gap(t0));
+        // `b` plays: its next frame is due now.
+        lock(&b.ahead).frame = Some(1_000_066);
+        assert!(!c.skip_gap(t0));
+        // `b` waits too, for an earlier clip: that is next.
+        lock(&b.ahead).frame = Some(1_300_000);
+        assert!(c.skip_gap(t0));
+        assert_eq!(c.reached_ms(), 1_300_000);
+        assert!(!c.skip_gap(t0), "once");
+        // The clock starts again with that clip's first picture, whenever it comes.
+        let later = t0 + Duration::from_secs(2);
+        assert!(c.may_start(1_300_000, later));
+        assert_eq!(c.due(1_300_000, later), later);
+        // `b` has nothing left, its decoder has finished: `a` is next.
+        *lock(&b.ahead) = Ahead {
+            over: true,
+            ..Default::default()
+        };
+        assert!(c.skip_gap(later));
+        assert_eq!(c.reached_ms(), 1_480_000);
+        // A tile that has been stopped doesn't count.
+        let (c, [a, b]) = shared_clock(1_000);
+        lock(&a.ahead).frame = Some(1_480_000);
+        assert!(!c.skip_gap(t0));
+        b.stop();
+        assert!(c.skip_gap(t0));
+    }
+
+    #[test]
+    fn a_held_recording_counts_once_what_came_before_was_shown() {
+        let tile = Tile::new(1, "test".into());
+        lock(&tile.ahead).clip = Some((500_000, None));
+        assert_eq!(tile.next_picture(0), Next::At(500_000), "nothing before it");
+        lock(&tile.ahead).clip = Some((500_000, Some(100_000)));
+        assert_eq!(tile.next_picture(98_000), Next::Soon);
+        lock(&tile.status).pos = Some(99);
+        assert_eq!(tile.next_picture(98_000), Next::At(500_000), "shown");
+        lock(&tile.status).pos = None;
+        assert_eq!(tile.next_picture(106_000), Next::At(500_000), "never came");
+    }
+
+    #[test]
+    fn a_frame_after_a_gap_is_shown_at_once_when_alone_and_waits_when_not() {
+        // Alone: the next clip follows straight on.
+        let c = PlayClock::new(1, 1_000);
+        let tile = Tile::new(1, "test".into());
+        c.join(&tile);
+        c.due(1_000_000, Instant::now());
+        let t0 = Instant::now();
+        assert!(matches!(wait_turn(&tile, &c, 1_480_000), Turn::Show));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(tile.status().gap, None);
+
+        // With another camera playing: it waits, and says for what.
+        let (c, [a, _b]) = shared_clock(1_000);
+        c.due(1_000_000, Instant::now());
+        let waiting = {
+            let (c, a) = (c.clone(), a.clone());
+            std::thread::spawn(move || matches!(wait_turn(&a, &c, 1_480_000), Turn::Stopped))
+        };
+        let t0 = Instant::now();
+        while a.status().gap.is_none() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(a.status().gap, Some(Gap::Until(1_480)));
+        a.stop();
+        assert!(waiting.join().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_recording_far_ahead_is_not_opened_while_another_camera_plays() {
+        let midnight = 1_000 * 86_400;
+        let clip = (midnight + 50_000, midnight + 50_020);
+        let rec = recorder_with_a_recording(clip, clip.0).await;
+        let shift = crate::clock::display_offset();
+        let from = clip.0 - 600 + shift;
+        let clock = PlayClock::new(1, from);
+        // Another camera is playing.
+        let other = Tile::new(2, "other".into());
+        clock.join(&other);
+        clock.due(from * 1000, Instant::now());
+        let tile = Tile::new(1, "test".into());
+        let (decoder, given) = noting_decoder(&tile);
+        let o = ReplayOpts {
+            live: opts(rec.guard.clone()),
+            from,
+            speed: 1,
+            clock: clock.clone(),
+        };
+        let task = tokio::spawn(replay_loop(tile.clone(), o, decoder));
+        let until = Some(Gap::Until(clip.0 + shift));
+        assert!(eventually(Duration::from_secs(5), || tile.status().gap == until).await);
+        assert!(rec.seeks.lock().unwrap().is_empty(), "opened too early");
+        assert_eq!(tile.status().pos, None, "the playhead isn't there yet");
+        // The other camera runs out of footage: now its clip is next, and is opened.
+        other.stop();
+        let got = || given.lock().unwrap().len() >= 2;
+        assert!(eventually(Duration::from_secs(5), got).await);
+        assert_eq!(*rec.seeks.lock().unwrap(), [clip.0]);
+        tile.stop();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("stops")
+            .unwrap();
     }
 
     fn opts(guard: Arc<LoginGuard>) -> LiveOpts {
