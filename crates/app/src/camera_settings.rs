@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bc::bc::model as msg;
 use bc::bc::xml::{AbilityInfo, AbilityInfoSubModule, AbilityInfoToken};
@@ -19,7 +19,11 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::layout::ChannelKey;
 use crate::pipeline::{self, LiveOpts, Repaint};
+use crate::stream_settings::{self, Choices, MAIN, SUB, Value};
 use crate::talk::abilities;
+
+/// How long the camera may take to say what its streams can be.
+const REPLY: Duration = Duration::from_secs(8);
 
 /// The tabs of Settings → Cameras.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,17 +32,25 @@ pub enum Tab {
     Detection,
     Lights,
     Picture,
+    Stream,
     Recording,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Detection, Tab::Lights, Tab::Picture, Tab::Recording];
+    pub const ALL: [Tab; 5] = [
+        Tab::Detection,
+        Tab::Lights,
+        Tab::Picture,
+        Tab::Stream,
+        Tab::Recording,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Detection => "Detection",
             Tab::Lights => "Lights",
             Tab::Picture => "Picture",
+            Tab::Stream => "Stream",
             Tab::Recording => "Recording",
         }
     }
@@ -53,12 +65,14 @@ pub enum Part {
     Led,
     Spotlight,
     Picture,
+    /// Both streams: a change of one can take the other along.
+    Streams,
     Schedule,
     Record,
 }
 
 impl Part {
-    const ALL: [Part; 11] = [
+    const ALL: [Part; 12] = [
         Part::Motion,
         Part::Ai("people"),
         Part::Ai("vehicle"),
@@ -68,12 +82,13 @@ impl Part {
         Part::Led,
         Part::Spotlight,
         Part::Picture,
+        Part::Streams,
         Part::Schedule,
         Part::Record,
     ];
 
     /// The heading its controls stand under.
-    pub fn title(self) -> &'static str {
+    fn title(self) -> &'static str {
         match self {
             Part::Motion => "Motion",
             Part::Ai("people") => "People",
@@ -84,6 +99,7 @@ impl Part {
             Part::Led => "Infrared and status light",
             Part::Spotlight => "Spotlight",
             Part::Picture => "Picture",
+            Part::Streams => "Streams",
             Part::Schedule | Part::Record => "Recording",
         }
     }
@@ -99,6 +115,7 @@ impl Part {
                 msg::MSG_ID_FLOODLIGHT_TASKS_READ,
             ],
             Part::Picture => &[msg::MSG_ID_GET_PICTURE],
+            Part::Streams => &[msg::MSG_ID_GET_COMPRESSION],
             Part::Schedule => &[msg::MSG_ID_GET_RECORD_SCHEDULE],
             Part::Record => &[msg::MSG_ID_GET_RECORD],
         }
@@ -111,6 +128,7 @@ impl Part {
             Part::Led => msg::MSG_ID_SET_LED_STATUS,
             Part::Spotlight => msg::MSG_ID_FLOODLIGHT_TASKS_WRITE,
             Part::Picture => msg::MSG_ID_SET_PICTURE,
+            Part::Streams => msg::MSG_ID_SET_COMPRESSION,
             Part::Schedule => msg::MSG_ID_SET_RECORD_SCHEDULE,
             Part::Record => msg::MSG_ID_SET_RECORD,
         }
@@ -154,6 +172,7 @@ impl Part {
             Part::Led => named("ledState"),
             Part::Ai(_) => group(&info.alarm),
             Part::Picture => group(&info.image),
+            Part::Streams => group(&info.video),
             Part::Spotlight | Part::Schedule | Part::Record => false,
         }
     }
@@ -169,6 +188,8 @@ pub enum Kind {
     Slider { lo: i64, hi: i64, flip: bool },
     /// The camera's word, and what it is called here.
     Choice(&'static [(&'static str, &'static str)]),
+    /// One of a stream's settings: the camera lists what can be picked.
+    Stream(Value),
 }
 
 /// One thing to set.
@@ -176,7 +197,7 @@ pub enum Kind {
 pub struct Control {
     pub tab: Tab,
     pub part: Part,
-    /// The value it reads (see [`xml_edit::locate`]).
+    /// The value it reads (see [`xml_edit::locate`]); for [`Kind::Stream`], of which stream.
     value: &'static str,
     /// Another value that always gets the same, where there is one.
     twin: Option<&'static str>,
@@ -185,6 +206,17 @@ pub struct Control {
     pub kind: Kind,
     /// Ask this before setting it to the given value.
     pub confirm: Option<(&'static str, &'static str)>,
+}
+
+impl Control {
+    /// The heading it stands under.
+    pub fn heading(&self) -> &'static str {
+        match self.kind {
+            Kind::Stream(_) if self.value == MAIN => "Main stream",
+            Kind::Stream(_) => "Sub stream",
+            _ => self.part.title(),
+        }
+    }
 }
 
 const ON_OFF: Kind = Kind::Switch { on: "1", off: "0" };
@@ -245,8 +277,28 @@ const fn ai_delay(kind: &'static str) -> Control {
     )
 }
 
+const fn stream(
+    stream: &'static str,
+    value: Value,
+    label: &'static str,
+    help: &'static str,
+) -> Control {
+    control(
+        Tab::Stream,
+        Part::Streams,
+        stream,
+        label,
+        help,
+        Kind::Stream(value),
+    )
+}
+
+const RATE_HELP: &str = "What can be picked depends on the resolution.";
+const CODEC_HELP: &str = "H.265 needs less space for the same picture. Some older apps and \
+    players can't show it.";
+
 /// Everything there is to set, in the order it is shown.
-pub static CONTROLS: [Control; 25] = [
+pub static CONTROLS: [Control; 33] = [
     control(
         Tab::Detection,
         Part::Motion,
@@ -372,6 +424,25 @@ pub static CONTROLS: [Control; 25] = [
         "Evens out bright and dark parts of the picture.",
         Kind::Choice(&[("0", "Off"), ("1", "On"), ("2", "Automatic")]),
     ),
+    stream(
+        MAIN,
+        Value::Resolution,
+        "Resolution",
+        "A frame rate or bitrate that the new resolution can't have changes along with it, \
+         and so does the sub stream's resolution if the two don't go together.",
+    ),
+    stream(MAIN, Value::FrameRate, "Frame rate", RATE_HELP),
+    stream(MAIN, Value::Bitrate, "Bitrate", RATE_HELP),
+    stream(MAIN, Value::Codec, "Codec", CODEC_HELP),
+    stream(
+        SUB,
+        Value::Resolution,
+        "Resolution",
+        "What can be picked depends on the main stream's resolution.",
+    ),
+    stream(SUB, Value::FrameRate, "Frame rate", RATE_HELP),
+    stream(SUB, Value::Bitrate, "Bitrate", RATE_HELP),
+    stream(SUB, Value::Codec, "Codec", CODEC_HELP),
     Control {
         confirm: Some((
             "0",
@@ -425,6 +496,8 @@ fn allowed(kind: Kind, value: &str) -> bool {
         Kind::Switch { on, off } => value == on || value == off,
         Kind::Slider { lo, hi, .. } => value.parse::<i64>().is_ok_and(|v| (lo..=hi).contains(&v)),
         Kind::Choice(all) => all.iter().any(|(v, _)| *v == value),
+        // Depends on the camera: see [`Choices::edits`].
+        Kind::Stream(_) => true,
     }
 }
 
@@ -442,6 +515,8 @@ struct State {
     /// What the camera last reported of each part; an error: why it can't be read.
     parts: HashMap<Part, Result<String, String>>,
     outcomes: HashMap<usize, Outcome>,
+    /// What its streams can be set to.
+    choices: Choices,
     /// Parts this login may not change.
     read_only: HashSet<Part>,
     /// Parts not answered yet.
@@ -453,6 +528,9 @@ struct State {
 impl State {
     fn value(&self, c: &Control) -> Option<String> {
         let xml = self.parts.get(&c.part)?.as_ref().ok()?;
+        if let Kind::Stream(v) = c.kind {
+            return stream_settings::get(xml, c.value, v);
+        }
         xml_edit::get(xml, &xml_edit::locate(xml, c.value)?)
     }
 }
@@ -482,6 +560,18 @@ impl Source {
         }
     }
 
+    /// What the streams can be set to: nothing when the camera doesn't say.
+    async fn choices(&self) -> Choices {
+        let o = match self {
+            Source::Camera(o) => o,
+            Source::Sample(..) => return stream_settings::sample_choices(),
+        };
+        stream_choices(o).await.unwrap_or_else(|e| {
+            log::debug!("camera settings, stream choices: {e:#}");
+            Choices::default()
+        })
+    }
+
     /// The parts this login may not change: none when the camera doesn't say.
     async fn read_only(&self, recorder: bool) -> HashSet<Part> {
         let of = |info: &AbilityInfo, channel| {
@@ -509,11 +599,16 @@ impl Source {
     }
 
     /// Change a control and return its part as the camera reports it afterwards.
-    async fn change(&mut self, c: &Control, value: &str) -> anyhow::Result<String> {
+    async fn change(
+        &mut self,
+        c: &Control,
+        value: &str,
+        choices: &Choices,
+    ) -> anyhow::Result<String> {
         match self {
             Source::Camera(o) => {
                 let (get, now) = read(o, c.part).await?;
-                let edits = edits(&now, c, value)?;
+                let edits = edits(&now, c, value, choices)?;
                 let edits: Vec<(&str, String)> =
                     edits.iter().map(|(p, v)| (p.as_str(), v.clone())).collect();
                 let cam = pipeline::connect(o).await?;
@@ -523,8 +618,10 @@ impl Source {
                     .await?)
             }
             Source::Sample(parts, _) => {
+                let refuses = std::env::var("NVRLINK_FAKE_CAMERA").is_ok_and(|v| v == "refuses");
+                anyhow::ensure!(!refuses, "the camera refused (an imaginary one)");
                 let now = parts.get_mut(&c.part).expect("it was shown");
-                for (path, v) in edits(now, c, value)? {
+                for (path, v) in edits(now, c, value, choices)? {
                     *now = xml_edit::set(now, &path, &v)?;
                 }
                 Ok(now.clone())
@@ -547,8 +644,28 @@ async fn read(o: &LiveOpts, part: Part) -> anyhow::Result<(u32, String)> {
     Err(last.expect("every part has a message").into())
 }
 
+/// What the camera and its support list say its streams can be set to.
+async fn stream_choices(o: &LiveOpts) -> anyhow::Result<Choices> {
+    let cam = pipeline::connect(o).await?;
+    let list = tokio::time::timeout(REPLY, cam.get_stream_info()).await??;
+    // Without it only the codec can't be picked.
+    let support = match tokio::time::timeout(REPLY, cam.get_support()).await {
+        Ok(Ok(s)) => Some(s),
+        _ => None,
+    };
+    Ok(Choices::new(&list, support.as_ref(), o.channel))
+}
+
 /// The values to replace in `xml` to set `c` to `value`.
-fn edits(xml: &str, c: &Control, value: &str) -> anyhow::Result<Vec<(String, String)>> {
+fn edits(
+    xml: &str,
+    c: &Control,
+    value: &str,
+    choices: &Choices,
+) -> anyhow::Result<Vec<(String, String)>> {
+    if let Kind::Stream(v) = c.kind {
+        return choices.edits(xml, c.value, v, value);
+    }
     anyhow::ensure!(allowed(c.kind, value), "{value} can't be set here");
     let path = xml_edit::locate(xml, c.value)
         .ok_or_else(|| anyhow::anyhow!("the camera no longer reports this setting"))?;
@@ -637,6 +754,31 @@ impl CameraSettings {
         })
     }
 
+    /// What control `n`, a list, offers: the camera's word and what it is called here.
+    pub fn choices(&self, n: usize) -> Vec<(String, String)> {
+        let c = &CONTROLS[n];
+        match c.kind {
+            Kind::Choice(all) => all
+                .iter()
+                .map(|(v, l)| ((*v).to_owned(), (*l).to_owned()))
+                .collect(),
+            Kind::Stream(v) => {
+                let s = self.state();
+                let Some(Ok(xml)) = s.parts.get(&c.part) else {
+                    return Vec::new();
+                };
+                let all = s.choices.of(xml, c.value, v);
+                all.into_iter()
+                    .map(|w| {
+                        let label = stream_settings::label(v, &w);
+                        (w, label)
+                    })
+                    .collect()
+            }
+            Kind::Switch { .. } | Kind::Slider { .. } => Vec::new(),
+        }
+    }
+
     pub fn outcome(&self, n: usize) -> Option<Outcome> {
         self.state().outcomes.get(&n).cloned()
     }
@@ -688,7 +830,8 @@ async fn run(
             Cmd::Read => read_all(&source, recorder, &state, &repaint).await,
             Cmd::Set(n, value) => {
                 let c = &CONTROLS[n];
-                let result = source.change(c, &value).await;
+                let choices = state.lock().unwrap().choices.clone();
+                let result = source.change(c, &value, &choices).await;
                 if let Err(e) = &result {
                     log::warn!("camera setting {} ({:?}): {e:#}", c.label, c.part);
                 }
@@ -728,10 +871,12 @@ async fn read_all(source: &Source, recorder: bool, state: &Mutex<State>, repaint
         return;
     }
     let read_only = source.read_only(recorder).await;
+    let choices = source.choices().await;
     {
         let mut s = state.lock().unwrap();
         s.error = None;
         s.read_only = read_only;
+        s.choices = choices;
     }
     // One at a time: a recorder passes each on to the camera, next to the video it sends.
     for part in Part::ALL {
@@ -786,6 +931,7 @@ pub fn sample() -> HashMap<Part, String> {
                  <DayNight>\n<mode>auto</mode>\n</DayNight>\n</InputAdvanceCfg>",
             ),
         ),
+        (Part::Streams, stream_settings::SAMPLE.to_owned()),
         (
             Part::Schedule,
             body(
@@ -804,7 +950,8 @@ pub fn sample() -> HashMap<Part, String> {
     ])
 }
 
-/// The camera behind a test clip. `NVRLINK_FAKE_VIEWER=1`: signed in as [`viewer`].
+/// The camera behind a test clip. `NVRLINK_FAKE_VIEWER=1`: signed in as [`viewer`];
+/// `NVRLINK_FAKE_CAMERA=refuses`: every change fails.
 pub fn imaginary() -> Source {
     let may_only_look = std::env::var("NVRLINK_FAKE_VIEWER").is_ok_and(|v| v == "1");
     let info = if may_only_look {
@@ -828,6 +975,7 @@ pub fn viewer() -> AbilityInfo {
     AbilityInfo {
         alarm: only("motion_ro"),
         image: only("ledState_ro"),
+        video: only("osdName_ro"),
         ..Default::default()
     }
 }
@@ -986,7 +1134,7 @@ mod tests {
         let xml = "<body><FloodlightTask><alarmMode>1</alarmMode><enable>1</enable>\
                    <brightness_cur>80</brightness_cur></FloodlightTask></body>";
         let c = &CONTROLS[nth(Part::Spotlight, "At night")];
-        let paths: Vec<String> = edits(xml, c, "2")
+        let paths: Vec<String> = edits(xml, c, "2", &Choices::default())
             .unwrap()
             .into_iter()
             .map(|(p, v)| format!("{p}={v}"))
@@ -997,13 +1145,20 @@ mod tests {
         );
         // A camera without the second one.
         let xml = xml.replace("<enable>1</enable>", "");
-        assert_eq!(edits(&xml, c, "2").unwrap().len(), 1);
+        assert_eq!(edits(&xml, c, "2", &Choices::default()).unwrap().len(), 1);
     }
 
     #[test]
     fn the_sample_values_can_all_be_shown() {
         let parts = sample();
         for c in &CONTROLS {
+            if let Kind::Stream(v) = c.kind {
+                let xml = &parts[&c.part];
+                let now = stream_settings::get(xml, c.value, v).unwrap();
+                let all = stream_settings::sample_choices().of(xml, c.value, v);
+                assert!(all.contains(&now), "{} = {now}", c.label);
+                continue;
+            }
             if let Some(xml) = parts.get(&c.part)
                 && let Some(path) = xml_edit::locate(xml, c.value)
             {
@@ -1011,5 +1166,122 @@ mod tests {
                 assert!(allowed(c.kind, &v), "{} = {v}", c.label);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_new_resolution_shows_what_came_along() {
+        let mut s = opened(sample()).await;
+        let at = |label, main: bool| {
+            let heading = if main { "Main stream" } else { "Sub stream" };
+            CONTROLS
+                .iter()
+                .position(|c| c.label == label && c.heading() == heading)
+                .unwrap()
+        };
+        let (size, rate) = (at("Resolution", true), at("Frame rate", true));
+        assert_eq!(s.value(size).as_deref(), Some("2560*1440"));
+        assert_eq!(
+            s.choices(size)[0],
+            ("3840*2160".into(), "3840 × 2160".into())
+        );
+        s.set(size, "3840*2160".into());
+        settled(&s).await;
+        assert!(matches!(s.outcome(size), Some(Outcome::Saved(_))));
+        assert_eq!(s.value(rate).as_deref(), Some("20"));
+        assert_eq!(s.choices(rate)[0].1, "20 per second");
+        assert_eq!(s.value(at("Resolution", false)).as_deref(), Some("640*360"));
+        // No longer on the list.
+        s.set(rate, "25".into());
+        settled(&s).await;
+        assert!(matches!(s.outcome(rate), Some(Outcome::Failed(_))));
+        assert_eq!(s.value(rate).as_deref(), Some("20"));
+
+        let mut s = opened_as(sample(), viewer()).await;
+        assert!(s.read_only(size));
+        s.set(size, "3840*2160".into());
+        settled(&s).await;
+        assert_eq!(s.value(size).as_deref(), Some("2560*1440"));
+    }
+
+    /// Every message of a changed resolution, with a camera that takes it.
+    #[tokio::test]
+    async fn a_resolution_is_written_as_one_whole_section() {
+        use bc::bc::xml::*;
+        use bc::bc_protocol::BcCamera;
+        use bc::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
+
+        let table = |name: &str, width, height, rates: &str, bits: &str| EncodeTable {
+            name: name.into(),
+            resolution: StreamResolution { width, height },
+            framerate_table: rates.into(),
+            bitrate_table: bits.into(),
+            ..Default::default()
+        };
+        let list = BcXml {
+            stream_info_list: Some(StreamInfoList {
+                stream_infos: vec![StreamInfo {
+                    channel_bits: 1,
+                    encode_tables: vec![
+                        table(MAIN, 3840, 2160, "20,15", "4096,6144"),
+                        table(SUB, 640, 360, "15,10", "256,512"),
+                    ],
+                }],
+            }),
+            ..Default::default()
+        };
+        let support = BcXml {
+            support: Some(Support {
+                items: vec![SupportItem {
+                    encoder_select: Some(1),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let section = |xml: String| BcXml {
+            raw: Some(xml),
+            ..Default::default()
+        };
+        let now = stream_settings::SAMPLE.to_owned();
+        let want = now
+            .replace("2560*1440", "3840*2160")
+            .replace(">2560<", ">3840<")
+            .replace(">1440<", ">2160<")
+            .replace(">25<", ">20<")
+            .replace(">3072<", ">4096<");
+
+        let mut script = MockConnection::new()
+            .expect_msg(msg::MSG_ID_STREAM_INFO_LIST)
+            .reply_with(move |req| reply_200_xml(req, list))
+            .expect_msg(msg::MSG_ID_GET_SUPPORT)
+            .reply_with(move |req| reply_200_xml(req, support));
+        // Once to see what is there, once more right before the write.
+        for _ in 0..2 {
+            let xml = section(now.clone());
+            script = script
+                .expect_msg(msg::MSG_ID_GET_COMPRESSION)
+                .reply_with(move |req| reply_200_xml(req, xml));
+        }
+        let (sent, taken) = (want.clone(), section(want.clone()));
+        let script = script
+            .expect_msg(msg::MSG_ID_SET_COMPRESSION)
+            .reply_with_xml(move |req, xml| {
+                assert_eq!(xml.raw.as_deref(), Some(sent.as_str()));
+                reply_200_empty(req)
+            })
+            .expect_msg(msg::MSG_ID_GET_COMPRESSION)
+            .reply_with(move |req| reply_200_xml(req, taken));
+        let cam = BcCamera::from_mock_connection(script.build().await).await;
+
+        let mut source = Source::Camera(pipeline::signed_in_over(cam).await);
+        let choices = source.choices().await;
+        let c = CONTROLS
+            .iter()
+            .find(|c| c.kind == Kind::Stream(Value::Resolution))
+            .unwrap();
+        let got = source.change(c, "3840*2160", &choices).await.unwrap();
+        assert_eq!(got, want);
+        assert_eq!(choices.of(&got, MAIN, Value::Codec), ["0", "1"]);
     }
 }

@@ -130,10 +130,13 @@ impl BcCamera {
 		let mut result = Err(Error::Other("the change was not checked"));
 		for wait in READ_BACK {
 			tokio::time::sleep(wait).await;
-			let now = self.read_setting_for(get_id, ask).await?;
-			result = match not_applied(&now, edits) {
-				None => return Ok(now),
-				Some(e) => Err(e),
+			// A camera that switches its stream may refuse to answer for a moment.
+			result = match self.read_setting_for(get_id, ask).await {
+				Ok(now) => match not_applied(&now, edits) {
+					None => return Ok(now),
+					Some(e) => Err(e),
+				},
+				Err(e) => Err(e),
 			};
 		}
 		result
@@ -234,6 +237,16 @@ mod tests {
 			matches!(&e, Error::SettingNotApplied { got, .. } if got == "auto"),
 			"{e}"
 		);
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_camera_that_refuses_to_answer_after_a_change_is_asked_again() {
+		let mock = reads(MockConnection::new(), LED.into())
+			.expect_msg(MSG_ID_SET_LED_STATUS)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_GET_LED_STATUS)
+			.reply_with(|req| reply_err_code(req, 400));
+		assert_eq!(turn_off(reads(mock, off())).await.unwrap(), off());
 	}
 
 	#[tokio::test]

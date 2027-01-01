@@ -1436,6 +1436,8 @@ async fn live_loop(tile: Arc<Tile>, opts: LiveOpts, new_decoder: NewDecoder) {
     let mut dec = new_decoder();
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0;
+    // When a stream last had a picture.
+    let mut had_video: Option<Instant> = None;
     while !tile.stopped() {
         tile.set_state(connecting(failures + 1));
         // Dropping the attempt is safe: the stream stops itself in the background, and
@@ -1443,7 +1445,7 @@ async fn live_loop(tile: Arc<Tile>, opts: LiveOpts, new_decoder: NewDecoder) {
         let attempt = tokio::select! {
             biased;
             _ = tile.until_stopped() => return,
-            r = run_live(&tile, &mut dec, &opts) => r,
+            r = run_live(&tile, &mut dec, &opts, &mut had_video) => r,
         };
         let mut decoder_gone = false;
         let wait = match attempt {
@@ -1470,8 +1472,7 @@ async fn live_loop(tile: Arc<Tile>, opts: LiveOpts, new_decoder: NewDecoder) {
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                // Empty NVR slots answer 400 and end the stream immediately.
-                if msg.contains("400") || msg.contains("End of Stream") {
+                if empty_slot(&msg, had_video.map(|t| t.elapsed())) {
                     tile.set_state("no camera on this channel");
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(60)) => {}
@@ -1508,15 +1509,30 @@ fn connecting(attempt: u32) -> String {
     }
 }
 
+/// How long a camera that had a picture may refuse one before it counts as gone.
+const SWITCHING: Duration = Duration::from_secs(60);
+
+/// Whether the error `msg` means that no camera is connected: empty NVR slots answer 400 and
+/// end the stream immediately. A camera that had a picture `ago` may do so too, while it
+/// switches to another resolution or codec.
+fn empty_slot(msg: &str, ago: Option<Duration>) -> bool {
+    (msg.contains("400") || msg.contains("End of Stream")) && ago.is_none_or(|a| a >= SWITCHING)
+}
+
 enum Ended {
     Stopped,
     DecoderGone,
     StreamClosed { got_frames: bool },
 }
 
-async fn run_live(tile: &Tile, dec: &mut DecoderLink, o: &LiveOpts) -> Result<Ended> {
+async fn run_live(
+    tile: &Tile,
+    dec: &mut DecoderLink,
+    o: &LiveOpts,
+    had_video: &mut Option<Instant>,
+) -> Result<Ended> {
     let cam = connect(o).await?;
-    stream_live(&cam, tile, dec, o).await
+    stream_live(&cam, tile, dec, o, had_video).await
 }
 
 async fn stream_live(
@@ -1524,6 +1540,7 @@ async fn stream_live(
     tile: &Tile,
     dec: &mut DecoderLink,
     o: &LiveOpts,
+    had_video: &mut Option<Instant>,
 ) -> Result<Ended> {
     tile.set_encryption(cam.encryption());
     tile.set_state("starting stream…");
@@ -1586,6 +1603,7 @@ async fn stream_live(
             Ok(()) => {
                 need_key = false;
                 got_frames = true;
+                *had_video = Some(Instant::now());
             }
             // Decoder is behind: drop until the next key frame so it never sees a broken GOP.
             Err(TrySendError::Full(_)) => need_key = true,
@@ -2060,9 +2078,36 @@ async fn stream_replay(
     Ok(ReplayEnd::Finished)
 }
 
+/// Options of a session already signed in over `cam` (a scripted connection).
+#[cfg(test)]
+pub(crate) async fn signed_in_over(cam: BcCamera) -> LiveOpts {
+    let guard = LoginGuard::new(false);
+    *guard.conn.lock().await = Some(Arc::new(cam));
+    LiveOpts {
+        // TEST-NET-1: nothing answers here.
+        host: "192.0.2.1".parse().unwrap(),
+        port: 9,
+        user: "admin".into(),
+        password: Arc::new("not-a-real-password".into()),
+        channel: 0,
+        stream: StreamKind::Sub,
+        handle: None,
+        guard,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_camera_that_switches_its_stream_is_not_an_empty_slot() {
+        let refused = "start stream: code 400";
+        assert!(empty_slot(refused, None));
+        assert!(!empty_slot(refused, Some(Duration::from_secs(5))));
+        assert!(empty_slot(refused, Some(SWITCHING)), "unplugged");
+        assert!(!empty_slot("timed out connecting", None));
+    }
 
     #[test]
     fn the_clock_starts_with_the_first_frame_and_runs_at_its_speed() {
@@ -2928,5 +2973,87 @@ mod tests {
         assert!(guard.refused_encryption());
         assert!(!guard.rejected());
         assert_eq!(guard.encryption(), None);
+    }
+
+    /// A clip made with the `ffmpeg` CLI, as the packets a camera would send.
+    fn clip(encoder: &str, codec: Codec, size: &str) -> Option<Vec<Au>> {
+        let kind = if codec == Codec::H264 { "h264" } else { "hevc" };
+        let name = format!("nvrlink-switch-{}-{size}.{kind}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc=size={size}:rate=10"))
+            .args(["-frames:v", "10", "-pix_fmt", "yuv420p", "-bf", "0"])
+            .args(["-c:v", encoder, "-f", kind])
+            .stderr(std::process::Stdio::null())
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return None;
+        }
+        let mut input = video::ff::format::input(&path).unwrap();
+        let aus = input
+            .packets()
+            .map(|(_, p)| Au {
+                data: p.data().unwrap().to_vec(),
+                key: p.is_key(),
+                codec: Some(codec),
+                pts_us: None,
+                pos: None,
+                audio: None,
+            })
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        Some(aus)
+    }
+
+    /// What a camera's new resolution or codec looks like from here, when its stream goes on.
+    #[test]
+    fn the_picture_goes_on_when_the_stream_changes_size_or_codec() {
+        let clips = [
+            ("libx264", Codec::H264, "640x360"),
+            ("libx264", Codec::H264, "1280x720"),
+            ("libx265", Codec::Hevc, "1280x720"),
+            ("libx265", Codec::Hevc, "640x480"),
+            ("libx264", Codec::H264, "640x360"),
+        ];
+        for hw in [HwMode::Off, HwMode::Auto] {
+            let tile = Tile::new(1, "test".into());
+            let (tx, rx) = std::sync::mpsc::sync_channel(1000);
+            for (encoder, codec, size) in clips {
+                let Some(aus) = clip(encoder, codec, size) else {
+                    if std::env::var_os("NVRLINK_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+                        panic!("no ffmpeg CLI with {encoder}");
+                    }
+                    eprintln!("SKIPPED: no ffmpeg CLI with {encoder}");
+                    return;
+                };
+                aus.into_iter().for_each(|a| tx.send(a).unwrap());
+            }
+            drop(tx);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let repaint: Repaint = {
+                let (tile, seen) = (tile.clone(), seen.clone());
+                Arc::new(move || {
+                    let f = lock(&tile.latest).clone().unwrap();
+                    let codec = tile.status().codec.unwrap();
+                    lock(&seen).push((codec, f.width, f.height));
+                })
+            };
+            decode_loop(&tile, rx, hw, &repaint, None);
+            let mut seen = lock(&seen).clone();
+            assert_eq!(seen.len(), 50, "{hw:?}: no picture is lost");
+            seen.dedup();
+            let want = [
+                ("H.264", 640, 360),
+                ("H.264", 1280, 720),
+                ("HEVC", 1280, 720),
+                ("HEVC", 640, 480),
+                ("H.264", 640, 360),
+            ];
+            assert_eq!(seen, want, "{hw:?}");
+            assert_eq!(tile.status().error, None);
+        }
     }
 }

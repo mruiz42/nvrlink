@@ -9,6 +9,9 @@
     packages, with how long each has to be in view.
   - Lights: infrared, the status light and the spotlight.
   - Picture: brightness, contrast, saturation, sharpness, day and night, HDR.
+  - Stream: resolution, frame rate, bitrate and codec (H.264 or H.265) of the main and the
+    sub stream, from what the camera lists as possible. This changes what is recorded too. A
+    frame rate or bitrate that a new resolution can't have changes along with it.
   - Recording: on or off, how long it goes on after an event, and the length of its files.
 - Only what the camera reports is shown. Every change is read back from the camera, and
   nothing else in its settings is touched. If it refuses, the control says why and goes back
@@ -60,6 +63,8 @@
   pictures of another shape when a camera changes its stream during one.
 - The time in the Detection window, and in the name of a saved picture, is when the picture was
   taken, not when the check was done.
+- A camera that refuses video for a moment, as it may after a change of resolution, is tried
+  again at once. Its tile waited a minute, saying that no camera was there.
 
 ## 0.6.2 (unreleased)
 

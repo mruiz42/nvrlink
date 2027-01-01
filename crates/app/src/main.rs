@@ -35,6 +35,7 @@ mod settings_ui;
 mod siren;
 mod snapshot;
 mod storage;
+mod stream_settings;
 mod streams;
 mod talk;
 mod tune_ui;
