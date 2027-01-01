@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2 (unreleased)
+
+### Security
+- Linux: updated the desktop notification and portal libraries (`zbus`, `zvariant`), which
+  could be made to stop answering or use up memory by another program on the same computer.
+
 ## 0.6.1 (2026-12-25)
 
 ### What's new
