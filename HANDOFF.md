@@ -25,12 +25,18 @@ Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events re
 | #60 | `feat/siren` | #59 | 0.7.0: siren. Draft | green |
 | #61 | `feat/disks` | #60 | 0.7.0: disk status. Draft | green |
 | #62 | `feat/restart` | #61 | 0.7.0: restart a device. Draft | green |
-| #63 | `feat/stream-settings` | #62 | 0.7.0: resolution, frame rate, bitrate, codec. Draft | see the PR |
-| #64 | `feat/time-settings` | #63 | 0.7.0: the device's clock. Draft | see the PR |
-| #65 | `feat/users-settings` | #64 | 0.7.0: the device's users. Draft | see the PR |
+| #63 | `feat/stream-settings` | #62 | 0.7.0: resolution, frame rate, bitrate, codec. Draft | green |
+| #64 | `feat/time-settings` | #63 | 0.7.0: the device's clock. Draft | green |
+| #65 | `feat/users-settings` | #64 | 0.7.0: the device's users. Draft | green |
+| #66 | `fix/review-leftovers` | #65 | 0.7.0: the rest of #31, #32, #37. Draft | see the PR |
+| #67 | `feat/event-actions` | #66 | 0.8.0: email, FTP, push and siren on an event; sound; battery; autofocus. Draft | see the PR |
+| #68 | `feat/guard-patrol` | #67 | 0.8.0: guard point, patrols, auto-tracking, calibrating. Draft | see the PR |
+| #69 | `feat/moments` | #68 | 0.8.0: #25, a burst of events as one reel. Draft | see the PR |
+| #70 | `feat/clip-cache` | #69 | 0.8.0: #10, event clips on this computer. Draft | see the PR |
 
 - "Audit red" means only the dependency audit fails; #52 updates the affected packages. Linux, macOS and Windows pass.
-- The top of the stack, `feat/users-settings` (#65), contains everything. Its build is the one to try: artifact `nvrlink-macos` of its latest run (also `nvrlink-linux`, `nvrlink-windows`).
+- The top of the stack, `feat/clip-cache` (#70), contains everything. 0.7.0 ends at #66; for a build with only that, take #66's.
+  The top one's build is the one to try: artifact `nvrlink-macos` of its latest run (also `nvrlink-linux`, `nvrlink-windows`).
 
 ## Not tested yet
 
@@ -40,16 +46,21 @@ Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events re
 - **#55:** "View only" is known for motion and the lights by name, and for AI detection and picture by group. The ability names for the spotlight and recording aren't known, so the camera's refusal is shown there.
 - **#56:** the change that keeps **Presets ▾** open hasn't been tried in the app, because it needs a pan/tilt camera. A click on a lens slider that lasts no time at all isn't registered; a normal press is.
 
-- **#57 to #65: nothing has been tried on a real device.** No siren has been sounded and no device restarted. The disk values follow reolink_aio; the "disks" section of `nvrlink-probe settings` shows a real answer. In #58, the connection a camera opens on the local network is the least certain.
+- **#57 to #70: nothing has been tried on a real device.** No siren has been sounded and no device restarted. The disk values follow reolink_aio; the "disks" section of `nvrlink-probe settings` shows a real answer. In #58, the connection a camera opens on the local network is the least certain.
 - **#63:** the format of a new resolution comes from a write that neolink captured; whether a recorder passes it on isn't known. Some devices may list a codec per resolution (`videoEncType` in the answer to 146): nvrlink doesn't read it. Check the dump.
 - **#64:** set the clock only on a device the owner names. Playback and alerts after a changed offset have been tested with made-up answers only.
 - **#65:** try it with a user made for it, never with one in use. Whether newer firmware wants the old password too isn't known.
+- **#66:** stopping a live stream now waits up to 2 s for the camera's answer. Watch for slow switching between cameras.
+- **#67:** the formats for FTP, noise reduction and autofocus have no capture behind them. Email and FTP are hidden when a camera has `linkages`, which is a guess.
+- **#68:** what a move by hand does to a running patrol. Calibrate only with the owner's yes: the camera turns all the way round.
+- **#69:** how long the jump to the next event takes on the recorder.
+- **#70:** whether the recorder takes message 144 (stop a download), and whether a download slows playback beside it. Off by default.
 - **Playback times in summer:** the correction for daylight saving works only when the device's clock is within 2 minutes of the real time (`read_offset` in `pipeline.rs`). Not changed.
 
 ## Next
 
 1. **The owner tries the Mac build.** Play a clip from the camera that showed 7:00 for a 15:08 clip: the marker must match the clock in the picture, and the log in `~/Library/Logs/nvrlink` should have a line "frame times are ... corrected". Don't publish 0.6.2 before this is confirmed.
-2. **Once the owner confirms and agrees to merge:** squash into `main` in the order #52, #47, #50 (retarget to `main`), #48, #49, #51, resolving CHANGELOG conflicts. Then close #53, move #54 to #65 onto `main`, tick off #31, #32, #35, #37; #33, #34 and #36 are worked through in #58, #59 and #57.
+2. **Once the owner confirms and agrees to merge:** squash into `main` in the order #52, #47, #50 (retarget to `main`), #48, #49, #51, resolving CHANGELOG conflicts. Then close #53, move #54 to #66 onto `main` for 0.7.0 and #67 to #70 for 0.8.0, tick off #31, #32, #35, #37; #33, #34 and #36 are worked through in #58, #59 and #57, and the rest of #31, #32 and #37 in #66. #18 stays open: the app doesn't use that message.
 3. **Try #55 and #56 on a camera:** `nvrlink-probe settings` (read-only, private values masked), then a round trip on the camera the owner names, e.g. `nvrlink-probe settings --host <IP> --channels N --roundtrip 208/209:LedState/lightState=open` (it restores the value), then the same in the app.
 4. **Build the rest of 0.7.0**, see below: zones, the name and time overlay, the schedule's hours. All three need the dump from step 3 to settle their format.
 5. Release 0.6.2, then 0.7.0. Rewrite #38 to match the roadmap below.
@@ -67,10 +78,11 @@ Still needed from the owner for device testing: how to reach the recorder (passw
 
 ## Practical
 
-- Start new 0.7.0 work from `feat/users-settings`, as a new branch with a draft PR on top of #65.
+- Start new work from `feat/clip-cache`, as a new branch with a draft PR on top of #70.
+- New features go under `## 0.8.0 (unreleased)` in CHANGELOG, fixes under 0.7.0.
 - CI runs the checks in `CONTRIBUTING.md`. Clippy must run with `--all-targets -- -D warnings`.
 - CHANGELOG headings must carry a version (`## 0.7.0 (unreleased)`): a test checks it.
-- Working without a camera (`DEVELOPMENT.md`): `NVRLINK_FAKE_DEVICES=1` fills Settings → Cameras, `NVRLINK_FAKE_VIEWER=1` signs in as a user who may only look, `NVRLINK_FAKE_LENS=1` gives a test clip a zoom lens, `NVRLINK_FAKE_SIREN=1` a silent siren, `NVRLINK_FAKE_PLAYBACK=events` is a day of event-only cameras. `NVRLINK_FAKE_CAMERA`, `_RESTART`, `_CLOCK` and `_USERS=refuses` make the imaginary devices refuse. They need `--file` test clips.
+- Working without a camera (`DEVELOPMENT.md`): `NVRLINK_FAKE_DEVICES=1` fills Settings → Cameras, `NVRLINK_FAKE_VIEWER=1` signs in as a user who may only look, `NVRLINK_FAKE_LENS=1` gives a test clip a zoom lens, `NVRLINK_FAKE_SIREN=1` a silent siren, `NVRLINK_FAKE_PTZ=1` (or `refuses`, without `NVRLINK_FAKE_DEVICES`) a pan/tilt head, `NVRLINK_FAKE_PLAYBACK=events` is a day of event-only cameras, with a Moment 8 minutes back. With it, event clips are made from the test clips. `NVRLINK_FAKE_CAMERA`, `_RESTART`, `_CLOCK` and `_USERS=refuses` make the imaginary devices refuse. They need `--file` test clips.
 - **Several worktrees with one target folder:** cargo can take a crate built in another worktree for this one's, so tests may run the wrong code. Give each worktree its own target folder.
 - `gh pr edit` failed with a projectCards error; `gh api -X PATCH repos/mruiz42/nvrlink/pulls/N -F body=@file` works.
 
@@ -88,6 +100,9 @@ Still needed from the owner for device testing: how to reach the recorder (passw
 | `crates/app/src/stream_settings.rs` | what the streams can be set to, and what has to change along |
 | `crates/app/src/device_clock.rs` | the device's clock, and setting it |
 | `crates/app/src/users.rs`, `users_ui.rs`, `crates/bc/src/bc_protocol/users.rs` | the device's users; `UserChange` has the rules |
+| `crates/app/src/guard.rs`, `guard_ui.rs` | guard point, patrols, auto-tracking, calibrating; what turns the camera goes through `ptz.rs` |
+| `crates/app/src/playback/moments.rs` | Moments: grouping, and the reel being played |
+| `crates/app/src/event_clips.rs`, `cache.rs`, `pipeline/from_disk.rs` | event clips: downloading, the files, playing them |
 | `crates/probe/src/settings.rs` | `nvrlink-probe settings` and `--roundtrip` |
 
 ## Roadmap
@@ -96,9 +111,9 @@ Still needed from the owner for device testing: how to reach the recorder (passw
 |---|---|
 | **0.6.2** | Playback shows the right time and picks the right clip; reliability and log-privacy fixes |
 | **0.7.0** | Events in playback reworked. Camera settings: detection; lights, siren, zoom; picture and stream; recording and device |
-| 0.8.0 | Event actions (siren, email, FTP), privacy masks, patrol / guard / auto-tracking, line-crossing and similar zones, network, firmware update, disk format, first-time setup |
-| 0.9.0 | Battery cameras, doorbells and chimes, Windows on real hardware (#2) |
-| Later | Replay cache (#10), highlight reel (#25) |
+| 0.8.0 | Built: event actions, sound, patrol / guard / auto-tracking, Moments (#25), event clips (#10). Left: privacy masks, line-crossing and similar zones, first-time setup |
+| 0.9.0 | Battery cameras (charge and motion sensor are built), doorbells and chimes, Windows on real hardware (#2) |
+| Left out on purpose | Network settings, firmware update, disk format: a mistake there can cut the owner off or lose footage. Only if they ask, and with a device to test on |
 
 ### 0.7.0: what is left
 
