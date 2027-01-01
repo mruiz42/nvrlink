@@ -1643,10 +1643,19 @@ impl App {
             },
             detected: &self.detected,
             watched: self
-                .channels
-                .iter()
-                .filter_map(|c| Some((c.name.clone(), self.watcher.cpu(&c.key)?)))
+                .watch_plan()
+                .into_iter()
+                .map(|(c, plan)| {
+                    // (Its cost is known from the next frame on.)
+                    let cost = plan.map(|_| self.watcher.cpu(&c.key).unwrap_or(0.0));
+                    (c.name.clone(), cost)
+                })
                 .collect(),
+            watched_elsewhere: {
+                let here = |k: &str| self.channels.iter().any(|c| c.key == k);
+                let watch = &self.settings.labels.watch;
+                watch.iter().filter(|(k, on)| **on && !here(k)).count()
+            },
         };
         // The camera picked under Cameras, read when it is first shown.
         let wanted = (self.settings_section == settings_ui::Section::Cameras)
@@ -2121,6 +2130,11 @@ impl App {
 
     /// `--screenshot`: grab the window once the time is up, then close.
     fn maybe_screenshot(&mut self, ctx: &egui::Context) {
+        // The picture is read back when a later frame is painted, and a hidden window paints
+        // none unless asked.
+        if self.screenshot.as_ref().is_some_and(|s| s.requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
         // An idle window doesn't redraw by itself: wake it when the time comes.
         if let Some(s) = &self.screenshot
             && !s.requested
@@ -4696,43 +4710,65 @@ impl App {
         }
     }
 
-    /// Makes the watched cameras match the settings: labels and alerts on, the camera's
-    /// labels from nvrlink, at most [`watch::MAX_WATCH_PER_DEVICE`] per device.
+    /// Makes the watched cameras match the settings.
     fn sync_watch(&mut self) {
-        let mut wanted = Vec::new();
-        if self.settings.labels.enabled && self.settings.alerts.enabled {
-            let mut per_device: HashMap<String, usize> = HashMap::new();
-            for ch in &self.channels {
-                if !self.settings.labels.watching(&ch.key)
-                    || !self.mode_of_key(&ch.key).is_some_and(|m| {
-                        m != crate::settings::Mode::Camera && m != crate::settings::Mode::Both
-                    })
-                {
-                    continue;
-                }
-                let prefix = ch.key.rsplit_once("ch").map_or("", |(p, _)| p).to_owned();
-                let n = per_device.entry(prefix).or_default();
-                if *n >= crate::watch::MAX_WATCH_PER_DEVICE {
-                    continue;
-                }
-                let tile = self.running_tile(&ch.key);
-                let headless = match &ch.source {
-                    Source::Live(o) => Some(labeler::headless_opts(o, StreamKind::Sub)),
-                    _ => None,
-                };
-                if tile.is_none() && headless.is_none() {
-                    continue;
-                }
-                *n += 1;
-                wanted.push(crate::watch::Want {
-                    key: ch.key.clone(),
-                    tile,
-                    headless,
-                    pre_event: self.settings.labels.pre_event,
-                });
-            }
-        }
+        let plan = self.watch_plan();
+        let wanted = plan.into_iter().filter_map(|(_, w)| w.ok()).collect();
         self.watcher.sync(wanted);
+    }
+
+    /// Every camera set to Always watch, with how to watch it or why it isn't watched now:
+    /// that takes labels and alerts on, the camera's labels from nvrlink, and at most
+    /// [`crate::watch::MAX_WATCH_PER_DEVICE`] per device.
+    fn watch_plan(&self) -> Vec<(&Channel, Result<crate::watch::Want, &'static str>)> {
+        use crate::settings::Mode;
+        let labels = &self.settings.labels;
+        let mut per_device: HashMap<&str, usize> = HashMap::new();
+        let plan = |ch: &Channel| {
+            if !labels.enabled {
+                return Err("nvrlink's labels are off");
+            }
+            if !self.settings.alerts.enabled {
+                return Err("alerts are off");
+            }
+            if !self.labeler.ready() {
+                return Err("the detector isn't running");
+            }
+            if !matches!(
+                self.mode_of_key(&ch.key),
+                Some(Mode::Nvrlink | Mode::Either)
+            ) {
+                return Err("its labels come from the camera");
+            }
+            let tile = self.running_tile(&ch.key);
+            let headless = match &ch.source {
+                Source::Live(o) => Some(labeler::headless_opts(o, StreamKind::Sub)),
+                _ => None,
+            };
+            if tile.is_none() && headless.is_none() {
+                return Err("it has no video now");
+            }
+            Ok(crate::watch::Want {
+                key: ch.key.clone(),
+                tile,
+                headless,
+                pre_event: labels.pre_event,
+            })
+        };
+        let mut out = Vec::new();
+        for ch in self.channels.iter().filter(|c| labels.watching(&c.key)) {
+            let mut want = plan(ch);
+            if want.is_ok() {
+                let prefix = ch.key.rsplit_once("ch").map_or("", |(p, _)| p);
+                let n = per_device.entry(prefix).or_default();
+                *n += 1;
+                if *n > crate::watch::MAX_WATCH_PER_DEVICE {
+                    want = Err("its device has the most cameras watched already");
+                }
+            }
+            out.push((ch, want));
+        }
+        out
     }
 
     /// Keeps the pre-event ring on exactly for the live tiles of cameras that use nvrlink's
@@ -5064,6 +5100,8 @@ impl eframe::App for App {
         }
         if work.upkeep {
             self.frame_without_ui(ctx, work.release);
+            // (eframe draws a hidden window too when asked for a picture of it.)
+            self.maybe_screenshot(ctx);
         }
         // Come back twice a second whatever else happens: a pass that turns out to have
         // no `ui` must be followed by one that does the upkeep, and what goes by the

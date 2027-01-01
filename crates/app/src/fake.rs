@@ -52,26 +52,29 @@ const LABELS_ENV: &str = "NVRLINK_FAKE_LABELS";
 /// a motion start is injected for the first, and the real detector labels it from the clip's
 /// frames if a model file is at hand ([`model_path`]).
 pub fn labels_requested() -> bool {
-    match std::env::var(LABELS_ENV).ok().as_deref() {
-        None => false,
-        Some("1") => true,
-        Some(v) => {
-            log::warn!("{LABELS_ENV}={v} isn't 1; ignored");
-            false
-        }
+    switched_on(LABELS_ENV, std::env::var(LABELS_ENV).ok().as_deref())
+}
+
+/// A switch set to `value`: on for 1. Anything else is ignored, with a warning.
+fn switched_on(name: &str, value: Option<&str>) -> bool {
+    if let Some(v) = value.filter(|v| *v != "1") {
+        log::warn!("{name}={v} isn't 1; ignored");
     }
+    value == Some("1")
 }
 
 /// `NVRLINK_FAKE_ENLARGE=1` (only meaningful with fake labels, which gate its use): open the
 /// first alert picture enlarged, for the screenshot of that window.
 pub fn enlarge_requested() -> bool {
-    std::env::var("NVRLINK_FAKE_ENLARGE").is_ok_and(|v| v == "1")
+    const ENV: &str = "NVRLINK_FAKE_ENLARGE";
+    switched_on(ENV, std::env::var(ENV).ok().as_deref())
 }
 
 /// `NVRLINK_FAKE_WATCH=1` (only meaningful with fake labels, which gate its use): watch the
 /// first clip with "Always watch" instead of injecting a motion edge for it.
 pub fn watch_requested() -> bool {
-    std::env::var("NVRLINK_FAKE_WATCH").is_ok_and(|v| v == "1")
+    const ENV: &str = "NVRLINK_FAKE_WATCH";
+    switched_on(ENV, std::env::var(ENV).ok().as_deref())
 }
 
 const PLAYBACK_ENV: &str = "NVRLINK_FAKE_PLAYBACK";

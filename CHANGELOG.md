@@ -90,6 +90,10 @@
 - ↓ and ◀ Event no longer get stuck when a person and a vehicle, say, are seen by one camera in
   the same second.
 - A saved password the device rejects is no longer listed as saved.
+- **⚙ Settings → AI labels** lists every camera set to Always watch, and says why one isn't
+  being watched now.
+- `--screenshot-after` and `--test-minimize` refuse a time that can't be waited for instead of
+  crashing, and `--screenshot` also works while the window is minimized.
 
 ## 0.6.2 (unreleased)
 

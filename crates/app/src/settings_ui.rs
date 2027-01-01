@@ -86,8 +86,11 @@ pub struct Context<'a> {
     pub models: ModelsView,
     /// What each camera last reported about PTZ and talk, by camera key.
     pub detected: &'a std::collections::HashMap<String, Detected>,
-    /// The cameras "Always watch" looks at, with what each costs in cores (0.05 = 5 %).
-    pub watched: Vec<(String, f32)>,
+    /// The cameras set to "Always watch", with what each costs in cores (0.05 = 5 %), or
+    /// why it isn't watched now.
+    pub watched: Vec<(String, Result<f32, &'static str>)>,
+    /// How many more there are on devices that aren't signed in.
+    pub watched_elsewhere: usize,
 }
 
 /// What a camera last said it can do (None: not asked yet).
@@ -1239,25 +1242,32 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
 
     group(ui, |ui| {
         ui.label(RichText::new("Always watch").size(14.0));
-        if cx.watched.is_empty() {
+        if cx.watched.is_empty() && cx.watched_elsewhere == 0 {
             help(
                 ui,
                 "No camera is watched. Turn it on per camera in the Tune AI tab of the \
                  right panel, for cameras whose own motion detection misses things.",
             );
         } else {
-            let total: f32 = cx.watched.iter().map(|(_, c)| c).sum();
-            ui.label(format!(
-                "{} camera{}, {} of one core",
-                cx.watched.len(),
-                if cx.watched.len() == 1 { "" } else { "s" },
-                crate::tune_ui::percent_of_core(total)
-            ));
-            for (name, cpu) in &cx.watched {
-                help(
-                    ui,
-                    &format!("{name}: {}", crate::tune_ui::percent_of_core(*cpu)),
-                );
+            let costs: Vec<f32> = cx.watched.iter().filter_map(|(_, c)| c.ok()).collect();
+            ui.label(match costs.len() {
+                0 => "No camera is watched now".to_owned(),
+                n => format!(
+                    "{n} camera{} watched now, {} of one core",
+                    if n == 1 { "" } else { "s" },
+                    crate::tune_ui::percent_of_core(costs.iter().sum())
+                ),
+            });
+            for (name, cost) in &cx.watched {
+                let what = match cost {
+                    Ok(cpu) => crate::tune_ui::percent_of_core(*cpu),
+                    Err(why) => format!("not watched, {why}"),
+                };
+                help(ui, &format!("{name}: {what}"));
+            }
+            if cx.watched_elsewhere > 0 {
+                let n = cx.watched_elsewhere;
+                help(ui, &format!("{n} more on devices that aren't signed in"));
             }
             help(
                 ui,
@@ -1271,18 +1281,21 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
         ui.horizontal(|ui| {
             ui.label("CPU threads for the detector");
             let auto = detect::auto_threads();
-            let text = match l.threads {
+            // (A higher number in a hand-edited file is used as the most there is.)
+            let mut threads = l.threads.min(crate::settings::MAX_THREADS);
+            let text = match threads {
                 0 => format!("Auto ({auto})"),
                 n => n.to_string(),
             };
             egui::ComboBox::from_id_salt("detector-threads")
                 .selected_text(text)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut l.threads, 0, format!("Auto ({auto})"));
+                    ui.selectable_value(&mut threads, 0, format!("Auto ({auto})"));
                     for n in 1..=crate::settings::MAX_THREADS {
-                        ui.selectable_value(&mut l.threads, n, n.to_string());
+                        ui.selectable_value(&mut threads, n, n.to_string());
                     }
                 });
+            l.threads = threads;
         });
         help(
             ui,
