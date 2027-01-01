@@ -236,7 +236,10 @@ fn bc_modern_msg<'a>(
 	if payload_len > 0 {
 		let processed_payload_buf =
 			encryption_protocol.decrypt(header.channel_id as u32, payload_buf);
-		if context.in_bin_mode.contains(&(header.msg_num)) || in_binary {
+		if context
+			.in_bin_mode
+			.contains(&(header.msg_id, header.msg_num))
+			|| in_binary {
 			payload = match (context.get_encrypted(), encrypted_len) {
 				(EncryptionProtocol::FullAes { .. }, Some(encrypted_len)) => {
 					// `encrypted_len` is parsed from the camera's
@@ -584,7 +587,7 @@ mod tests {
 			_ => panic!(),
 		}
 
-		context.in_bin_mode.insert(msg1.meta.msg_num);
+		context.binary_on(msg1.meta.msg_id, msg1.meta.msg_num);
 		let msg2 = Bc::deserialize(&context, &mut BytesMut::from(&sample2[..])).unwrap();
 		match msg2.body {
 			BcBody::ModernMsg(ModernMsg {

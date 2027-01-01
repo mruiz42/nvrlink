@@ -250,9 +250,7 @@ impl BcCamera {
 ///
 /// The wildcard is shared by the whole connection, so it is held only
 /// until that choice: once the chunks come on the request's msg_num it
-/// is dropped, so another snapshot can take it. If another snapshot
-/// holds it (`SimultaneousSubscription`) this one waits on the request's
-/// msg_num alone. A chunk on a new msg_num is taken only if it starts a
+/// is dropped, so another snapshot can take it. A chunk on a new msg_num is taken only if it starts a
 /// picture: one left over from an aborted snapshot would otherwise be
 /// assembled into this one.
 ///
@@ -332,8 +330,7 @@ impl<'a> SnapChunks<'a> {
 					return Ok(msg);
 				}
 				First::New(Err(e)) => {
-					// Typically another snapshot holds the wildcard: the
-					// chunks can still come on the request's msg_num.
+					// The chunks can still come on the request's msg_num.
 					log::debug!("Snap: no wildcard ({e}); waiting on the request's msg_num");
 					self.on_new = None;
 				}

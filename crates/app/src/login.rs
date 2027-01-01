@@ -706,6 +706,18 @@ impl LoginForm {
         self
     }
 
+    /// The saved connection's password is no longer in the credential store: the form's
+    /// list must not say it is.
+    fn saved_password_gone(&mut self) {
+        self.saved.saved_password = false;
+        let saved = &self.saved;
+        for d in &mut self.devices {
+            if d.same_device(saved) && d.user == saved.user {
+                d.saved_password = false;
+            }
+        }
+    }
+
     /// The saved connection, with any password-state changes made by this form.
     pub fn saved(&self) -> &Remembered {
         &self.saved
@@ -792,7 +804,7 @@ impl LoginForm {
                     match creds::load(&self.saved.user, &self.saved.host, self.saved.port) {
                         Some(p) => p,
                         None => {
-                            self.saved.saved_password = false;
+                            self.saved_password_gone();
                             self.error = Some("The saved password is gone; enter it again".into());
                             self.offer = unencrypted;
                             return;
@@ -1096,6 +1108,7 @@ impl LoginForm {
                     if e.rejected() && self.using_saved {
                         // The saved password no longer works: delete it.
                         self.saved.forget_password();
+                        self.saved_password_gone();
                     }
                     self.error = Some(e.msg);
                     self.focus_password = true;
@@ -1605,6 +1618,32 @@ mod tests {
         assert_eq!(deleted, ["admin@192.0.2.11:9000", "viewer@192.0.2.12:9000"]);
         let saved: Vec<bool> = devs.iter().map(|d| d.saved_password).collect();
         assert_eq!(saved, [true, false, false, false]);
+    }
+
+    #[test]
+    fn a_rejected_saved_password_is_no_longer_listed_as_saved() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let devs = vec![
+            dev("192.0.2.10", "admin", true, 1),
+            dev("192.0.2.11", "admin", true, 1),
+        ];
+        // `saved_password` off on the form's copy: nothing is deleted from a real keychain.
+        let mut f = LoginForm::new(
+            dev("192.0.2.11", "admin", false, 1),
+            ConnectOpts {
+                stream: StreamKind::Sub,
+                allow_weak: false,
+            },
+        )
+        .with_devices(devs);
+        let (tx, rx) = channel();
+        let rejected = anyhow::Error::new(bc::Error::CameraLoginFail).context(pipeline::Rejected);
+        tx.send(Err(friendly_error(&rejected))).unwrap();
+        (f.pending, f.using_saved) = (Some(rx), true);
+        // What the app calls while its window is hidden.
+        assert!(f.poll(rt.handle(), &(Arc::new(|| {}) as _)).is_none());
+        let saved: Vec<bool> = f.devices().iter().map(|d| d.saved_password).collect();
+        assert_eq!(saved, [true, false]);
     }
 
     #[test]

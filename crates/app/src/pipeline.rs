@@ -356,6 +356,10 @@ impl Tile {
     pub(crate) fn stopped(&self) -> bool {
         *self.stop.borrow()
     }
+    #[cfg(test)]
+    pub fn set_bytes(&self, bytes: u64) {
+        self.bytes.store(bytes, Ordering::Relaxed);
+    }
     /// Resolves once the tile is stopped (at once if it already is).
     async fn until_stopped(&self) {
         let mut rx = self.stop.subscribe();

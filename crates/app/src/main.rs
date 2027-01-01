@@ -115,9 +115,9 @@ struct Args {
     open_panel: Option<app::RightTab>,
     test_drag: Option<String>,
     /// Seconds until the window is minimized, then until it is brought back.
-    test_minimize: Option<(f32, f32)>,
+    test_minimize: Option<(Duration, Duration)>,
     screenshot: Option<PathBuf>,
-    screenshot_after: f32,
+    screenshot_after: Duration,
 }
 
 fn parse_channels(s: &str) -> Result<Vec<u8>> {
@@ -131,6 +131,12 @@ fn parse_channels(s: &str) -> Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+/// A number of seconds from the command line, at most a day.
+fn seconds(s: &str) -> Option<Duration> {
+    let d = Duration::try_from_secs_f32(s.parse().ok()?).ok()?;
+    (d <= Duration::from_secs(86_400)).then_some(d)
 }
 
 fn parse_args() -> Result<Args> {
@@ -152,7 +158,7 @@ fn parse_args() -> Result<Args> {
         test_drag: None,
         test_minimize: None,
         screenshot: None,
-        screenshot_after: 5.0,
+        screenshot_after: Duration::from_secs(5),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -207,12 +213,16 @@ fn parse_args() -> Result<Args> {
                 let v = val()?;
                 let parsed = v
                     .split_once(':')
-                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                    .and_then(|(a, b)| Some((seconds(a)?, seconds(b)?)));
                 a.test_minimize =
                     Some(parsed.with_context(|| format!("--test-minimize wants A:B, got {v}"))?);
             }
             "--screenshot" => a.screenshot = Some(PathBuf::from(val()?)),
-            "--screenshot-after" => a.screenshot_after = val()?.parse()?,
+            "--screenshot-after" => {
+                let v = val()?;
+                a.screenshot_after = seconds(&v)
+                    .with_context(|| format!("--screenshot-after wants seconds, got {v}"))?;
+            }
             "-h" | "--help" => {
                 print!("{HELP}");
                 std::process::exit(0);
@@ -322,7 +332,7 @@ fn main() -> Result<()> {
     };
     let screenshot = args.screenshot.clone().map(|path| app::Screenshot {
         path,
-        at: Instant::now() + Duration::from_secs_f32(args.screenshot_after),
+        at: Instant::now() + args.screenshot_after,
         requested: false,
     });
 
@@ -343,10 +353,10 @@ fn main() -> Result<()> {
                 let ctx = cc.egui_ctx.clone();
                 std::thread::spawn(move || {
                     let root = egui::ViewportId::ROOT;
-                    std::thread::sleep(Duration::from_secs_f32(after));
+                    std::thread::sleep(after);
                     eprintln!("test minimize: minimizing");
                     ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(true));
-                    std::thread::sleep(Duration::from_secs_f32(hold));
+                    std::thread::sleep(hold);
                     eprintln!("test minimize: bringing the window back");
                     ctx.send_viewport_cmd_to(root, egui::ViewportCommand::Minimized(false));
                 });
@@ -493,7 +503,17 @@ fn app_icon() -> egui::IconData {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_channels;
+    use super::{parse_channels, seconds};
+    use std::time::Duration;
+
+    #[test]
+    fn seconds_take_only_a_time_that_can_be_waited_for() {
+        assert_eq!(seconds("2.5"), Some(Duration::from_millis(2_500)));
+        assert_eq!(seconds("0"), Some(Duration::ZERO));
+        for bad in ["-1", "NaN", "inf", "1e30", "90000", "soon", ""] {
+            assert_eq!(seconds(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn channel_lists() {
