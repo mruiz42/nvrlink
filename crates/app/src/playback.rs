@@ -239,6 +239,8 @@ pub struct Playback {
     reel: Option<moments::Reel>,
     /// The Moments whose events are shown in the list (camera and start of one of them).
     opened: Vec<(ChannelKey, i64)>,
+    /// The events whose clip is on this computer (see `event_clips`), set by the app.
+    pub on_disk: std::collections::HashSet<crate::event_clips::EventId>,
 }
 
 /// One row of the event list and one mark on the timeline: on a camera that records only
@@ -624,6 +626,7 @@ impl Playback {
             clip_request: None,
             reel: None,
             opened: Vec::new(),
+            on_disk: Default::default(),
         };
         // Learn the device's clock first: it decides what "today" is.
         if let Some((_, opts)) = cams.first() {
@@ -1578,6 +1581,23 @@ impl Playback {
         }
     }
 
+    /// The event picked in the list, on the timeline or with ↑ / ↓; none after any other seek.
+    pub fn picked(&self) -> Option<crate::event_clips::EventId> {
+        let it = self.selected.as_ref()?;
+        Some((it.key.clone(), it.start, it.end))
+    }
+
+    /// A camera's recordings on the days the event list covers (start, end).
+    pub fn listed_recordings(&self, key: &str) -> Vec<(i64, i64)> {
+        // (This locks `shared` too.)
+        let days = self.list_days();
+        let s = self.shared.lock().unwrap();
+        let recs = days.iter().filter_map(|d| s.recordings.get(d)?.get(key));
+        recs.flatten()
+            .map(|r| (from_xml(&r.start), from_xml(&r.end)))
+            .collect()
+    }
+
     fn is_selected(&self, item: &Item) -> bool {
         self.selected
             .as_ref()
@@ -1792,6 +1812,10 @@ impl Playback {
                     FontId::proportional(11.5),
                     Color32::from_gray(150),
                 );
+                let here = self.on_disk.contains(&(it.key.clone(), it.start, it.end));
+                if here {
+                    crate::event_clips::mark(p, rect);
+                }
                 if several && resp.double_clicked() {
                     alone = Some(it.key.clone());
                 } else if resp.clicked() {
@@ -1812,6 +1836,11 @@ impl Playback {
                     }
                 });
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                let resp = if here {
+                    resp.on_hover_text("On this computer: plays at once")
+                } else {
+                    resp
+                };
                 if several {
                     resp.on_hover_text("Double-click to watch this camera alone");
                 }

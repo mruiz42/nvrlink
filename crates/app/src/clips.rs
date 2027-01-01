@@ -83,6 +83,11 @@ impl Clips {
         });
     }
 
+    /// Whether a clip is being saved, or waits for its turn.
+    pub fn busy(&self) -> bool {
+        self.jobs.iter().any(|j| j.result.lock().unwrap().is_none())
+    }
+
     /// The last N seconds, ending now.
     pub fn last(secs: i64) -> Span {
         Span::Last {

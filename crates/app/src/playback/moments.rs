@@ -255,7 +255,7 @@ impl Playback {
     }
 
     /// The cameras the event list and ↑ / ↓ go by: those on screen, or the Moment's.
-    pub(super) fn listed_rows(&self, rows: &[(ChannelKey, String)]) -> Vec<(ChannelKey, String)> {
+    pub fn listed_rows(&self, rows: &[(ChannelKey, String)]) -> Vec<(ChannelKey, String)> {
         self.reel.as_ref().map_or(rows, |r| &r.rows).to_vec()
     }
 

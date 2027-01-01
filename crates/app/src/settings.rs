@@ -24,6 +24,27 @@ pub struct Settings {
     pub labels: Labels,
     /// Per-camera override of the PTZ pad and the mic button.
     pub controls: Controls,
+    /// Event clips kept on this computer.
+    pub event_clips: EventClips,
+}
+
+/// Event clips kept on this computer's disk. Off until the user turns it on: it is footage
+/// that otherwise only someone who can sign in to the recorder sees.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EventClips {
+    pub on: bool,
+    /// Most they take on disk, in GB.
+    pub size_gb: u32,
+}
+
+impl Default for EventClips {
+    fn default() -> Self {
+        Self {
+            on: false,
+            size_gb: 5,
+        }
+    }
 }
 
 /// Whether a camera's PTZ pad or mic button is shown (the choice in Settings, per camera).

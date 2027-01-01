@@ -12,6 +12,7 @@ mod clock;
 mod creds;
 mod device_clock;
 mod discover;
+mod event_clips;
 mod evidence;
 mod evidence_ui;
 mod fake;

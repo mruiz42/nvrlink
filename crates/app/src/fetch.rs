@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use bc::bc_protocol::{BcCamera, StreamKind};
+use bc::bc_protocol::{BcCamera, StreamData, StreamKind};
 use bc::bcmedia::model::{BcMedia, VideoType};
 use video::{AudioCodec, Codec, Mp4Writer};
 
@@ -184,13 +184,13 @@ impl Cutter {
 
 /// Turns a download's packets into positioned items (as playback does: key frames carry
 /// Unix seconds, every frame camera microseconds).
-struct Positions {
+pub struct Positions {
     times: FrameClock,
     last: Option<i64>,
 }
 
 impl Positions {
-    fn new(times: FrameClock) -> Self {
+    pub fn new(times: FrameClock) -> Self {
         Self { times, last: None }
     }
 
@@ -486,6 +486,50 @@ fn place(tmp: &Path, path: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Ask the recorder for `from..=to` (device seconds, within one recording and one day). The
+/// caller holds the session's turns (`LoginGuard::replay_turn` and `download_turn`).
+pub async fn start(cam: &BcCamera, stream: StreamKind, from: i64, to: i64) -> Result<StreamData> {
+    let begin = cam.download_range(stream, to_xml(from), to_xml(to), 0);
+    let Ok(begun) = tokio::time::timeout(REQUEST, begin).await else {
+        // It may still start, with nobody to read it.
+        cam.stop_download().await;
+        bail!("starting the download timed out");
+    };
+    let (_, data) = begun.context("starting the download")?;
+    Ok(data)
+}
+
+/// The next packet of a download that can be used; `None` once everything has come.
+/// `got_any`: something has come already. Nothing is lost when this is dropped half way.
+pub async fn next(
+    data: &mut StreamData,
+    positions: &mut Positions,
+    got_any: &mut bool,
+) -> Option<Item> {
+    loop {
+        let wait = if *got_any { QUIET } else { REQUEST };
+        let media = match tokio::time::timeout(wait, data.get_data()).await {
+            Err(_) | Ok(Err(_)) => return None,
+            Ok(Ok(Err(e))) => {
+                log::debug!("clip download: bad packet: {e}");
+                continue;
+            }
+            Ok(Ok(Ok(m))) => m,
+        };
+        *got_any = true;
+        if let Some(item) = positions.item(media) {
+            return Some(item);
+        }
+    }
+}
+
+/// End a download before everything has come: the recorder would go on sending it, and it
+/// does only one at a time.
+pub async fn stop_early(cam: &BcCamera, mut data: StreamData) {
+    let _ = data.shutdown().await;
+    cam.stop_download().await;
+}
+
 /// Download `from..=to` (display seconds) into `out`. `Ok(false)`: it stopped early
 /// because the camera changed codec; a cancel returns `Ok(true)` (the caller checks it).
 async fn download_into(
@@ -524,38 +568,22 @@ async fn download_into(
             return Ok(true);
         }
         cutter.resume_after();
+        let _download = guard.download_turn().await;
         let mut data = {
             let _turn = guard.replay_turn().await;
             // Ask a second past the end: the recorder cuts at whole seconds.
-            let (_, data) = tokio::time::timeout(
-                REQUEST,
-                cam.download_range(stream, to_xml(s), to_xml((e + 1).min(to + 1)), 0),
-            )
-            .await
-            .context("starting the download timed out")?
-            .context("starting the download")?;
-            data
+            start(cam, stream, s, (e + 1).min(to + 1)).await?
         };
         let mut positions =
             Positions::new(FrameClock::new(offset, recording_around(&recs, (s, e)), s));
         let mut got_any = false;
         loop {
             if progress.cancelled() {
-                let _ = data.shutdown().await;
+                stop_early(cam, data).await;
                 return Ok(true);
             }
-            let wait = if got_any { QUIET } else { REQUEST };
-            let media = match tokio::time::timeout(wait, data.get_data()).await {
-                Err(_) | Ok(Err(_)) => break,
-                Ok(Ok(Err(e))) => {
-                    log::debug!("clip download: bad packet: {e}");
-                    continue;
-                }
-                Ok(Ok(Ok(m))) => m,
-            };
-            got_any = true;
-            let Some(item) = positions.item(media) else {
-                continue;
+            let Some(item) = next(&mut data, &mut positions, &mut got_any).await else {
+                break;
             };
             match cutter.push(item) {
                 Step::Wait => {}
@@ -565,10 +593,15 @@ async fn download_into(
                         if let Item::Video { pos, .. } = &i {
                             progress.set((*pos as f64 / 1000.0 - from as f64) / total);
                         }
-                        if !out.write(i)? {
-                            log::info!("clip ends early: the camera changed codec");
-                            let _ = data.shutdown().await;
-                            return Ok(false);
+                        match out.write(i) {
+                            Ok(true) => {}
+                            ended => {
+                                stop_early(cam, data).await;
+                                if ended.is_ok() {
+                                    log::info!("clip ends early: the camera changed codec");
+                                }
+                                return ended;
+                            }
                         }
                     }
                 }
@@ -581,7 +614,7 @@ async fn download_into(
 
 /// The whole recording that piece `s..=e` (see [`pieces`]) was cut from: the device may send
 /// from its start.
-fn recording_around(recs: &[(i64, i64)], (s, e): (i64, i64)) -> (i64, i64) {
+pub fn recording_around(recs: &[(i64, i64)], (s, e): (i64, i64)) -> (i64, i64) {
     recs.iter()
         .filter(|(a, b)| (*a..=*b).contains(&s))
         .fold((s, e), |(s, e), &(a, b)| (s.min(a), e.max(b)))

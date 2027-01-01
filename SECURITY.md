@@ -53,6 +53,12 @@ internet request is the AI model download, when you click Download.
 
 - **Settings:** each device's address, user name and channel list, plus layouts and
   settings, in your OS's app-data folder.
+- **Event clips:** only after you turn on **⚙ Settings → Video → Keep event clips on this
+  computer**. The events you look at in playback are then kept as files with picture and
+  sound, **not encrypted**, in `~/Library/Caches/nvrlink/event-clips` (macOS),
+  `%LOCALAPPDATA%\nvrlink\cache\event-clips` (Windows) or `~/.cache/nvrlink/event-clips`
+  (Linux). On macOS and Linux the folder is closed to other users. **Clear…** there deletes
+  them, and so does removing the device. Turning it off keeps what is there.
 - **AI labels:** frames go only to the detector on your computer, never over the network.
 - **Model download:** **Download** in **⚙ Settings → AI labels** fetches the model over
   HTTPS from this project's `models-v1` GitHub release, sending only `nvrlink/<version>` as

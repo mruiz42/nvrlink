@@ -189,6 +189,8 @@ enum Ask {
     SetClock(crate::device_clock::Jump),
     /// Delete this user of the device.
     DeleteUser(String),
+    /// Delete the event clips on this computer (no device).
+    ClearEventClips,
 }
 
 /// What is asked for from the sidebar or Settings and done only once the user confirms: one
@@ -231,6 +233,12 @@ impl Confirm {
                 "It shows and records nothing until it is back, for everyone who uses it. \
                  That can take a few minutes.",
                 "Restart",
+            ),
+            Ask::ClearEventClips => (
+                "Delete the event clips on this computer?".into(),
+                "The footage stays on the recorder. While this is on, the events you look at are \
+                 downloaded again.",
+                "Delete",
             ),
             Ask::DeleteUser(name) => (
                 format!("Delete the user {name} from {}?", self.title),
@@ -460,6 +468,12 @@ pub struct App {
     snapshot: Option<SnapshotNotice>,
     /// Clips being saved (downloads from the recorder), shown in the toolbar.
     clips: crate::clips::Clips,
+    /// Event clips kept on this computer.
+    event_clips: crate::event_clips::EventClips,
+    /// The picked event of a test clip that plays from disk, and the playback run it is for.
+    sample_pick: Option<(u64, ChannelKey, crate::event_clips::Pick)>,
+    /// The playback run `sample_pick` was last looked for.
+    sample_seen: Option<u64>,
     /// Pan/tilt of the live camera shown alone (if it has it).
     ptz: Option<crate::ptz::Ptz>,
     ptz_speed: f32,
@@ -806,6 +820,13 @@ fn control_shown(mode: ControlMode, detected: bool) -> bool {
 impl App {
     pub fn new(init: Init) -> Self {
         let next_id = init.channels.len() as u64;
+        // (A screenshot shows nothing of whoever uses the app, and changes nothing.)
+        let sample = !init.channels.is_empty();
+        let event_clips = crate::event_clips::EventClips::new(
+            init.rt.handle(),
+            init.repaint.clone(),
+            crate::event_clips::folder(sample).filter(|_| init.screenshot.is_none()),
+        );
         let streams = crate::streams::Streams::default();
         let labeler = Labeler::new(
             init.rt.handle().clone(),
@@ -853,6 +874,9 @@ impl App {
             focus_frame: None,
             snapshot: None,
             clips: Default::default(),
+            event_clips,
+            sample_pick: None,
+            sample_seen: None,
             ptz: None,
             lens: None,
             siren: None,
@@ -948,6 +972,16 @@ impl App {
         if let Some(mode) = app.fake {
             app.install_fake_devices(mode);
             app.install_fake_labels();
+        }
+        // Test clips start afresh. Else: what a device left behind that was removed while its
+        // clips couldn't be deleted.
+        let s = &app.settings.event_clips;
+        app.event_clips.configure(s.on, s.size_gb);
+        if sample {
+            app.event_clips.clear();
+        } else {
+            let known = app.known.iter().map(|k| device_prefix(&k.host, k.port));
+            app.event_clips.only_devices(known.collect());
         }
         app.start_model_check();
         if crate::discover::fake_enabled() && app.login.is_none() {
@@ -1105,6 +1139,7 @@ impl App {
         if forget_device {
             login::forget_device(&mut self.known, &mut self.remembered, is, &mut forget);
             self.arrangement.remove_device(prefix);
+            self.event_clips.forget_device(prefix);
             self.offline.remove(prefix);
         }
         self.reset_playback();
@@ -1645,6 +1680,7 @@ impl App {
                 None => self.models_view(),
             },
             detected: &self.detected,
+            event_clips: self.event_clips.usage(),
             watched: self
                 .watch_plan()
                 .into_iter()
@@ -1725,6 +1761,9 @@ impl App {
             Some(settings_ui::Action::SetClock(prefix, None)) => self.set_clock(&prefix, false),
             Some(settings_ui::Action::SetClock(prefix, Some(jump))) => {
                 self.ask_confirm(prefix, Ask::SetClock(jump));
+            }
+            Some(settings_ui::Action::ClearEventClips) => {
+                self.ask_confirm(String::new(), Ask::ClearEventClips);
             }
             Some(settings_ui::Action::ClearPins) => self.arrangement.pins.clear(),
             Some(settings_ui::Action::Pin(k, Some(p))) => {
@@ -2285,6 +2324,9 @@ impl App {
             },
             _ => "",
         };
+        if let Some(generation) = self.sample_pick_of(ch).map(|p| p.0) {
+            return (ch.id, format!("{}@{generation}", ch.key));
+        }
         match (&self.playback, self.playback_on, &ch.source) {
             (Some(pb), true, Source::Live(_)) => (
                 ch.id + playback::ID_BASE,
@@ -2292,6 +2334,33 @@ impl App {
             ),
             _ => (ch.id, format!("{}{tag}", ch.key)),
         }
+    }
+
+    /// The picked event to play from disk on a test clip's tile.
+    fn sample_pick_of(&self, ch: &Channel) -> Option<&(u64, ChannelKey, crate::event_clips::Pick)> {
+        let now = self.playback.as_ref().filter(|_| self.playback_on)?;
+        let p = self.sample_pick.as_ref()?;
+        (p.0 == now.generation && p.1 == ch.key).then_some(p)
+    }
+
+    /// Test clips: look once for each playback run whether the picked event is on disk. (Their
+    /// tiles have no run of their own otherwise.)
+    fn sync_sample_pick(&mut self) {
+        let Some(pb) = self.playback.as_ref().filter(|_| self.playback_on) else {
+            (self.sample_pick, self.sample_seen) = (None, None);
+            return;
+        };
+        if self.sample_seen.replace(pb.generation) == Some(pb.generation) {
+            return;
+        }
+        let id = pb.picked().filter(|id| {
+            self.channel(&id.0)
+                .is_some_and(|c| matches!(c.source, Source::File { .. }))
+        });
+        self.sample_pick = id.and_then(|id| {
+            let pick = self.event_clips.pick(&id, StreamKind::Main, pb.speed)?;
+            Some((pb.generation, id.0, pick))
+        });
     }
 
     /// The running pipeline of the camera to be heard: the selected one, while sound is
@@ -2371,6 +2440,7 @@ impl App {
             }
             return;
         };
+        self.event_clips.step_aside();
         self.clips
             .start(self.rt.handle(), self.repaint.clone(), opts, name, span);
     }
@@ -2463,6 +2533,91 @@ impl App {
         }
     }
 
+    /// Keep the clips of the events listed in playback on this computer, when that is on and
+    /// the recorder has nothing else to do. Runs in every pass, drawn or not.
+    fn sync_event_clips(&mut self) {
+        for d in &self.devices {
+            // Its recordings since then can have times that older footage has too.
+            if d.guard.take_clock_set() {
+                self.event_clips.forget_device(&d.prefix);
+            }
+        }
+        // Removed, here or in the sign-in form, or pushed off the end of the list.
+        let listed = self.known.iter().map(|k| device_prefix(&k.host, k.port));
+        self.event_clips.follow_devices(listed.collect());
+        let s = &self.settings.event_clips;
+        self.event_clips.configure(s.on, s.size_gb);
+        if self.event_clips.plan_due() && self.playback_on {
+            let wants = self.wanted_clips();
+            let here = self.event_clips.plan(wants);
+            if let Some(pb) = &mut self.playback {
+                pb.on_disk = here;
+            }
+        }
+        if !s.on
+            && let Some(pb) = &mut self.playback
+        {
+            pb.on_disk.clear();
+        }
+        let pb = self.playback.as_ref().filter(|_| self.playback_on);
+        let mut busy = crate::event_clips::Busy {
+            away: pb.is_none_or(|pb| !pb.ready() || pb.busy()),
+            starting: pb.is_some_and(Playback::is_seeking),
+            saving: self.clips.busy(),
+            playing: 0,
+            fast: pb.is_some_and(|pb| pb.speed > 1),
+        };
+        for (_, r) in self.running.iter().filter(|(k, _)| k.contains('@')) {
+            let st = r.tile.status();
+            match st.state.as_str() {
+                _ if st.error.is_some() => busy.starting = true,
+                "playing" if st.from_disk => {}
+                "playing" => busy.playing += 1,
+                "no footage at this time" | "no more recordings" | "no camera on this channel" => {}
+                _ => busy.starting = true,
+            }
+        }
+        self.event_clips.allow(busy);
+    }
+
+    /// The events listed now whose clips to keep, those nearest the playhead first.
+    fn wanted_clips(&self) -> Vec<crate::event_clips::Want> {
+        use crate::event_clips::{Source as From, Want};
+        let Some(pb) = &self.playback else {
+            return Vec::new();
+        };
+        // (A Moment's cameras too, when one of them is shown alone.)
+        let rows = pb.listed_rows(&self.visible_rows());
+        let (now, pos) = (crate::clock::now_display(), pb.position());
+        let mut items = pb.items(&rows);
+        items.sort_by_key(|i| (i.start - pos).abs());
+        let recordings: HashMap<&str, Vec<(i64, i64)>> = rows
+            .iter()
+            .map(|(k, _)| (k.as_str(), pb.listed_recordings(k)))
+            .collect();
+        let want = |i: playback::Item| {
+            let source = match &self.channel(&i.key)?.source {
+                Source::File { es, index, codec } => From::Sample {
+                    es: es.clone(),
+                    index: index.clone(),
+                    codec: *codec,
+                },
+                Source::Live(o) | Source::Replay(ReplayOpts { live: o, .. }) => {
+                    From::Recorder(o.clone())
+                }
+            };
+            // As the camera plays when it is shown alone.
+            let stream = self.stream_override.unwrap_or_else(|| {
+                let pin = self.arrangement.pins.get(&i.key).copied();
+                pick_stream(self.settings.video.resolution, pin, true)
+            });
+            let recordings = recordings.get(i.key.as_str())?;
+            let id = (i.key, i.start, i.end);
+            Want::new(id, recordings, source, stream, now)
+        };
+        items.into_iter().filter_map(want).collect()
+    }
+
     fn status_of(&self, ch: &Channel) -> Option<TileStatus> {
         self.status(&self.run_ref(ch).1)
     }
@@ -2471,6 +2626,7 @@ impl App {
     /// period (playback pipelines stop at once: a new one replaces them on every seek).
     fn sync_pipelines(&mut self, visible: &HashSet<ChannelKey>) {
         let now = Instant::now();
+        self.sync_sample_pick();
         let paused = self.playback_on && self.playback.as_ref().is_some_and(|p| p.paused);
         // Pipeline key → (texture id, name, source) for what should be running.
         let mut wanted: HashMap<String, (u64, String, Source)> = HashMap::new();
@@ -2497,6 +2653,22 @@ impl App {
                         from: pb.position(),
                         speed: pb.speed,
                         clock: pb.clock.clone(),
+                        disk: pb
+                            .picked()
+                            .filter(|id| id.0 == ch.key)
+                            .and_then(|id| self.event_clips.pick(&id, stream, pb.speed)),
+                    })
+                }
+                (Source::File { .. }, Some(pb), true) if self.sample_pick_of(ch).is_some() => {
+                    if paused {
+                        continue;
+                    }
+                    Source::Replay(ReplayOpts {
+                        live: pipeline::no_recorder(),
+                        from: pb.position(),
+                        speed: pb.speed,
+                        clock: pb.clock.clone(),
+                        disk: self.sample_pick_of(ch).map(|p| p.2.clone()),
                     })
                 }
                 (Source::Live(o), _, _) => Source::Live(LiveOpts {
@@ -2512,6 +2684,7 @@ impl App {
                 r.hidden_since = None;
             } else {
                 log::debug!("starting pipeline {key}");
+                self.event_clips.step_aside();
                 let tile = Tile::new(*id, name.clone());
                 pipeline::spawn(
                     tile.clone(),
@@ -3569,6 +3742,10 @@ impl App {
             let Some(c) = self.confirm.take() else { return };
             if let Ask::SetClock(_) = c.what {
                 self.set_clock(&c.prefix, true);
+                return;
+            }
+            if c.what == Ask::ClearEventClips {
+                self.event_clips.clear();
                 return;
             }
             if c.what == Ask::Restart {
@@ -5156,6 +5333,7 @@ impl eframe::App for App {
     /// covered alerts went unnoticed and a device that finished signing in got no cameras
     /// until the window came back. A pass without a `ui` now does that upkeep here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_event_clips();
         let reported = ctx.input(|i| i.viewport().visible()) == Some(false);
         let work = self.unseen.logic(reported);
         // (One redraw that came late is not worth a line.)

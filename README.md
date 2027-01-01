@@ -100,6 +100,9 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
   Without marks, a minute around the playhead is saved. Clips are up to an hour, download
   in HD faster than real time, and go to `Movies/nvrlink` on macOS (`Videos/nvrlink`
   elsewhere).
+- **⚙ Settings → Video → Keep event clips on this computer** downloads the events of the day
+  you look at in the background, so that picking one plays it at once. Those on your computer
+  have a small disk in the list. Above 1×, SD still comes from the recorder.
 - **● Live** goes back to live view.
 
 </details>
@@ -186,6 +189,9 @@ Each download has a `.sha256` checksum and signed build provenance:
 nvrlink talks only to your own devices, encrypted, with no cloud, account or telemetry. A
 remembered password stays in your system's keychain. The only internet request is the AI
 model download, when you click Download.
+
+Footage stays on the recorder unless you save a clip or turn on **Keep event clips on this
+computer**. Those clips are not encrypted.
 
 How it handles passwords, encryption and logs, and how to report a security problem:
 [SECURITY.md](SECURITY.md).
