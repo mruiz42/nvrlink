@@ -255,7 +255,8 @@ const BG_MIN_DELTA: f32 = 10.0;
 /// auto-exposure) is removed first, as the median deviation of all cells.
 #[derive(Debug, Clone, Default)]
 pub struct Background {
-    size: (usize, usize),
+    /// Size of the pictures it was learnt from.
+    size: (u32, u32),
     mean: Vec<f32>,
     var: Vec<f32>,
 }
@@ -270,7 +271,8 @@ impl Background {
     /// initialise the model and return 0.
     pub fn update(&mut self, luma: &Luma) -> f32 {
         let grid = Grid::of(luma, BG_COLS, BG_ROWS);
-        let size = (grid.cols, grid.rows);
+        // The picture's size, not the grid's: that is the same for nearly all of them.
+        let size = (luma.width(), luma.height());
         if size != self.size {
             self.size = size;
             self.mean = grid.cells;
@@ -597,5 +599,18 @@ mod tests {
         assert_eq!(g.feed(0.0, 2_799), None);
         assert_eq!(g.feed(0.0, 3_800), Some(false));
         assert_eq!(g.feed(0.0, 4_000), None);
+    }
+
+    #[test]
+    fn a_picture_of_another_size_starts_the_model_over() {
+        // The same camera on its other stream: another size, and framed differently.
+        let sub = plane(160, 90, 60, |x, _| (x < 80).then_some(200));
+        let main = plane(320, 180, 60, |x, _| (x < 100).then_some(200));
+        let mut b = Background::new();
+        for _ in 0..10 {
+            b.update(&luma(160, 90, &sub));
+        }
+        assert_eq!(b.update(&luma(320, 180, &main)), 0.0, "not movement");
+        assert_eq!(b.update(&luma(320, 180, &main)), 0.0, "the new normal");
     }
 }

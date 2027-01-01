@@ -123,6 +123,8 @@ struct Job {
     frames: Vec<Shot>,
     cfg: CheckConfig,
     cancel: Arc<AtomicBool>,
+    /// When the capture began (the frames' `t_ms` count from it).
+    began: Instant,
     deadline: Instant,
     /// For the log: where the frames came from.
     via: &'static str,
@@ -213,6 +215,8 @@ enum Msg {
         event: u64,
         result: Result<(CheckReport, Option<Picture>), String>,
         ms: u32,
+        /// When the capture began (the frames' `t_ms` count from it).
+        began: Instant,
         via: &'static str,
         test: bool,
     },
@@ -226,6 +230,20 @@ fn kind_of(l: detect::Label) -> Kind {
         detect::Label::Vehicle => Kind::Vehicle,
         detect::Label::Animal => Kind::Animal,
     }
+}
+
+/// How long a check took, and when its capture began.
+#[derive(Clone, Copy)]
+struct Timing {
+    ms: u32,
+    began: Instant,
+}
+
+/// The time the report's picture was taken, in the seconds `now` counts: the capture began
+/// `since_began_ms` ago, and the answer comes seconds later.
+fn taken(report: &CheckReport, since_began_ms: i64, now: i64) -> i64 {
+    let t_ms = report.frames.get(report.best_frame).map_or(0, |f| f.t_ms);
+    now - (since_began_ms - t_ms) / 1000
 }
 
 /// A camera frame as the detector's input (NV12, tightly packed as the decoder makes it).
@@ -344,6 +362,7 @@ fn worker_main(
                 event: job.event,
                 result,
                 ms,
+                began: job.began,
                 via: job.via,
                 test: job.test,
             });
@@ -412,8 +431,23 @@ fn assemble(began: Instant, ring: Vec<(Instant, Arc<Frame>)>, live: Vec<Shot>) -
         })
         .collect();
     shots.extend(live);
+    one_shape(&mut shots);
     cap_job(&mut shots);
     shots
+}
+
+/// Keeps the pictures shaped like the newest one. A camera's streams can show different parts
+/// of the scene (4:3 and 16:9), so when a tile changes its stream during a check, everything
+/// standing still would seem to have moved. When fewer than two are left, all stay.
+fn one_shape(shots: &mut Vec<Shot>) {
+    let shape = |s: &Shot| s.frame.width as f32 / s.frame.height.max(1) as f32;
+    let Some(want) = shots.last().map(shape) else {
+        return;
+    };
+    let fits = |s: &Shot| (shape(s) / want - 1.0).abs() < 0.02;
+    if shots.iter().filter(|s| fits(s)).count() >= 2 {
+        shots.retain(fits);
+    }
 }
 
 /// Drops the oldest pre-event frames (never live ones, never below [`MIN_JOB_FRAMES`]
@@ -546,6 +580,7 @@ fn submit(shared: &Shared, tx: &Sender<Msg>, epoch: u64, job: Job) {
             event: job.event,
             result: Err("busy".into()),
             ms: 0,
+            began: Instant::now(),
             via: job.via,
             test: job.test,
         });
@@ -802,6 +837,7 @@ impl Labeler {
                     event,
                     result,
                     ms,
+                    began,
                     via,
                     test: true,
                     ..
@@ -810,13 +846,14 @@ impl Labeler {
                         continue; // cancelled or replaced meanwhile
                     }
                     self.tests.remove(&key);
-                    self.finish_test(key, result, ms, via);
+                    self.finish_test(key, result, Timing { ms, began }, via);
                 }
                 Msg::Done {
                     key,
                     event,
                     result,
                     ms,
+                    began,
                     via,
                     ..
                 } => {
@@ -827,7 +864,8 @@ impl Labeler {
                     let verdict = self.judged(&key, event, &result, ms, via);
                     self.log_check(&key, Some(event), &result, ms, via);
                     if let Ok((report, picture)) = result {
-                        self.push_evidence(&key, Some(event), report, picture, ms, via);
+                        let timing = Timing { ms, began };
+                        self.push_evidence(&key, Some(event), report, picture, timing, via);
                     }
                     out.extend(self.merger.on_verdict(&key, event, verdict));
                 }
@@ -846,7 +884,7 @@ impl Labeler {
         event: Option<u64>,
         report: CheckReport,
         picture: Option<Picture>,
-        ms: u32,
+        timing: Timing,
         via: &'static str,
     ) {
         self.evidence.push(Arc::new(Evidence {
@@ -854,9 +892,13 @@ impl Labeler {
             event,
             test: event.is_none(),
             at: Instant::now(),
-            wall: crate::clock::now_display(),
+            wall: taken(
+                &report,
+                timing.began.elapsed().as_millis() as i64,
+                crate::clock::now_display(),
+            ),
             via,
-            total_ms: ms,
+            total_ms: timing.ms,
             report,
             picture: picture.map(Arc::new),
         }));
@@ -867,14 +909,14 @@ impl Labeler {
         &mut self,
         key: ChannelKey,
         result: Result<(CheckReport, Option<Picture>), String>,
-        ms: u32,
+        timing: Timing,
         via: &'static str,
     ) {
-        self.log_check(&key, None, &result, ms, via);
+        self.log_check(&key, None, &result, timing.ms, via);
         match result {
             Ok((report, picture)) => {
                 self.test_states.remove(&key);
-                self.push_evidence(&key, None, report, picture, ms, via);
+                self.push_evidence(&key, None, report, picture, timing, via);
             }
             Err(why) => {
                 self.test_states.insert(key, TestState::Failed(why));
@@ -1097,6 +1139,7 @@ impl Labeler {
                             event,
                             result: Err("busy".into()),
                             ms: 0,
+                            began: Instant::now(),
                             via,
                             test,
                         });
@@ -1112,6 +1155,7 @@ impl Labeler {
                         event,
                         result: Err("busy".into()),
                         ms: 0,
+                        began: Instant::now(),
                         via,
                         test,
                     });
@@ -1124,6 +1168,7 @@ impl Labeler {
                 let quiet: Repaint = Arc::new(|| {});
                 pipeline::spawn(tile.clone(), Source::Live(opts), HwMode::Off, quiet, &rt);
             }
+            let began = Instant::now();
             let frames = match capture(&tile, &cancel).await {
                 Ok(f) => f,
                 Err(Fail::Cancelled) => return,
@@ -1134,6 +1179,7 @@ impl Labeler {
                         event,
                         result: Err(why.into()),
                         ms: 0,
+                        began: Instant::now(),
                         via,
                         test,
                     });
@@ -1146,6 +1192,7 @@ impl Labeler {
                 frames,
                 cfg,
                 cancel,
+                began,
                 deadline: Instant::now() + JOB_DEADLINE,
                 via,
                 test,
@@ -1263,6 +1310,7 @@ mod tests {
             // box never moves, which the tracker (rightly) treats as still.
             cfg: CheckConfig::v060(Preset::Normal),
             cancel: Arc::new(AtomicBool::new(cancel)),
+            began: Instant::now(),
             deadline: Instant::now() + JOB_DEADLINE,
             via: "test",
             test: false,
@@ -1625,6 +1673,7 @@ mod tests {
             event: 3,
             result: Ok((CheckReport::default(), None)),
             ms: 5,
+            began: Instant::now(),
             via: "test",
             test: true,
         })
@@ -1915,5 +1964,61 @@ mod tests {
         assert!(Slot::take(&counter).is_none());
         drop(a);
         assert!(Slot::take(&counter).is_some());
+    }
+
+    #[test]
+    fn a_check_keeps_to_pictures_of_one_shape() {
+        let sized = |t_ms, width, height| Shot {
+            t_ms,
+            frame: Arc::new(Frame {
+                width,
+                height,
+                y: Vec::new(),
+                uv: Vec::new(),
+                color: video::ColorSpace::Bt709,
+                full_range: false,
+                pts_us: None,
+                hw: false,
+            }),
+        };
+        let times = |shots: &[Shot]| shots.iter().map(|s| s.t_ms).collect::<Vec<_>>();
+        // The tile went from a 4:3 stream to a 16:9 one.
+        let mut s = vec![
+            sized(-500, 640, 480),
+            sized(0, 640, 360),
+            sized(500, 1920, 1080),
+        ];
+        one_shape(&mut s);
+        assert_eq!(
+            times(&s),
+            [0, 500],
+            "the same picture in another size is fine"
+        );
+        // Too little would be left: better all than none.
+        let mut s = vec![sized(-500, 640, 480), sized(0, 640, 360)];
+        one_shape(&mut s);
+        assert_eq!(times(&s), [-500, 0]);
+    }
+
+    #[test]
+    fn a_picture_is_dated_when_it_was_taken() {
+        let info = |t_ms| detect::FrameInfo {
+            t_ms,
+            width: 4,
+            height: 4,
+            ms: 1,
+            crops: 0,
+        };
+        let report = |best_frame| CheckReport {
+            found: vec![],
+            boxes: vec![],
+            frames: vec![info(-1000), info(0), info(2000)],
+            best_frame,
+            stopped_early: false,
+        };
+        // Judged 3 s after the capture began.
+        assert_eq!(taken(&report(2), 3000, 100), 99);
+        assert_eq!(taken(&report(1), 3000, 100), 97);
+        assert_eq!(taken(&report(0), 3000, 100), 96);
     }
 }
