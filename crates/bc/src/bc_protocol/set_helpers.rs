@@ -1,7 +1,7 @@
 //! Shared "wait for SET reply with the don't-bother-replying quirk"
 //! helper. Several SET-style commands across the protocol surface
 //! ([`set_floodlight_manual`], [`set_ledstate`], [`set_pirstate`],
-//! [`set_services`], [`set_users`]) share an identical wait shape:
+//! [`set_services`]) share an identical wait shape:
 //! send the request, wait up to 500 ms for a reply, treat
 //! response_code 200 as success, treat any non-200 as
 //! [`CameraServiceUnavailable`], and treat the absence of a reply
@@ -12,7 +12,6 @@
 //! [`set_ledstate`]: super::BcCamera::set_ledstate
 //! [`set_pirstate`]: super::BcCamera::set_pirstate
 //! [`set_services`]: super::BcCamera::set_services
-//! [`set_users`]: super::BcCamera::set_users
 //! [`CameraServiceUnavailable`]: crate::Error::CameraServiceUnavailable
 
 use std::time::Duration;

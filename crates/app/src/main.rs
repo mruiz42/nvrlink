@@ -40,6 +40,8 @@ mod stream_settings;
 mod streams;
 mod talk;
 mod tune_ui;
+mod users;
+mod users_ui;
 mod watch;
 mod zoom;
 

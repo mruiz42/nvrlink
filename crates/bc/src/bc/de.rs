@@ -85,10 +85,18 @@ fn bc_legacy_login_msg(buf: &'_ [u8]) -> IResult<&'_ [u8], LegacyMsg> {
 
 /// Say that a message's XML could not be parsed, without saying what was in it: messages
 /// can hold user names, passwords and tokens, and users attach their logs to bug reports
-/// (nvrlink patch). The contents are there at trace level only.
+/// (nvrlink patch). The contents are there at trace level only, and never those with
+/// everyone's password in plain text.
 fn log_unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Display) {
 	error!("{}", unparsed(part, msg_id, contents, why));
-	trace!("It was: {:?}", String::from_utf8_lossy(contents));
+	if !has_passwords(msg_id) {
+		trace!("It was: {:?}", String::from_utf8_lossy(contents));
+	}
+}
+
+/// The list of users: devices send their passwords along.
+fn has_passwords(msg_id: u32) -> bool {
+	matches!(msg_id, MSG_ID_GET_ABILITY_SUPPORT | MSG_ID_UPDATE_USER_LIST)
 }
 
 fn unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Display) -> String {
@@ -254,7 +262,7 @@ fn bc_modern_msg<'a>(
 			// Same credential-leak concern as the Extension dump
 			// above: login replies + every authenticated control
 			// message flow through here. Demoted to `log::trace!`.
-			if context.debug {
+			if context.debug && !has_passwords(header.msg_id) {
 				log::trace!(
 					"Payload Txt: {:?}",
 					String::from_utf8(processed_payload_buf.to_vec())

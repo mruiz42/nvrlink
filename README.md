@@ -56,7 +56,8 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
 - To add another NVR or camera, click **+ Add device** in the sidebar.
 - **⚙ Settings → Devices** shows the disks or card in each device, and how full they are,
   and its clock, which **Set to this computer's time** sets. **Restart…** there restarts the
-  device, after asking.
+  device, after asking. **Users…** lists who can sign in to it; an administrator can add and
+  delete users there, and change their passwords.
 
 </details>
 

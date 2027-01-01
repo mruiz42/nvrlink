@@ -180,18 +180,20 @@ enum SideAction {
 }
 
 /// What [`Confirm`] asks about.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Ask {
     SignOut,
     Remove,
     Restart,
     /// Set its clock, which jumps.
     SetClock(crate::device_clock::Jump),
+    /// Delete this user of the device.
+    DeleteUser(String),
 }
 
-/// Sign out, Remove device, Restart or a jump of the clock, asked for from the sidebar or
-/// Settings and done only once the user confirms (one mis-click would otherwise delete a
-/// saved password and the device's place in the layouts, or stop or mix up its recording).
+/// What is asked for from the sidebar or Settings and done only once the user confirms: one
+/// mis-click would otherwise delete a saved password and the device's place in the layouts,
+/// stop or mix up its recording, or lock someone out.
 struct Confirm {
     /// The device's key prefix.
     prefix: String,
@@ -203,9 +205,9 @@ struct Confirm {
 impl Confirm {
     /// The question, what it does, and the button that does it.
     fn text(&self) -> (String, String, &'static str) {
-        let (question, detail, verb) = match self.what {
+        let (question, detail, verb) = match &self.what {
             Ask::SetClock(jump) => {
-                let detail = crate::device_clock::jump_text(jump, crate::clock::computer_offset());
+                let detail = crate::device_clock::jump_text(*jump, crate::clock::computer_offset());
                 return (
                     format!("Set the clock of {}?", self.title),
                     detail,
@@ -229,6 +231,11 @@ impl Confirm {
                 "It shows and records nothing until it is back, for everyone who uses it. \
                  That can take a few minutes.",
                 "Restart",
+            ),
+            Ask::DeleteUser(name) => (
+                format!("Delete the user {name} from {}?", self.title),
+                "Whoever signs in with this name can't use the device any more, in any app.",
+                "Delete",
             ),
         };
         (question, detail.to_owned(), verb)
@@ -492,6 +499,8 @@ pub struct App {
     restarts: crate::restart::Restarts,
     /// The devices' clocks, while Settings → Devices is open.
     clocks: crate::device_clock::Clocks,
+    /// The devices' users, where Settings → Devices shows them.
+    users: crate::users::Users,
     stream_override: Option<StreamKind>,
     hw: HwMode,
     repaint: Repaint,
@@ -854,6 +863,7 @@ impl App {
             storage: Default::default(),
             restarts: Default::default(),
             clocks: Default::default(),
+            users: Default::default(),
             stream_override: init.stream_override,
             hw: init.hw,
             repaint: init.repaint,
@@ -1489,6 +1499,33 @@ impl App {
         self.reset_playback();
     }
 
+    /// Show the users of a device only while its page is open (`shown`) and it is signed in.
+    fn sync_users(&mut self, ctx: &egui::Context, shown: bool) {
+        if !shown {
+            self.users.leave(ctx);
+        }
+        if self.users.is_empty() {
+            return;
+        }
+        let listed = self.sidebar_devices();
+        self.users.retain(ctx, |p| {
+            let mut all = listed.iter();
+            all.any(|d| d.prefix == p && matches!(d.state, DeviceState::Connected))
+        });
+    }
+
+    /// Ask a signed-in device for its users.
+    fn open_users(&mut self, prefix: &str) {
+        let source = if self.fake.is_some() {
+            Some(crate::users::sample())
+        } else {
+            self.device_opts(prefix).map(crate::users::Source::Device)
+        };
+        let Some(source) = source else { return };
+        let rt = self.rt.handle();
+        self.users.open(rt, &self.repaint, prefix, source);
+    }
+
     /// Restart a signed-in device: the user has said yes.
     fn restart_device(&mut self, prefix: &str) {
         let target = if self.fake.is_some() {
@@ -1516,6 +1553,8 @@ impl App {
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let listed = self.sidebar_devices();
         self.sync_device_pages(&listed);
+        let shown = self.settings_section == settings_ui::Section::Account;
+        self.sync_users(ui.ctx(), shown);
         let devices: Vec<settings_ui::DeviceRow> = listed
             .iter()
             .map(|d| settings_ui::DeviceRow {
@@ -1627,6 +1666,7 @@ impl App {
                     &cx,
                     &mut self.camera_view,
                     self.camera_settings.as_mut(),
+                    &mut self.users,
                 )
             })
             .inner;
@@ -1639,6 +1679,22 @@ impl App {
             Some(settings_ui::Action::Close) => self.settings_open = false,
             Some(settings_ui::Action::Restart(prefix)) => {
                 self.ask_confirm(prefix, Ask::Restart);
+            }
+            Some(settings_ui::Action::Users(prefix)) => {
+                if self.users.get(&prefix).is_some() {
+                    self.users.close(ui.ctx(), &prefix);
+                } else {
+                    self.open_users(&prefix);
+                }
+            }
+            Some(settings_ui::Action::ReadUsers(prefix)) => self.open_users(&prefix),
+            Some(settings_ui::Action::DeleteUser(prefix, name)) => {
+                self.users.close_form(ui.ctx());
+                self.ask_confirm(prefix, Ask::DeleteUser(name));
+            }
+            Some(settings_ui::Action::SendUserForm) => {
+                self.users
+                    .send_form(ui.ctx(), self.rt.handle(), &self.repaint);
             }
             Some(settings_ui::Action::ReadStorage(prefix)) => self.storage.forget(&prefix),
             Some(settings_ui::Action::ReadClock(prefix)) => self.clocks.forget(&prefix),
@@ -3438,6 +3494,12 @@ impl App {
                 self.restart_device(&c.prefix);
                 return;
             }
+            if let Ask::DeleteUser(name) = c.what {
+                let change = bc::bc_protocol::UserChange::delete(name);
+                self.users
+                    .change(self.rt.handle(), &self.repaint, &c.prefix, change);
+                return;
+            }
             self.remove_device(&c.prefix, true, c.what == Ask::Remove);
             // Removing or signing out of the last device opens the sign-in form.
             if self.login.is_some() {
@@ -4992,6 +5054,7 @@ impl eframe::App for App {
         // The sign-in form: the whole window when nothing is signed in, else a window over
         // the app (Add device).
         if self.login.is_some() && !self.login_window {
+            self.users.retain(&ctx, |_| false);
             self.maybe_screenshot(&ctx);
             let ev = egui::CentralPanel::default()
                 .show(ui, |ui| self.login_form(ui))
@@ -5102,6 +5165,7 @@ impl eframe::App for App {
         self.camera_settings = None;
         self.storage = Default::default();
         self.clocks.leave();
+        self.sync_users(&ctx, false);
         if self.playback_on {
             let cams = self.cameras();
             let rows = self.visible_rows();
@@ -5534,6 +5598,14 @@ mod tests {
         assert_eq!(q, "Set the clock of Garage (192.0.2.10)?");
         assert!(detail.contains("12 min 34 s forward"));
         assert_eq!(verb, "Set the clock");
+        let c = Confirm {
+            what: Ask::DeleteUser("anna".into()),
+            ..c
+        };
+        let (q, detail, verb) = c.text();
+        assert_eq!(q, "Delete the user anna from Garage (192.0.2.10)?");
+        assert!(detail.contains("any app"));
+        assert_eq!(verb, "Delete");
     }
 
     #[test]
