@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.0 (unreleased)
+
+### Playback by events (#46)
+- **The event list covers the cameras on screen.** One camera: its events. A grid: those of
+  the cameras on that page. The marks, the list and ◀ Event / Event ▶ now always agree.
+- **Clicking an event keeps the grid** and selects its camera. Double-click it to watch that
+  camera alone.
+- **Cameras that record only events have one row per clip**, with its start, length and
+  everything seen in it, even when the recorder doesn't say why it recorded.
+- **When a clip ends, the next one starts at once.** The time between them used to pass in
+  real time, with the last picture standing still. In a grid, only a time none of the
+  cameras has footage for is skipped.
+- **A camera with nothing recorded at that time says so**, and when its footage goes on.
+  The recorder isn't asked for that footage until it is nearly time for it.
+- Short events have wider marks, and the timeline opens on the part of the day that has
+  footage.
+- Events from the day before show their date.
+
 ## 0.6.2 (unreleased)
 
 ### Security

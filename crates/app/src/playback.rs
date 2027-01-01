@@ -26,7 +26,7 @@ pub const ID_BASE: u64 = 1 << 32;
 pub const SPEEDS: &[u32] = &[1, 2, 4, 8];
 
 /// Event kinds shown on the timeline (and filter toggles).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Kind {
     Motion,
     Animal,
@@ -36,6 +36,9 @@ pub enum Kind {
 
 impl Kind {
     pub const ALL: [Kind; 4] = [Kind::Motion, Kind::Person, Kind::Vehicle, Kind::Animal];
+
+    /// Most important first: what an event with several is coloured and named by.
+    const RANKED: [Kind; 4] = [Kind::Person, Kind::Vehicle, Kind::Animal, Kind::Motion];
 
     /// From a device alarm / AI type string (`people`, `vehicle`, `dog_cat`, `MD`, …).
     pub fn of(alarm_type: &str) -> Self {
@@ -202,8 +205,9 @@ pub struct Playback {
     pub notice: Option<String>,
     /// Which event kinds are shown (indexed by `Kind as usize`).
     show: [bool; 4],
-    /// The event picked in the list or on the timeline: (camera, start).
-    selected: Option<(ChannelKey, i64)>,
+    /// The event picked in the list or on the timeline: (camera, start, end). Playback
+    /// running on into the next one takes the selection along.
+    selected: Option<(ChannelKey, i64, i64)>,
     /// Scroll the event list to the selection on the next frame.
     scroll_to_selected: bool,
     /// Scroll the event list to the event nearest this time on the next frame (set by a
@@ -213,8 +217,12 @@ pub struct Playback {
     start_at: Option<i64>,
     /// The camera the last pick was on: the playhead follows it while it is on screen.
     pub follow: Option<ChannelKey>,
-    /// A camera whose event was just picked: the app shows it alone (taken each frame).
+    /// The camera to show alone: its event was double-clicked (taken each frame).
     pub focus_request: Option<ChannelKey>,
+    /// A camera whose event was just picked: the app selects it (taken each frame).
+    pub select_request: Option<ChannelKey>,
+    /// Zoom the timeline to the day's footage once that is listed.
+    fit: bool,
     /// Clip marks (display seconds): in, out.
     marks: [Option<i64>; 2],
     /// "Save clip" was asked for: the camera (None: the selected one) and the range
@@ -225,15 +233,43 @@ pub struct Playback {
     choosing_start: Option<Instant>,
 }
 
-/// One row of the event list: an event on a camera (overlapping events of the same kind
-/// on the same camera merged).
+/// One row of the event list and one mark on the timeline: on a camera that records only
+/// events, a clip with everything seen in it; else an event (overlapping events of the
+/// same kind on the same camera merged).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub key: ChannelKey,
     pub camera: String,
     pub start: i64,
     pub end: i64,
-    pub kind: Kind,
+    /// Most important first; empty when the recorder doesn't say why it recorded a clip.
+    pub kinds: Vec<Kind>,
+}
+
+impl Item {
+    /// What was seen: "Person, Vehicle". Motion goes without saying next to another kind.
+    fn label(&self) -> String {
+        let named = match self.kinds.as_slice() {
+            [] => return "Recording".into(),
+            [first, rest @ ..] => std::iter::once(first)
+                .chain(rest.iter().filter(|k| **k != Kind::Motion))
+                .map(|k| k.label()),
+        };
+        named.collect::<Vec<_>>().join(", ")
+    }
+
+    fn color(&self) -> Color32 {
+        self.kinds
+            .first()
+            .map_or(Color32::from_rgb(120, 170, 220), |k| k.color())
+    }
+
+    /// How much it matters when marks overlap: higher is drawn on top.
+    fn rank(&self) -> usize {
+        let first = self.kinds.first();
+        let place = Kind::RANKED.iter().position(|k| Some(k) == first);
+        place.map_or(0, |i| Kind::RANKED.len() - i)
+    }
 }
 
 /// The item nearest `t`: one that covers it, else the one whose start or end is closest
@@ -273,6 +309,43 @@ fn stretches(recordings: &[Recording]) -> Vec<(i64, i64)> {
         }
     }
     out
+}
+
+/// Footage that was recorded because something happened.
+struct Clip {
+    start: i64,
+    end: i64,
+    /// Why, as far as the recorder says.
+    kinds: BTreeSet<Kind>,
+}
+
+/// The clips among a camera's `recordings`: footage that isn't on a schedule, and short
+/// enough to be one thing that happened. (A recorder can also mark parts of continuous
+/// footage as motion: those join the scheduled parts around them, and aren't clips.)
+fn clips(recordings: &[Recording]) -> Vec<Clip> {
+    const LONGEST: i64 = 1_800;
+    stretches(recordings)
+        .into_iter()
+        .filter(|(a, b)| b - a <= LONGEST)
+        .filter_map(|(start, end)| {
+            let mut kinds = BTreeSet::new();
+            for r in recordings {
+                if !(start..=end).contains(&from_xml(&r.start)) {
+                    continue;
+                }
+                for t in &r.record_types {
+                    match t.as_str() {
+                        "sched" | "manual" => return None,
+                        "" | "other" | "legacy" | "loss" => {}
+                        t => {
+                            kinds.insert(Kind::of(t));
+                        }
+                    }
+                }
+            }
+            Some(Clip { start, end, kinds })
+        })
+        .collect()
 }
 
 /// What a pick of a time on the timeline plays.
@@ -328,6 +401,15 @@ fn means_start(mark: Rect, x: f32) -> bool {
     mark.width() < WIDE || x < mark.min.x + START
 }
 
+/// Where an event's mark goes, from its start and end on screen: a short one is widened to
+/// be seen and hit, as far as the `next` one on its row leaves room.
+fn mark_span(x0: f32, x1: f32, next: Option<f32>) -> (f32, f32) {
+    const SEEN: f32 = 2.0;
+    const EASY: f32 = 7.0;
+    let room = next.map_or(f32::MAX, |n| n - 1.0);
+    (x0, x1.max((x0 + EASY).min(room)).max(x0 + SEEN))
+}
+
 /// The mark at `pt` among `marks` (in drawing order): the one nearest sideways, within a
 /// few pixels of slack as marks can be very thin; of equally near ones, the one on top.
 fn mark_at(marks: impl IntoIterator<Item = Rect>, pt: egui::Pos2) -> Option<usize> {
@@ -342,23 +424,58 @@ fn mark_at(marks: impl IntoIterator<Item = Rect>, pt: egui::Pos2) -> Option<usiz
     best.map(|(_, i)| i)
 }
 
-/// Events of the shown kinds on the given cameras (key, name), newest first. Events of the
-/// same kind on the same camera that overlap or are at most `MERGE_GAP` seconds apart
-/// become one item.
-pub fn list_items(
-    rows: &[(ChannelKey, String)],
-    events: &HashMap<ChannelKey, Vec<Event>>,
-    show: &[bool; 4],
-) -> Vec<Item> {
+/// What is listed of each camera: its events and its recordings.
+type Found<'a> = (
+    &'a HashMap<ChannelKey, Vec<Event>>,
+    &'a HashMap<ChannelKey, Vec<Recording>>,
+);
+
+/// What happened on the given cameras (key, name), newest first, as far as its kind is
+/// shown: see [`Item`]. Events of the same kind on the same camera that overlap or are at
+/// most `MERGE_GAP` seconds apart become one item.
+fn list_items(rows: &[(ChannelKey, String)], found: Found, show: &[bool; 4]) -> Vec<Item> {
     const MERGE_GAP: i64 = 2;
+    /// An event's times and its clip's can differ by this much.
+    const SLACK: i64 = 5;
+    let (events, recordings) = found;
     let mut out = Vec::new();
     for (key, camera) in rows {
-        let Some(evs) = events.get(key) else { continue };
+        let item = |start: i64, end: i64, kinds: Vec<Kind>| Item {
+            key: key.clone(),
+            camera: camera.clone(),
+            start,
+            end: end.max(start),
+            kinds,
+        };
+        let mut clips = clips(recordings.get(key).map_or(&[], Vec::as_slice));
+        // The events that aren't in a clip.
+        let mut rest: Vec<&Event> = Vec::new();
+        for e in events.get(key).into_iter().flatten() {
+            let shared = |c: &Clip| e.end.min(c.end) - e.start.max(c.start);
+            match clips.iter_mut().max_by_key(|c| shared(c)) {
+                Some(c) if shared(c) >= -SLACK => {
+                    c.kinds.insert(e.kind);
+                }
+                _ => rest.push(e),
+            }
+        }
+        for c in clips {
+            let kinds: Vec<Kind> = Kind::RANKED
+                .into_iter()
+                .filter(|k| c.kinds.contains(k))
+                .collect();
+            // One recorded for no known reason goes with motion.
+            let shown = kinds.iter().any(|k| show[k.index()])
+                || (kinds.is_empty() && show[Kind::Motion.index()]);
+            if shown {
+                out.push(item(c.start, c.end, kinds));
+            }
+        }
         for kind in Kind::ALL {
             if !show[kind.index()] {
                 continue;
             }
-            let mut these: Vec<&Event> = evs.iter().filter(|e| e.kind == kind).collect();
+            let mut these: Vec<&Event> = rest.iter().copied().filter(|e| e.kind == kind).collect();
             these.sort_by_key(|e| e.start);
             let mut cur: Option<Item> = None;
             for e in these {
@@ -366,13 +483,7 @@ pub fn list_items(
                     Some(c) if e.start <= c.end + MERGE_GAP => c.end = c.end.max(e.end),
                     _ => {
                         out.extend(cur.take());
-                        cur = Some(Item {
-                            key: key.clone(),
-                            camera: camera.clone(),
-                            start: e.start,
-                            end: e.end.max(e.start),
-                            kind,
-                        });
+                        cur = Some(item(e.start, e.end, vec![kind]));
                     }
                 }
             }
@@ -383,24 +494,26 @@ pub fn list_items(
     out
 }
 
-/// [`list_items`] over several days' events (merged per camera, so an event across
-/// midnight is one row), keeping those that end at or after `since`.
-pub fn recent_items(
+/// [`list_items`] over several days (merged per camera, so what happened across midnight
+/// is one row), keeping those that end at or after `since`.
+fn recent_items(
     rows: &[(ChannelKey, String)],
-    days: &[&HashMap<ChannelKey, Vec<Event>>],
+    days: &[Found],
     show: &[bool; 4],
     since: Option<i64>,
 ) -> Vec<Item> {
-    let mut merged: HashMap<ChannelKey, Vec<Event>> = HashMap::new();
-    for m in days {
-        for (k, evs) in m.iter() {
-            merged
-                .entry(k.clone())
-                .or_default()
-                .extend(evs.iter().cloned());
+    fn merged<T: Clone>(
+        days: impl Iterator<Item = impl IntoIterator<Item = (ChannelKey, Vec<T>)>>,
+    ) -> HashMap<ChannelKey, Vec<T>> {
+        let mut all: HashMap<ChannelKey, Vec<T>> = HashMap::new();
+        for (k, v) in days.flatten() {
+            all.entry(k).or_default().extend(v);
         }
+        all
     }
-    let mut items = list_items(rows, &merged, show);
+    let events = merged(days.iter().map(|d| d.0.clone()));
+    let recordings = merged(days.iter().map(|d| d.1.clone()));
+    let mut items = list_items(rows, (&events, &recordings), show);
     if let Some(t) = since {
         items.retain(|i| i.end >= t);
     }
@@ -496,6 +609,8 @@ impl Playback {
             choosing_start: None,
             follow: None,
             focus_request: None,
+            select_request: None,
+            fit: true,
             marks: [None, None],
             clip_request: None,
         };
@@ -551,7 +666,9 @@ impl Playback {
     /// the coloured marks and the event list render from this, while file clips keep
     /// playing in the tiles. The playhead sits a few minutes ago and the timeline is
     /// zoomed to a few hours around it, so the marks are wide enough to see.
-    pub fn seed_demo(&mut self, keys: &[ChannelKey]) {
+    /// With `events_only`, the cameras record only events: each has a clip for some of
+    /// them, one without a reason.
+    pub fn seed_demo(&mut self, keys: &[ChannelKey], events_only: bool) {
         if keys.is_empty() {
             return;
         }
@@ -582,6 +699,7 @@ impl Playback {
         self.pending_day = None;
         self.notice = None;
         self.view = (view_start, len);
+        self.fit = events_only;
 
         let kinds = [Kind::Person, Kind::Vehicle, Kind::Animal, Kind::Motion];
         let window_lo = today.start() + view_start as i64 + 10 * 60;
@@ -637,6 +755,20 @@ impl Playback {
                     kind: kinds[(i as usize + 2) % kinds.len()],
                 }],
             );
+        }
+
+        if events_only {
+            for (recs, evs) in [(&mut rec_today, &ev_today), (&mut rec_yest, &ev_yest)] {
+                for (k, evs) in evs {
+                    let mut clips = Vec::new();
+                    for e in evs {
+                        let (a, b) = (e.start - 5, e.start + 25);
+                        clips.push(demo_clip(a, b, "md"));
+                        clips.push(demo_clip(b + 90, b + 110, "other"));
+                    }
+                    recs.insert(k.clone(), clips);
+                }
+            }
         }
 
         let mut dots = BTreeSet::new();
@@ -729,6 +861,7 @@ impl Playback {
     fn pick_day(&mut self, day: Day) {
         self.day = Some(day);
         self.pending_day = Some(day);
+        self.fit = true;
         self.notice = None;
     }
 
@@ -827,6 +960,7 @@ impl Playback {
         if self.day != Some(day) {
             self.day = Some(day);
             self.month = Some(day.first_of_month());
+            self.fit = true;
         }
     }
 
@@ -1245,13 +1379,22 @@ impl Playback {
     pub fn items(&self, rows: &[(ChannelKey, String)]) -> Vec<Item> {
         let days = self.list_days();
         let s = self.shared.lock().unwrap();
-        let maps: Vec<_> = days.iter().filter_map(|d| s.events.get(d)).collect();
+        let (no_events, no_recordings) = (HashMap::new(), HashMap::new());
+        let found: Vec<Found> = days
+            .iter()
+            .map(|d| {
+                (
+                    s.events.get(d).unwrap_or(&no_events),
+                    s.recordings.get(d).unwrap_or(&no_recordings),
+                )
+            })
+            .collect();
         // From `s`, not `self.offset()`: that locks `shared` again, and a second lock
         // on the same thread never returns (this froze the window on today's list).
         let since = (days.len() > 1)
             .then(|| s.offset.map(|o| clock::now_local(o) - 86_400))
             .flatten();
-        recent_items(rows, &maps, &self.show, since)
+        recent_items(rows, &found, &self.show, since)
     }
 
     /// Restart from the current position with fresh pipelines, keeping the selected event.
@@ -1348,29 +1491,61 @@ impl Playback {
     /// Play `item` from just before it starts, and mark it selected.
     pub fn select(&mut self, item: &Item) {
         // Not from before its own footage: that could be the end of the clip before.
-        let row = [(item.key.clone(), String::new())];
-        let begins = self
-            .footage(&row, Day::from_local(item.start))
-            .first()
-            .and_then(|(_, v)| v.iter().find(|(a, b)| (*a..=*b).contains(&item.start)))
-            .map_or(i64::MIN, |&(a, _)| a);
+        let rows = [(item.key.clone(), item.camera.clone())];
+        let aim = self.aim_at(&rows, Some(0), item.start);
+        let at = match &aim.instead {
+            None => {
+                let begins = self
+                    .footage(&rows, Day::from_local(item.start))
+                    .first()
+                    .and_then(|(_, v)| v.iter().find(|(a, b)| (*a..*b).contains(&item.start)))
+                    .map_or(i64::MIN, |&(a, _)| a);
+                (item.start - 2).max(begins)
+            }
+            Some(_) => aim.at,
+        };
         self.follow = Some(item.key.clone());
-        self.seek((item.start - 2).max(begins));
-        self.selected = Some((item.key.clone(), item.start));
+        self.seek(at);
+        self.selected = Some((item.key.clone(), item.start, item.end));
         self.scroll_to_selected = true;
-        self.focus_request = Some(item.key.clone());
+        self.select_request = Some(item.key.clone());
+        // Within a few seconds it is the same footage, give or take the event's own times.
+        if aim.instead.is_some() && (at - item.start).abs() > 5 {
+            self.notice = Some("That event has no recording: playing the nearest".into());
+        }
     }
 
     fn is_selected(&self, item: &Item) -> bool {
         self.selected
             .as_ref()
-            .is_some_and(|(k, t)| *k == item.key && *t == item.start)
+            .is_some_and(|(k, t, _)| *k == item.key && *t == item.start)
+    }
+
+    /// Playback ran on from the selected event into another one: that is the selected one
+    /// now. So the highlight and ↑ / ↓ go by what is on screen.
+    fn follow_event(&mut self, items: &[Item]) {
+        let pos = self.position();
+        let Some((key, start, end)) = &self.selected else {
+            return;
+        };
+        if self.is_seeking() || pos <= (*end).max(start + 3) {
+            return;
+        }
+        let playing = |i: &&Item| i.start > *start && (i.start..=i.end).contains(&pos);
+        let next = items
+            .iter()
+            .filter(playing)
+            .max_by_key(|i| (i.key == *key, i.start));
+        if let Some(i) = next {
+            self.selected = Some((i.key.clone(), i.start, i.end));
+        }
     }
 
     /// Step to the next event in time (`later`) or the previous one: from the selected
     /// event if there is one, otherwise from the playhead.
     pub fn step_event(&mut self, rows: &[(ChannelKey, String)], later: bool) {
         let items = self.items(rows); // newest first
+        self.follow_event(&items);
         if items.is_empty() {
             self.notice = Some("No events to show".into());
             return;
@@ -1403,8 +1578,19 @@ impl Playback {
         }
     }
 
-    /// The right-hand event list: filters, then one row per event, newest first. Click a
-    /// row to play it; the selected row (or the one playing) is highlighted.
+    /// A row's time in the event list, with its date when that isn't the day shown.
+    fn list_time(&self, t: i64) -> String {
+        let d = Day::from_local(t);
+        if self.day == Some(d) {
+            return hms(t);
+        }
+        let month = &MONTHS[d.month as usize - 1][..3];
+        format!("{} {month} {}", d.day, hms(t))
+    }
+
+    /// The right-hand event list: filters, then one row per event, newest first, of the
+    /// cameras on screen. Click a row to play it, double-click to watch its camera alone;
+    /// the selected row (or the one playing) is highlighted.
     pub fn event_list(&mut self, ui: &mut egui::Ui, rows: &[(ChannelKey, String)]) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -1438,6 +1624,8 @@ impl Playback {
         });
         ui.add_space(4.0);
         let items = self.items(rows);
+        self.follow_event(&items);
+        let several = rows.len() > 1;
         ui.weak(match items.len() {
             0 if self.busy() => "Loading events…".to_owned(),
             0 => "No events to show".to_owned(),
@@ -1459,6 +1647,7 @@ impl Playback {
         };
         let row_h = 36.0;
         let mut clicked = None;
+        let mut alone = None;
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
         if let Some(i) = scroll_to {
             // `show_rows` lays out only the rows on screen, so a row further down cannot
@@ -1482,12 +1671,12 @@ impl Playback {
                 p.rect_filled(
                     Rect::from_min_size(rect.min + vec2(4.0, 6.0), vec2(4.0, row_h - 12.0)),
                     2.0,
-                    it.kind.color(),
+                    it.color(),
                 );
                 p.text(
                     rect.min + vec2(16.0, 4.0),
                     Align2::LEFT_TOP,
-                    format!("{}  {}", hms(it.start), it.kind.label()),
+                    format!("{}  {}", self.list_time(it.start), it.label()),
                     FontId::proportional(13.0),
                     Color32::from_gray(225),
                 );
@@ -1495,11 +1684,17 @@ impl Playback {
                 p.text(
                     rect.min + vec2(16.0, 20.0),
                     Align2::LEFT_TOP,
-                    format!("{} · {}", it.camera, duration(dur)),
+                    if several {
+                        format!("{} · {}", it.camera, duration(dur))
+                    } else {
+                        duration(dur)
+                    },
                     FontId::proportional(11.5),
                     Color32::from_gray(150),
                 );
-                if resp.clicked() {
+                if several && resp.double_clicked() {
+                    alone = Some(it.key.clone());
+                } else if resp.clicked() {
                     clicked = Some(it.clone());
                 }
                 resp.context_menu(|ui| {
@@ -1516,11 +1711,18 @@ impl Playback {
                         ui.close();
                     }
                 });
-                resp.on_hover_cursor(CursorIcon::PointingHand);
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                if several {
+                    resp.on_hover_text("Double-click to watch this camera alone");
+                }
             }
         });
         if let Some(it) = clicked {
             self.select(&it);
+        }
+        // (Its first click already plays it.)
+        if alone.is_some() {
+            self.focus_request = alone;
         }
     }
 
@@ -1659,6 +1861,8 @@ impl Playback {
     /// A time was picked on the timeline, on the row of camera `row` if on one: play what
     /// it has there, or its nearest footage.
     fn pick_time(&mut self, rows: &[(ChannelKey, String)], row: Option<usize>, t: i64) {
+        // Picked by what is on screen: don't zoom elsewhere now.
+        self.fit = false;
         let aim = self.aim_at(rows, row, t);
         self.follow = match aim.instead {
             Some((key, _)) => Some(key),
@@ -1686,6 +1890,7 @@ impl Playback {
     /// Zoom by `factor` with `t` (seconds into the day) staying where it is on screen, so
     /// that what the pointer is on can be zoomed in on.
     fn zoom_around(&mut self, factor: f32, t: f32) {
+        self.fit = false;
         let (start, old) = self.view;
         let len = (old * factor).clamp(300.0, 86_400.0);
         let start = (t - (t - start) * len / old).clamp(0.0, 86_400.0 - len);
@@ -1694,14 +1899,55 @@ impl Playback {
 
     /// Move the view by a part of its own width.
     fn pan(&mut self, part: f32) {
+        self.fit = false;
         let (start, len) = self.view;
         self.view.0 = (start + part * len).clamp(0.0, 86_400.0 - len);
+    }
+
+    /// Show the part of the day that has footage, and the playhead: a few clips in an
+    /// evening were specks on a whole day's timeline. Once, when the day's list has
+    /// loaded, unless the user has zoomed or picked a time before that.
+    fn fit_view(&mut self, rows: &[(ChannelKey, String)], day: Day) {
+        /// Not closer than this: the surroundings tell where in the day it is.
+        const SHORTEST: f32 = 3_600.0;
+        if !self.fit {
+            return;
+        }
+        {
+            let s = self.shared.lock().unwrap();
+            if !s.recordings.contains_key(&day) || s.loading.contains(&format!("day {day:?}")) {
+                // Meanwhile the whole day, not the part of another one.
+                self.view = (0.0, 86_400.0);
+                return;
+            }
+        }
+        self.fit = false;
+        let into = |t: i64| (t - day.start()).clamp(0, 86_400) as f32;
+        let footage = self.footage(rows, day);
+        let spans = footage.iter().flat_map(|(_, v)| v);
+        let Some((lo, hi)) = spans.fold(None, |r: Option<(f32, f32)>, &(a, b)| {
+            let (lo, hi) = r.unwrap_or((f32::MAX, 0.0));
+            Some((lo.min(into(a)), hi.max(into(b))))
+        }) else {
+            self.view = (0.0, 86_400.0);
+            return;
+        };
+        let pos = self.position();
+        let (lo, hi) = if Day::from_local(pos) == day {
+            (lo.min(into(pos)), hi.max(into(pos)))
+        } else {
+            (lo, hi)
+        };
+        let len = ((hi - lo) * 1.1).clamp(SHORTEST, 86_400.0);
+        let start = ((lo + hi - len) / 2.0).clamp(0.0, 86_400.0 - len);
+        self.view = (start, len);
     }
 
     /// Timeline rows for the given cameras (key, name). Click or drag to seek; the wheel
     /// or a pinch zooms around the pointer, and scrolling sideways moves along.
     pub fn timeline(&mut self, ui: &mut egui::Ui, rows: &[(ChannelKey, String)]) {
         let Some(day) = self.day else { return };
+        self.fit_view(rows, day);
         let (recs, events) = {
             let s = self.shared.lock().unwrap();
             (
@@ -1773,31 +2019,38 @@ impl Playback {
             }
         }
 
-        // Events (merged as in the list), most important kinds drawn last (on top).
-        let items = list_items(rows, &events, &self.show);
+        // Events (as in the list), most important kinds drawn last (on top).
+        let items = list_items(rows, (&events, &recs), &self.show);
+        self.follow_event(&items);
         let mut hits: Vec<(Rect, &Item)> = Vec::new();
-        let order = |k: Kind| match k {
-            Kind::Motion => 0,
-            Kind::Animal => 1,
-            Kind::Vehicle => 2,
-            Kind::Person => 3,
-        };
-        let mut drawn: Vec<&Item> = items.iter().collect();
-        drawn.sort_by_key(|i| order(i.kind));
-        for it in drawn {
-            let Some(row) = rows.iter().position(|(k, _)| *k == it.key) else {
-                continue;
-            };
+        // Each with its row and where the next one on that row starts.
+        let mut drawn: Vec<(usize, Option<i64>, &Item)> = Vec::new();
+        for (row, (key, _)) in rows.iter().enumerate() {
+            let (mut next, mut last) = (None, None);
+            for it in items.iter().filter(|i| i.key == *key) {
+                // Newest first. Several can start at once.
+                if last.is_some_and(|l| l > it.start) {
+                    next = last;
+                }
+                last = Some(it.start);
+                drawn.push((row, next, it));
+            }
+        }
+        drawn.sort_by_key(|(_, _, i)| i.rank());
+        for (row, next, it) in drawn {
             let y = bar.min.y + axis_h + row_h * row as f32;
             let a = (it.start - day.start()) as f32;
             let b = (it.end - day.start()) as f32;
             if b < v0 || a > v0 + vlen {
                 continue;
             }
-            let x0 = x_of(a).max(bar.min.x);
-            let x1 = x_of(b).min(bar.max.x).max(x0 + 2.0);
-            let r = Rect::from_min_max(pos2(x0, y + 1.0), pos2(x1, y + row_h - 1.0));
-            p.rect_filled(r, 1.0, it.kind.color());
+            let next = next.map(|n| x_of((n - day.start()) as f32));
+            let (x0, x1) = mark_span(x_of(a), x_of(b), next);
+            let r = Rect::from_min_max(
+                pos2(x0.max(bar.min.x), y + 1.0),
+                pos2(x1.min(bar.max.x), y + row_h - 1.0),
+            );
+            p.rect_filled(r, 1.0, it.color());
             if self.is_selected(it) {
                 p.rect_stroke(
                     r.expand(1.5),
@@ -1916,15 +2169,27 @@ impl Playback {
         }
         if let Some((it, from_start)) = &hovered_event {
             resp.clone().on_hover_text_at_pointer(format!(
-                "{} · {} · {}–{}\nClick to play from {}",
-                it.kind.label(),
+                "{} · {} · {}–{}\nClick to play from {}{}",
+                it.label(),
                 it.camera,
                 hms(it.start),
                 hms(it.end),
-                if *from_start { "the start" } else { "here" }
+                if *from_start { "the start" } else { "here" },
+                if rows.len() > 1 {
+                    "\nDouble-click to watch this camera alone"
+                } else {
+                    ""
+                }
             ));
         }
-        if let Some((it, true)) = clicked_event {
+        if rows.len() > 1
+            && resp.double_clicked()
+            && let Some((it, _)) = &clicked_event
+        {
+            // (Its first click already plays it.)
+            self.focus_request = Some(it.key.clone());
+        } else if let Some((it, true)) = clicked_event {
+            self.fit = false;
             self.select(&it);
         } else if (resp.clicked() || resp.drag_stopped())
             && let Some(pp) = resp.interact_pointer_pos()
@@ -2002,6 +2267,14 @@ fn demo_recording(start: i64, end: i64) -> Recording {
     }
 }
 
+/// One of a camera that records only events.
+fn demo_clip(start: i64, end: i64, why: &str) -> Recording {
+    Recording {
+        record_types: vec![why.into()],
+        ..demo_recording(start, end)
+    }
+}
+
 /// Timeline colour for a recording, by its most interesting trigger.
 fn record_color(types: &[String]) -> Color32 {
     let has = |t: &str| types.iter().any(|x| x == t);
@@ -2033,7 +2306,7 @@ mod tests {
     fn a_scripted_day_survives_the_lookup_pass() {
         let (rt, mut pb) = idle_playback();
         let keys = ["cam-a".to_string(), "cam-b".to_string()];
-        pb.seed_demo(&keys);
+        pb.seed_demo(&keys, false);
         assert!(pb.ready());
         let day = pb.day.expect("seeded day");
         let pos = pb.position();
@@ -2055,7 +2328,7 @@ mod tests {
     /// and yesterday.
     fn scripted_playback() -> (tokio::runtime::Runtime, Playback, Day, Day) {
         let (rt, mut pb) = idle_playback();
-        pb.seed_demo(&["cam-a".to_string()]);
+        pb.seed_demo(&["cam-a".to_string()], false);
         let today = pb.day.expect("seeded day");
         (rt, pb, today, today.add_days(-1))
     }
@@ -2269,7 +2542,7 @@ mod tests {
             camera: "cam-a".into(),
             start,
             end: start + 5,
-            kind: Kind::Motion,
+            kinds: vec![Kind::Motion],
         };
         // It starts with its clip: not two seconds earlier.
         pb.select(&item(CLIPS[2].0));
@@ -2429,7 +2702,7 @@ mod tests {
         let at = |start, end| Item {
             key: "192.0.2.10:9000/ch1".into(),
             camera: "Camera".into(),
-            kind: Kind::Motion,
+            kinds: vec![Kind::Motion],
             start,
             end,
         };
@@ -2535,20 +2808,187 @@ mod tests {
     }
 
     #[test]
-    fn select_asks_for_the_cameras_single_view() {
+    fn a_picked_event_selects_its_camera_and_keeps_the_grid() {
         let (_rt, mut pb) = idle_playback();
-        let item = Item {
+        pb.select(&Item {
             key: "192.0.2.10:9000/ch3".into(),
             camera: "Camera".into(),
-            kind: Kind::Person,
+            kinds: vec![Kind::Person],
             start: 5_000,
             end: 5_010,
-        };
-        pb.select(&item);
+        });
         assert_eq!(
-            pb.focus_request.take().as_deref(),
+            pb.select_request.take().as_deref(),
             Some("192.0.2.10:9000/ch3")
         );
+        assert_eq!(pb.focus_request, None);
+    }
+
+    fn typed(start: i64, end: i64, why: &[&str]) -> Recording {
+        Recording {
+            record_types: why.iter().map(|w| (*w).to_string()).collect(),
+            ..rec("x", start, end)
+        }
+    }
+
+    #[test]
+    fn each_clip_of_an_event_only_camera_is_one_row() {
+        let recordings = HashMap::from([(
+            "a".to_string(),
+            vec![
+                typed(1_000, 1_030, &["md", "people"]),
+                typed(2_000, 2_020, &["md"]),
+                // Nothing says why this one was recorded.
+                typed(3_000, 3_015, &["other"]),
+                // One clip in two files.
+                typed(4_000, 4_060, &["vehicle"]),
+                typed(4_061, 4_090, &["md"]),
+            ],
+        )]);
+        let events = HashMap::from([(
+            "a".to_string(),
+            vec![
+                ev(997, 1_010, Kind::Motion), // listed a moment before its clip
+                ev(1_005, 1_012, Kind::Person),
+                ev(1_020, 1_025, Kind::Person),
+                ev(2_003, 2_010, Kind::Animal),
+                ev(9_000, 9_010, Kind::Vehicle), // not recorded
+            ],
+        )]);
+        let items = |show: &[bool; 4]| list_items(&rows(), (&events, &recordings), show);
+        let summary = |items: &[Item]| -> Vec<(i64, i64, String)> {
+            items.iter().map(|i| (i.start, i.end, i.label())).collect()
+        };
+        assert_eq!(
+            summary(&items(&[true; 4])),
+            [
+                (9_000, 9_010, "Vehicle".to_string()),
+                (4_000, 4_090, "Vehicle".to_string()),
+                (3_000, 3_015, "Recording".to_string()),
+                (2_000, 2_020, "Animal".to_string()),
+                (1_000, 1_030, "Person".to_string()),
+            ]
+        );
+        // A clip stays while any kind in it is shown.
+        let mut show = [false; 4];
+        show[Kind::Person.index()] = true;
+        assert_eq!(items(&show).len(), 1);
+        show[Kind::Motion.index()] = true;
+        let starts: Vec<i64> = items(&show).iter().map(|i| i.start).collect();
+        assert_eq!(starts, [4_000, 3_000, 2_000, 1_000]);
+    }
+
+    #[test]
+    fn continuous_footage_lists_its_events_not_its_files() {
+        let recordings = HashMap::from([(
+            "a".to_string(),
+            vec![
+                typed(0, 3_600, &["sched"]),
+                // A part marked as motion, between scheduled ones.
+                typed(3_601, 3_700, &["md"]),
+                typed(3_701, 7_200, &["sched", "md"]),
+            ],
+        )]);
+        let events = HashMap::from([("a".to_string(), vec![ev(3_610, 3_620, Kind::Motion)])]);
+        let items = list_items(&rows(), (&events, &recordings), &[true; 4]);
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].start, items[0].end), (3_610, 3_620));
+    }
+
+    #[test]
+    fn a_picked_event_without_footage_says_what_plays_instead() {
+        let (_rt, mut pb, _) = mixed_playback();
+        let item = |start: i64| Item {
+            key: "cam-a".into(),
+            camera: "cam-a".into(),
+            start,
+            end: start + 5,
+            kinds: vec![Kind::Motion],
+        };
+        pb.select(&item(THREE));
+        assert_eq!(pb.position(), CLIPS[1].0);
+        assert!(pb.notice.as_deref().is_some_and(|n| n.contains("nearest")));
+        // Listed a moment before its clip: that is its recording.
+        pb.seeking = None;
+        pb.select(&item(CLIPS[2].0 - 3));
+        assert_eq!(pb.position(), CLIPS[2].0);
+        assert_eq!(pb.notice, None);
+    }
+
+    #[test]
+    fn the_selection_goes_along_when_playback_runs_into_the_next_clip() {
+        let (_rt, mut pb, rows) = mixed_playback();
+        // A past day: the list covers just that one.
+        let items = pb.items(&rows[..1]);
+        assert_eq!(items.len(), 3);
+        pb.select(&items[1]);
+        pb.settle(true);
+        pb.report_position(Some(CLIPS[1].0 + 10));
+        pb.follow_event(&items);
+        assert!(pb.is_selected(&items[1]));
+        // The gap skipped, into the last clip.
+        pb.report_position(Some(CLIPS[2].0 + 1));
+        pb.follow_event(&items);
+        assert!(pb.is_selected(&items[0]));
+        // So "earlier" goes back to the one before it.
+        pb.step_event(&rows[..1], false);
+        assert!(pb.is_selected(&items[1]));
+    }
+
+    #[test]
+    fn rows_from_the_day_before_say_so() {
+        let (_rt, mut pb) = idle_playback();
+        let day = Day::from_local(THREE);
+        pb.day = Some(day);
+        assert_eq!(pb.list_time(THREE), "15:00:00");
+        let before = Day::from_local(THREE - 86_400);
+        let month = &MONTHS[before.month as usize - 1][..3];
+        assert_eq!(
+            pb.list_time(THREE - 86_400),
+            format!("{} {month} 15:00:00", before.day)
+        );
+    }
+
+    #[test]
+    fn short_marks_are_widened_as_far_as_there_is_room() {
+        assert_eq!(mark_span(100.0, 100.5, None), (100.0, 107.0));
+        assert_eq!(mark_span(100.0, 140.0, None), (100.0, 140.0));
+        assert_eq!(mark_span(100.0, 100.5, Some(105.0)), (100.0, 104.0));
+        // Never invisible.
+        assert_eq!(mark_span(100.0, 100.5, Some(101.0)), (100.0, 102.0));
+    }
+
+    #[test]
+    fn the_timeline_opens_on_the_footage() {
+        let (_rt, mut pb, rows) = mixed_playback();
+        let day = Day::from_local(THREE);
+        pb.playhead = THREE;
+        pb.paused = true;
+        // Still loading: the whole day, and later the footage.
+        set_loading(&pb, day, true);
+        pb.fit_view(&rows[..1], day);
+        assert_eq!(pb.view, (0.0, 86_400.0));
+        set_loading(&pb, day, false);
+        pb.fit_view(&rows[..1], day);
+        let (start, len) = pb.view;
+        assert_eq!(len, 3_600.0, "not closer than an hour");
+        let first = (CLIPS[0].0 - day.start()) as f32;
+        let last = (CLIPS[2].1 - day.start()) as f32;
+        assert!(start < first && start + len > last);
+        // Once: then the view is the user's.
+        pb.view = (0.0, 7_200.0);
+        pb.fit_view(&rows[..1], day);
+        assert_eq!(pb.view, (0.0, 7_200.0));
+        // Continuous footage is the whole day.
+        pb.fit = true;
+        pb.fit_view(&rows, day);
+        assert_eq!(pb.view, (0.0, 86_400.0));
+        // Zoomed before the list had loaded: left alone.
+        pb.fit = true;
+        pb.zoom_around(0.5, 43_200.0);
+        let view = pb.view;
+        pb.fit_view(&rows[..1], day);
+        assert_eq!(pb.view, view);
     }
 
     #[test]
@@ -2600,15 +3040,23 @@ mod tests {
             ],
         )]
         .into();
-        let show = [true; 4];
+        let (show, none) = ([true; 4], HashMap::new());
         let now = midnight + 3600;
-        let items = recent_items(&rows(), &[&today, &yesterday], &show, Some(now - 86_400));
+        let items = recent_items(
+            &rows(),
+            &[(&today, &none), (&yesterday, &none)],
+            &show,
+            Some(now - 86_400),
+        );
         let starts: Vec<i64> = items.iter().map(|i| i.start - midnight).collect();
         // Newest first; the motion across midnight is one row; the old vehicle is gone.
         assert_eq!(starts, [3600, -30, -7200]);
         assert_eq!(items[1].end, midnight + 20);
         // A single day lists everything in it.
-        assert_eq!(recent_items(&rows(), &[&yesterday], &show, None).len(), 3);
+        assert_eq!(
+            recent_items(&rows(), &[(&yesterday, &none)], &show, None).len(),
+            3
+        );
     }
 
     #[test]
@@ -2624,10 +3072,10 @@ mod tests {
             ],
         );
         events.insert("b".to_string(), vec![ev(115, 116, Kind::Person)]);
-        let items = list_items(&rows(), &events, &[true; 4]);
+        let items = list_items(&rows(), (&events, &HashMap::new()), &[true; 4]);
         let summary: Vec<_> = items
             .iter()
-            .map(|i| (i.key.as_str(), i.start, i.end, i.kind))
+            .map(|i| (i.key.as_str(), i.start, i.end, i.kinds[0]))
             .collect();
         assert_eq!(
             summary,
@@ -2651,9 +3099,9 @@ mod tests {
         events.insert("off-screen".to_string(), vec![ev(50, 60, Kind::Person)]);
         let mut show = [true; 4];
         show[Kind::Motion.index()] = false;
-        let items = list_items(&rows(), &events, &show);
+        let items = list_items(&rows(), (&events, &HashMap::new()), &show);
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].kind, Kind::Animal);
+        assert_eq!(items[0].kinds, [Kind::Animal]);
     }
 
     #[test]

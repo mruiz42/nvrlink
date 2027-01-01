@@ -105,7 +105,8 @@ window `NVRLINK_FAKE_ENLARGE=1` opens).
 Playback has no recordings when every channel is a file, so the timeline would be empty.
 `NVRLINK_FAKE_PLAYBACK=1` (only with `--file`, and only when `--host` is absent) fills
 the calendar, the timeline and the event list with a scripted day. It opens no connection.
-The script sets it for the playback shot.
+The script sets it for the playback shot. `NVRLINK_FAKE_PLAYBACK=events` is a day of
+cameras that record only events.
 
 Other `NVRLINK_FAKE_*` switches, for shots of the device list and the AI labels, are
 described on `crates/app/src/fake.rs`.

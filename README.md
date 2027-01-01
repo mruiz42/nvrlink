@@ -74,8 +74,13 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
   which. On a wide event mark, a click plays that moment, and its left edge the start.
 - ⏪ / ⏩ skip 30 seconds, 1× to 8× set the speed. ◀ Event / Event ▶ jump between events;
   the ■ buttons hide a kind.
-- **🔔** lists the events. Click one to watch that camera alone, **↑** / **↓** to step
-  through them, **‹ Back to grid** (or Esc) to return.
+- **🔔** lists the events of the cameras on screen. Click one to play it, **↑** / **↓** to
+  step through them. In a grid, double-click one to watch that camera alone, and
+  **‹ Back to grid** (or Esc) to return.
+- On a camera that records only events, each clip is one row and one mark, with everything
+  seen in it. When it ends, the next one starts at once.
+- In a grid, a camera with nothing recorded at that time says when its footage goes on.
+  A time without footage on any of them is skipped.
 - Playback opens on one camera; **←** / **→** switch. A bigger layout plays several in step,
   which is heavy for a recorder, especially above 1×.
 - Right-click an event and choose **Save clip** to save it with 5 seconds either side.
