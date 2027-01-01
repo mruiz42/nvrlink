@@ -750,6 +750,33 @@ impl Playback {
         self.seek_now(t);
     }
 
+    /// Seek `by` seconds from here. A small step: the event list stays where the user
+    /// scrolled it.
+    fn skip(&mut self, by: i64) {
+        let near = self.scroll_near;
+        self.seek(self.position() + by);
+        self.scroll_near = near;
+    }
+
+    /// The event list isn't shown: it must not jump to an old position when it opens.
+    pub fn event_list_closed(&mut self) {
+        self.scroll_near = None;
+        self.scroll_to_selected = false;
+    }
+
+    /// The time the event list should scroll to now, if any. While events are loading the
+    /// request stays: the one it is for may not be there yet. `scrolled`: the user is
+    /// scrolling the list, which ends it.
+    fn take_scroll(&mut self, scrolled: bool) -> Option<i64> {
+        if scrolled {
+            self.scroll_near = None;
+        }
+        if self.busy() {
+            return self.scroll_near;
+        }
+        self.scroll_near.take()
+    }
+
     /// False while the start position is still being chosen: no pipelines should run.
     pub fn ready(&self) -> bool {
         self.day.is_some() && self.choosing_start.is_none()
@@ -1423,7 +1450,8 @@ impl Playback {
             .iter()
             .position(|i| (i.start - 2..=i.end.max(i.start + 3)).contains(&pos));
         let current = items.iter().position(|i| self.is_selected(i)).or(playing);
-        let near = self.scroll_near.take();
+        let scrolled = ui.ui_contains_pointer() && ui.input(|i| i.smooth_scroll_delta.y != 0.0);
+        let near = self.take_scroll(scrolled);
         let scroll_to = if std::mem::take(&mut self.scroll_to_selected) {
             current
         } else {
@@ -1504,7 +1532,7 @@ impl Playback {
                 .on_hover_text("Back 30 seconds")
                 .clicked()
             {
-                self.seek(pos - 30);
+                self.skip(-30);
             }
             let play = if self.paused { "▶ Play" } else { "⏸ Pause" };
             if ui.button(play).clicked() {
@@ -1515,7 +1543,7 @@ impl Playback {
                 .on_hover_text("Forward 30 seconds")
                 .clicked()
             {
-                self.seek(pos + 30);
+                self.skip(30);
             }
             ui.separator();
             for &sp in SPEEDS {
@@ -2475,6 +2503,35 @@ mod tests {
         }
         assert!(means_start(mark(60.0), 98.0) && means_start(mark(60.0), 105.0));
         assert!(!means_start(mark(60.0), 110.0) && !means_start(mark(60.0), 159.0));
+    }
+
+    #[test]
+    fn the_list_scrolls_once_its_events_have_loaded() {
+        let (_rt, mut pb) = idle_playback();
+        let job = "loading".to_string();
+        pb.shared.lock().unwrap().loading.insert(job.clone());
+        pb.seek(5_000);
+        assert_eq!(pb.take_scroll(false), Some(5_000));
+        assert_eq!(pb.take_scroll(false), Some(5_000), "still loading");
+        pb.shared.lock().unwrap().loading.clear();
+        assert_eq!(pb.take_scroll(false), Some(5_000));
+        assert_eq!(pb.take_scroll(false), None, "only once");
+        // The user's own scrolling ends it.
+        pb.shared.lock().unwrap().loading.insert(job);
+        pb.seek(6_000);
+        assert_eq!(pb.take_scroll(true), None);
+        assert_eq!(pb.take_scroll(false), None);
+    }
+
+    #[test]
+    fn a_30_second_skip_leaves_the_list_where_it_is() {
+        let (_rt, mut pb) = idle_playback();
+        pb.seek(5_000);
+        pb.take_scroll(false);
+        pb.seeking = None;
+        pb.skip(30);
+        assert!((5_030..5_033).contains(&pb.playhead), "{}", pb.playhead);
+        assert_eq!(pb.take_scroll(false), None);
     }
 
     #[test]

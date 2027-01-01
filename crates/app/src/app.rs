@@ -527,6 +527,8 @@ struct Unseen {
     ui_ran: bool,
     /// Passes in a row that ended without a `ui`.
     passes: u32,
+    /// `logic` already let go of held controls in this pass.
+    released: bool,
 }
 
 /// What a `logic` call should do about a window that isn't being drawn.
@@ -541,9 +543,12 @@ struct UnseenWork {
 }
 
 impl Unseen {
-    /// A `ui` pass ran.
-    fn ui(&mut self) {
+    /// A `ui` pass runs. True when it should let go of controls that were not drawn last
+    /// time; not when this pass's `logic` did so already: doing it twice, with nothing
+    /// drawn in between, lets go of one that is still held.
+    fn ui(&mut self) -> bool {
         self.ui_ran = true;
+        !std::mem::replace(&mut self.released, false)
     }
 
     /// A `logic` call began. `reported`: the system says the window is hidden, so no
@@ -554,9 +559,10 @@ impl Unseen {
         } else {
             self.passes = self.passes.saturating_add(1);
         }
+        self.released = reported || self.passes >= 2;
         UnseenWork {
             upkeep: reported || self.passes >= 1,
-            release: reported || self.passes >= 2,
+            release: self.released,
         }
     }
 }
@@ -4602,7 +4608,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.unseen.ui();
+        let release = self.unseen.ui();
         let ctx = ui.ctx().clone();
         self.poll_devices();
         // The sign-in form: the whole window when nothing is signed in, else a window over
@@ -4697,7 +4703,7 @@ impl eframe::App for App {
             self.enter_playback();
         }
         let mut actions = Vec::new();
-        self.before_drawing(&ctx, true);
+        self.before_drawing(&ctx, release);
         if !self.flash.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -4733,6 +4739,11 @@ impl eframe::App for App {
                 .resizable(true)
                 .default_size(200.0)
                 .show(ui, |ui| self.sidebar(ui, &mut actions));
+        }
+        if !self.panel_open
+            && let Some(pb) = &mut self.playback
+        {
+            pb.event_list_closed();
         }
         if self.panel_open {
             let rows = self.event_rows();
@@ -4979,7 +4990,7 @@ mod tests {
     fn unseen_after(passes: &str, reported: bool) -> Vec<UnseenWork> {
         let mut unseen = Unseen {
             ui_ran: true,
-            passes: 0,
+            ..Default::default()
         };
         passes
             .chars()
@@ -5027,6 +5038,36 @@ mod tests {
         // missed upkeep is made up, but a pan/tilt move being held is not cut.
         assert_eq!(unseen_after("ulu", false), [IDLE, IDLE, UPKEEP]);
         assert_eq!(unseen_after("uluu", false)[3], IDLE);
+    }
+
+    /// Whether a control held since the first pass is still held after `passes`: what
+    /// `release_if_unseen` of the pan/tilt pad and of talk does.
+    fn still_held_after(passes: &str) -> bool {
+        let mut unseen = Unseen::default();
+        let (mut seen, mut held) = (false, true);
+        let mut let_go = |seen: &mut bool| held &= std::mem::replace(seen, false);
+        for (i, pass) in passes.chars().enumerate() {
+            if unseen.logic(false).release {
+                let_go(&mut seen);
+            }
+            if pass == 'u' {
+                // Nothing was held before the first pass drew it.
+                if unseen.ui() && i > 0 {
+                    let_go(&mut seen);
+                }
+                seen = true;
+            }
+        }
+        held
+    }
+
+    #[test]
+    fn two_late_redraws_do_not_let_go_of_a_held_control() {
+        assert!(still_held_after("uuuu"));
+        assert!(still_held_after("ulluu"));
+        assert!(still_held_after("ulluullu"));
+        // Out of sight for good.
+        assert!(!still_held_after("ullll"));
     }
 
     #[test]

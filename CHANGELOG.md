@@ -24,6 +24,12 @@
 - The marker follows the camera you clicked, and a camera that has to skip ahead no longer
   takes the other tiles' clock with it.
 
+### Playback and window
+- Holding pan/tilt or talk is no longer cut short when the window is slow to redraw.
+- Playback opened from a page without cameras shows a camera instead of an empty tile.
+- The event list scrolls to the time you clicked even if its events were still loading, and
+  ±30 s leaves it where you scrolled it.
+
 ## 0.6.1 (2026-12-25)
 
 ### What's new
