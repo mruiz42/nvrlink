@@ -74,7 +74,8 @@ pub struct Evidence {
     pub test: bool,
     /// When it was judged (for "2 s ago" and fading).
     pub at: Instant,
-    /// Device-local seconds, for the file name of a saved picture.
+    /// When its picture was taken, in device-local seconds: shown, and in the file name of a
+    /// saved picture.
     pub wall: i64,
     pub via: &'static str,
     pub total_ms: u32,

@@ -411,6 +411,10 @@ struct Crop {
 /// height (at least [`MIN_CROP`], at most the frame's height), centred on it and kept inside
 /// the frame, taken from the frame at its native resolution: an object 20 px tall in a sub
 /// stream, or 80 px in a main stream, becomes a big one for the detector.
+///
+/// Something that moved far leaves two regions: where it is in this frame and where it is in
+/// the neighbour. Only the first differs from the frame on the other side as well, so those
+/// regions get their crops first.
 fn plan_crops(
     frames: &[CheckFrame],
     i: usize,
@@ -426,6 +430,21 @@ fn plan_crops(
         grids[a].clone().expect("filled above"),
         grids[b].clone().expect("filled above"),
     ];
+    let mut areas = regions(&pair, &RegionParams::DEFAULT);
+    if i > 0 && i + 1 < frames.len() {
+        let before = grid_of(frames, i - 1, grids)?.clone();
+        let other = regions(
+            &[before, grid_of(frames, i, grids)?.clone()],
+            &RegionParams::DEFAULT,
+        );
+        let here = |r: &[f32; 4]| {
+            other
+                .iter()
+                .any(|o| r[0] < o[2] && o[0] < r[2] && r[1] < o[3] && o[1] < r[3])
+        };
+        // Stable: biggest first within each group, as `regions` has them.
+        areas.sort_by_key(|r| !here(r));
+    }
     let (fw, fh) = (frames[i].image.width(), frames[i].image.height());
     let explained: Vec<[f32; 4]> = found
         .iter()
@@ -433,7 +452,7 @@ fn plan_crops(
         .map(|f| norm(f.det.bbox, fw, fh))
         .collect();
     let mut out = Vec::new();
-    for r in regions(&pair, &RegionParams::DEFAULT) {
+    for r in areas {
         if out.len() >= cfg.crops.max_per_frame {
             break;
         }
@@ -651,7 +670,8 @@ fn judge_track(lumas: &[Luma], entries: &mut [Entry], infos: &[FrameInfo], p: &T
         for &(f, k) in &track.members {
             let e = &mut entries[index[f][k]];
             e.ev.track = Some(track.id);
-            e.ev.moved = Some(track.shift);
+            // Seen once, it has nowhere to have moved from.
+            e.ev.moved = (track.members.len() > 1).then_some(track.shift);
             let keep =
                 moving || (track.members.len() == 1 && solo_moved(lumas, e.px, f, &mut global));
             if !keep {
@@ -1361,5 +1381,36 @@ mod tests {
             crop_around([0.5, 0.5, 0.6, 0.6], 200, 100),
             [60, 0, 160, 100]
         );
+    }
+
+    #[test]
+    fn crops_go_first_to_where_the_object_is() {
+        // A small block that is somewhere else entirely in every frame.
+        let at = [(40, 40), (500, 40), (300, 300), (60, 300)];
+        let pics: Vec<Vec<u8>> = at.iter().map(|&b| big_pics(1, &[b]).remove(0)).collect();
+        let frames = big_frames(&pics);
+        let mut cfg = tracked();
+        cfg.crops.max_per_frame = 1;
+        let mut grids = vec![None; frames.len()];
+        // The first and last frame have one neighbour and can't tell.
+        for (i, &(x, y)) in at.iter().enumerate().take(at.len() - 1).skip(1) {
+            let crops = plan_crops(&frames, i, &mut grids, &[], &cfg).unwrap();
+            assert_eq!(crops.len(), 1);
+            let (x, y) = (x as f32, y as f32);
+            let r = crops[0].region;
+            assert!(
+                r[0] <= x + 10.0 && x + 10.0 <= r[2] && r[1] <= y + 10.0 && y + 10.0 <= r[3],
+                "frame {i}: {r:?} is not around {x},{y}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_box_seen_once_has_no_movement_to_report() {
+        let p = pics(&[50, 90, 90]);
+        let once = vec![vec![det(Label::Vehicle, 0.9, BIG)], vec![], vec![]];
+        let r = run(&Fake::new(once), &frames(&p), &tracked(), &never).unwrap();
+        assert_eq!(r.boxes.len(), 1);
+        assert_eq!(r.boxes[0].moved, None);
     }
 }

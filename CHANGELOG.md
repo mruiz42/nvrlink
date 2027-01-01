@@ -43,6 +43,11 @@
   last one it lists.
 - Connections over UDP (not used for a recorder on your network): a stray packet no longer ends
   them, and a stream no longer gets stuck when many packets arrive out of order.
+- **Always watch** no longer takes a camera changing its stream for movement.
+- Checks look first at where something is, not where it was a moment ago, and leave out
+  pictures of another shape when a camera changes its stream during one.
+- The time in the Detection window, and in the name of a saved picture, is when the picture was
+  taken, not when the check was done.
 
 ## 0.6.2 (unreleased)
 

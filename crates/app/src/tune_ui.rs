@@ -293,7 +293,10 @@ fn stream_row(ui: &mut Ui, labels: &mut Labels, key: &str) {
             });
     })
     .response
-    .on_hover_text("The stream a check reads when the camera isn't on screen");
+    .on_hover_text(
+        "The stream a check reads when the camera isn't on screen. With \"Always watch\" on, \
+         checks read the sub stream that is already running.",
+    );
 }
 
 /// Switch one kind of the camera's own alert kinds (it gets its own, starting from the
