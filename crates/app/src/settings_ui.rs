@@ -1,6 +1,8 @@
 //! The full-screen Settings page: a section list on the left, the section on the right.
 //! Changes apply immediately; the app saves them with the window state.
 
+use std::time::Duration;
+
 use eframe::egui::{self, Color32, RichText, vec2};
 
 use detect::{MODELS, ModelSpec};
@@ -140,6 +142,8 @@ pub struct DeviceRow {
     pub storage: Option<crate::storage::Reading>,
     /// How restarting it went, if that was asked for.
     pub restart: Option<crate::restart::Outcome>,
+    /// Its clock (connected devices only).
+    pub clock: Option<crate::device_clock::Reading>,
 }
 
 /// How a device's encryption is listed, with the tooltip that explains it; `None` when not
@@ -203,6 +207,10 @@ pub enum Action {
     Restart(String),
     /// Read a device's disks again (key prefix).
     ReadStorage(String),
+    /// Read a device's clock again (key prefix).
+    ReadClock(String),
+    /// Set a device's clock (key prefix), with its jump if that is to be asked about first.
+    SetClock(String, Option<crate::device_clock::Jump>),
     /// Drop the device's encryption exception (key prefix).
     ForgetUnencrypted(String),
     /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
@@ -378,6 +386,9 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
                     }
                 });
             });
+            if let Some(reading) = &d.clock {
+                device_clock(ui, &d.prefix, reading, action);
+            }
             if let Some(reading) = &d.storage
                 && storage(ui, &d.prefix, reading)
             {
@@ -452,6 +463,79 @@ fn restart_button(ui: &mut egui::Ui, d: &DeviceRow, action: &mut Option<Action>)
         ui.colored_label(ERROR_TEXT, "Not restarted")
             .on_hover_text(why);
     }
+}
+
+/// A device's clock, under its row, running.
+fn device_clock(
+    ui: &mut egui::Ui,
+    prefix: &str,
+    reading: &crate::device_clock::Reading,
+    action: &mut Option<Action>,
+) {
+    let again = |ui: &mut egui::Ui, action: &mut Option<Action>| {
+        if ui
+            .small_button("⟳")
+            .on_hover_text("Read the clock again")
+            .clicked()
+        {
+            *action = Some(Action::ReadClock(prefix.to_owned()));
+        }
+    };
+    ui.indent(("clock", prefix), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let Some(c) = &reading.clock else {
+                match &reading.failed {
+                    Some(why) => {
+                        ui.weak("Clock: the device doesn't say").on_hover_text(why);
+                        again(ui, action);
+                    }
+                    None => {
+                        ui.weak("Clock: reading…");
+                    }
+                }
+                return;
+            };
+            // It shows seconds.
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            let zone = match c.computer_zone() {
+                Some(here) => format!("{}, here {here}", c.zone_text()),
+                None => c.zone_text(),
+            };
+            ui.weak(format!("Clock: {} ({zone})", c.text()))
+                .on_hover_text("The time the device writes into the picture and its recordings");
+            again(ui, action);
+            if let Some(off) = c.off_by() {
+                ui.colored_label(WARNING_TEXT, format!("⚠ {off}"))
+                    .on_hover_text("Compared with this computer's clock, zones taken into account");
+            }
+            if let Some(zone) = c.wrong_zone() {
+                ui.colored_label(WARNING_TEXT, format!("⚠ its zone is set to {zone}"))
+                    .on_hover_text(
+                        "It shows the time here, but not the time of the zone set in it. nvrlink \
+                         goes by what it shows. You can change the zone in Reolink's app.",
+                    );
+            }
+            if reading.busy {
+                ui.spinner();
+                return;
+            }
+            let button = egui::Button::new("Set to this computer's time").small();
+            let clicked = ui
+                .add_enabled(!c.view_only, button)
+                .on_hover_text(
+                    "Sets only the clock. The device keeps its own zone, so it shows the right \
+                     time there.",
+                )
+                .on_disabled_hover_text("The user you are signed in as may not change it")
+                .clicked();
+            if clicked {
+                *action = Some(Action::SetClock(prefix.to_owned(), c.big_jump()));
+            }
+            if let Some(why) = &reading.failed {
+                ui.colored_label(ERROR_TEXT, "Not set").on_hover_text(why);
+            }
+        });
+    });
 }
 
 /// A device's disks, under its row. True when they are to be read again.

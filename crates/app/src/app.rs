@@ -185,11 +185,13 @@ enum Ask {
     SignOut,
     Remove,
     Restart,
+    /// Set its clock, which jumps.
+    SetClock(crate::device_clock::Jump),
 }
 
-/// Sign out, Remove device or Restart, asked for from the sidebar or Settings and done only
-/// once the user confirms (one mis-click would otherwise delete a saved password and the
-/// device's place in the layouts, or stop its recording).
+/// Sign out, Remove device, Restart or a jump of the clock, asked for from the sidebar or
+/// Settings and done only once the user confirms (one mis-click would otherwise delete a
+/// saved password and the device's place in the layouts, or stop or mix up its recording).
 struct Confirm {
     /// The device's key prefix.
     prefix: String,
@@ -200,8 +202,16 @@ struct Confirm {
 
 impl Confirm {
     /// The question, what it does, and the button that does it.
-    fn text(&self) -> (String, &'static str, &'static str) {
-        match self.what {
+    fn text(&self) -> (String, String, &'static str) {
+        let (question, detail, verb) = match self.what {
+            Ask::SetClock(jump) => {
+                let detail = crate::device_clock::jump_text(jump, crate::clock::computer_offset());
+                return (
+                    format!("Set the clock of {}?", self.title),
+                    detail,
+                    "Set the clock",
+                );
+            }
             Ask::Remove => (
                 format!("Remove {}?", self.title),
                 "This signs out, deletes its saved password from the system keychain, and \
@@ -220,7 +230,8 @@ impl Confirm {
                  That can take a few minutes.",
                 "Restart",
             ),
-        }
+        };
+        (question, detail.to_owned(), verb)
     }
 }
 
@@ -479,6 +490,8 @@ pub struct App {
     /// The devices' disks, while Settings → Devices is open.
     storage: crate::storage::Storage,
     restarts: crate::restart::Restarts,
+    /// The devices' clocks, while Settings → Devices is open.
+    clocks: crate::device_clock::Clocks,
     stream_override: Option<StreamKind>,
     hw: HwMode,
     repaint: Repaint,
@@ -840,6 +853,7 @@ impl App {
             camera_settings: None,
             storage: Default::default(),
             restarts: Default::default(),
+            clocks: Default::default(),
             stream_override: init.stream_override,
             hw: init.hw,
             repaint: init.repaint,
@@ -1406,10 +1420,12 @@ impl App {
         }
     }
 
-    /// Ask the connected devices for their disks when Settings → Devices is first shown.
-    fn sync_storage(&mut self, listed: &[SidebarDevice]) {
+    /// Ask the connected devices for their disks and clocks when Settings → Devices is first
+    /// shown.
+    fn sync_device_pages(&mut self, listed: &[SidebarDevice]) {
         if self.settings_section != settings_ui::Section::Account {
             self.storage = Default::default();
+            self.clocks.leave();
             return;
         }
         let connected = |p: &str| {
@@ -1417,7 +1433,9 @@ impl App {
             all.any(|d| d.prefix == p && matches!(d.state, DeviceState::Connected))
         };
         let mut storage = std::mem::take(&mut self.storage);
+        let mut clocks = std::mem::take(&mut self.clocks);
         storage.retain(connected);
+        clocks.retain(connected);
         for d in listed.iter().filter(|d| connected(&d.prefix)) {
             storage.read(self.rt.handle(), &self.repaint, &d.prefix, || {
                 if self.fake.is_some() {
@@ -1426,8 +1444,49 @@ impl App {
                 self.device_opts(&d.prefix)
                     .map(crate::storage::Source::Device)
             });
+            clocks.read(self.rt.handle(), &self.repaint, &d.prefix, || {
+                self.clock_source(&d.prefix)
+            });
         }
         self.storage = storage;
+        self.clocks = clocks;
+    }
+
+    fn clock_source(&self, prefix: &str) -> Option<crate::device_clock::Source> {
+        if self.fake.is_some() {
+            return Some(crate::device_clock::sample(self.is_recorder(prefix)));
+        }
+        self.device_opts(prefix)
+            .map(crate::device_clock::Source::Device)
+    }
+
+    /// Set a signed-in device's clock. `agreed`: the user said yes to a big jump.
+    fn set_clock(&mut self, prefix: &str, agreed: bool) {
+        // Signed out meanwhile: nothing to set.
+        let Some(source) = self.clock_source(prefix) else {
+            return;
+        };
+        self.clocks
+            .set(self.rt.handle(), &self.repaint, prefix, source, agreed);
+    }
+
+    /// A device's times mean something else since its clock was set: what playback has looked
+    /// up is out of date, and what it plays is placed by the old time.
+    fn follow_set_clocks(&mut self) {
+        // All of them, not only the first.
+        let moved = self.devices.iter().filter(|d| d.guard.take_offset_moved());
+        if moved.count() == 0 {
+            return;
+        }
+        log::info!("a device's clock was set: playback starts again");
+        self.running.retain(|key, r| {
+            let keep = !key.contains('@');
+            if !keep {
+                r.tile.stop();
+            }
+            keep
+        });
+        self.reset_playback();
     }
 
     /// Restart a signed-in device: the user has said yes.
@@ -1456,7 +1515,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let listed = self.sidebar_devices();
-        self.sync_storage(&listed);
+        self.sync_device_pages(&listed);
         let devices: Vec<settings_ui::DeviceRow> = listed
             .iter()
             .map(|d| settings_ui::DeviceRow {
@@ -1480,6 +1539,7 @@ impl App {
                     .any(|k| k.allow_unencrypted && device_prefix(&k.host, k.port) == d.prefix),
                 storage: self.storage.get(&d.prefix),
                 restart: self.restarts.get(&d.prefix),
+                clock: self.clocks.get(&d.prefix),
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
@@ -1581,6 +1641,11 @@ impl App {
                 self.ask_confirm(prefix, Ask::Restart);
             }
             Some(settings_ui::Action::ReadStorage(prefix)) => self.storage.forget(&prefix),
+            Some(settings_ui::Action::ReadClock(prefix)) => self.clocks.forget(&prefix),
+            Some(settings_ui::Action::SetClock(prefix, None)) => self.set_clock(&prefix, false),
+            Some(settings_ui::Action::SetClock(prefix, Some(jump))) => {
+                self.ask_confirm(prefix, Ask::SetClock(jump));
+            }
             Some(settings_ui::Action::ClearPins) => self.arrangement.pins.clear(),
             Some(settings_ui::Action::Pin(k, Some(p))) => {
                 self.arrangement.pins.insert(k, p);
@@ -3357,14 +3422,18 @@ impl App {
         });
     }
 
-    /// The Sign out / Remove device / Restart question, while one is pending: a modal over the
-    /// window. Escape or a click outside cancels it.
+    /// The question of [`Confirm`], while one is pending: a modal over the window. Escape or
+    /// a click outside cancels it.
     fn show_confirm(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
         let (question, detail, verb) = c.text();
-        let answer = ask(ctx, &question, detail, verb);
+        let answer = ask(ctx, &question, &detail, verb);
         if answer == Some(true) {
             let Some(c) = self.confirm.take() else { return };
+            if let Ask::SetClock(_) = c.what {
+                self.set_clock(&c.prefix, true);
+                return;
+            }
             if c.what == Ask::Restart {
                 self.restart_device(&c.prefix);
                 return;
@@ -4758,6 +4827,7 @@ impl App {
     /// [`UnseenWork::release`]).
     fn before_drawing(&mut self, ctx: &egui::Context, release: bool) {
         self.take_names();
+        self.follow_set_clocks();
         self.sync_alert_service();
         self.sync_labels(ctx);
         self.process_alerts();
@@ -5031,6 +5101,7 @@ impl eframe::App for App {
         // (A change already asked for is still made.)
         self.camera_settings = None;
         self.storage = Default::default();
+        self.clocks.leave();
         if self.playback_on {
             let cams = self.cameras();
             let rows = self.visible_rows();
@@ -5455,6 +5526,14 @@ mod tests {
         assert_eq!(q, "Restart Garage (192.0.2.10)?");
         assert!(detail.contains("records nothing"));
         assert_eq!(verb, "Restart");
+        let c = Confirm {
+            what: Ask::SetClock(crate::device_clock::Jump { by: 754, offset: 0 }),
+            ..c
+        };
+        let (q, detail, verb) = c.text();
+        assert_eq!(q, "Set the clock of Garage (192.0.2.10)?");
+        assert!(detail.contains("12 min 34 s forward"));
+        assert_eq!(verb, "Set the clock");
     }
 
     #[test]

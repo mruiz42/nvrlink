@@ -10,6 +10,7 @@ mod changelog;
 mod clips;
 mod clock;
 mod creds;
+mod device_clock;
 mod discover;
 mod evidence;
 mod evidence_ui;

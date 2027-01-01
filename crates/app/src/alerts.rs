@@ -306,8 +306,6 @@ pub struct AlertService {
     rx: Receiver<Edge>,
     source: Arc<Mutex<Source>>,
     stop: Arc<AtomicBool>,
-    /// The device's UTC offset, once known.
-    offset: Arc<std::sync::atomic::AtomicI64>,
     /// Built-in AI per channel, read once per session (empty until then).
     ai_caps: Arc<Mutex<HashMap<u8, AiCaps>>>,
 }
@@ -329,11 +327,9 @@ impl AlertService {
         let (tx, rx) = channel();
         let source = Arc::new(Mutex::new(Source::Connecting));
         let stop = Arc::new(AtomicBool::new(false));
-        let offset = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let ai_caps = Arc::new(Mutex::new(HashMap::new()));
         let task = Task {
             ai_caps: ai_caps.clone(),
-            offset: offset.clone(),
             opts,
             channels,
             tx,
@@ -346,21 +342,13 @@ impl AlertService {
             rx,
             source,
             stop,
-            offset,
             ai_caps,
         }
     }
 
     /// Edges received since the last call, in display time.
     pub fn drain(&self) -> Vec<Edge> {
-        let shift = self.offset.load(Ordering::Relaxed) - clock::display_offset();
-        self.rx
-            .try_iter()
-            .map(|mut e| {
-                e.at -= shift;
-                e
-            })
-            .collect()
+        self.rx.try_iter().collect()
     }
 
     /// Which channels have the recorder's own AI (look up with [`caps_of`]).
@@ -380,7 +368,6 @@ impl AlertService {
 
 struct Task {
     ai_caps: Arc<Mutex<HashMap<u8, AiCaps>>>,
-    offset: Arc<std::sync::atomic::AtomicI64>,
     opts: LiveOpts,
     channels: Vec<u8>,
     tx: Sender<Edge>,
@@ -449,10 +436,19 @@ impl Task {
         (self.repaint)();
     }
 
-    /// Send edges to the UI. False once the UI side is gone.
-    fn send(&self, edges: impl IntoIterator<Item = Edge>) -> bool {
+    /// The device's offset when it is no longer `offset`: its clock was set, or a new
+    /// sign-in read it again.
+    fn new_offset(&self, offset: i64) -> Option<i64> {
+        self.opts.guard.offset().filter(|o| *o != offset)
+    }
+
+    /// Send edges, in the time of a device at `offset`, to the UI in display time. False
+    /// once the UI side is gone.
+    fn send(&self, edges: impl IntoIterator<Item = Edge>, offset: i64) -> bool {
+        let shift = offset - clock::display_offset();
         let mut any = false;
-        for e in edges {
+        for mut e in edges {
+            e.at -= shift;
             if self.tx.send(e).is_err() {
                 return false;
             }
@@ -484,7 +480,7 @@ impl Task {
                     origin: Origin::Camera,
                 })
                 .collect();
-            if !self.send(ends) {
+            if !self.send(ends, state.offset) {
                 return;
             }
             match r {
@@ -514,9 +510,8 @@ impl Task {
         state.offset = pipeline::device_offset(&self.opts.guard, &cam)
             .await?
             .unwrap_or(0);
-        let offset = state.offset;
+        let mut offset = state.offset;
         clock::adopt_display_offset(offset);
-        self.offset.store(offset, Ordering::Relaxed);
         let caps = self.read_ai_caps(&cam).await;
         let mut pushes = cam.listen_alarms().await?;
         self.set_source(Source::Push);
@@ -535,6 +530,10 @@ impl Task {
             }
             tokio::select! {
                 msg = pushes.recv() => {
+                    if let Some(o) = self.new_offset(offset) {
+                        (offset, state.offset) = (o, o);
+                        classify.clear(); // it waits under the old time
+                    }
                     let updates = match msg {
                         Some(Ok(u)) => u,
                         Some(Err(e)) => return Err(e.into()),
@@ -577,7 +576,7 @@ impl Task {
                     }
                     edges.extend(extra);
                     state.apply(&edges);
-                    if !self.send(edges) {
+                    if !self.send(edges, offset) {
                         return Ok(());
                     }
                 }
@@ -586,9 +585,13 @@ impl Task {
                     if cam.is_closed() {
                         anyhow::bail!("connection closed");
                     }
+                    if let Some(o) = self.new_offset(offset) {
+                        (offset, state.offset) = (o, o);
+                        classify.clear();
+                    }
                     if !got_push && subscribed.elapsed() > PUSH_TIMEOUT {
                         self.set_source(Source::Polling);
-                        return self.poll(&cam, offset, state).await;
+                        return self.poll(&cam, state).await;
                     }
                     let due: Vec<(u8, i64)> = classify
                         .iter()
@@ -625,7 +628,7 @@ impl Task {
                             }
                         }
                         state.apply(&edges);
-                        if !self.send(edges) {
+                        if !self.send(edges, offset) {
                             return Ok(());
                         }
                     }
@@ -674,13 +677,18 @@ impl Task {
 
     /// Fallback without pushes: check today's events every [`POLL_EVERY`] and report the
     /// new ones. `Ok` only when stopped.
-    async fn poll(&self, cam: &BcCamera, offset: i64, state: &mut State) -> anyhow::Result<()> {
+    async fn poll(&self, cam: &BcCamera, state: &mut State) -> anyhow::Result<()> {
         let mut seen: HashSet<(u8, Kind, i64)> = HashSet::new();
         let mut first = true;
         loop {
             if self.stopped() {
                 return Ok(());
             }
+            if let Some(o) = self.new_offset(state.offset) {
+                state.offset = o;
+                first = true; // other times are searched now: learn what is there
+            }
+            let offset = state.offset;
             let now = clock::now_local(offset);
             // Only the last few minutes: new events start within them, and searching the
             // whole day would grow heavier with every event.
@@ -716,7 +724,7 @@ impl Task {
             }
             first = false;
             state.connected = true; // a search round worked
-            if !self.send(edges) {
+            if !self.send(edges, offset) {
                 return Ok(());
             }
             let wake = Instant::now() + POLL_EVERY;
@@ -751,6 +759,52 @@ mod tests {
         }
         assert_eq!(tries, 15, "every 2 s for 30 s");
         assert!(now - t0 <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn alerts_follow_a_clock_that_is_set() {
+        let guard = pipeline::LoginGuard::new(false);
+        let (tx, rx) = channel();
+        let task = Task {
+            ai_caps: Default::default(),
+            opts: LiveOpts {
+                host: [192, 0, 2, 10].into(),
+                port: 9000,
+                user: "admin".into(),
+                password: Arc::default(),
+                channel: 0,
+                stream: bc::bc_protocol::StreamKind::Sub,
+                handle: None,
+                guard: guard.clone(),
+            },
+            channels: vec![0],
+            tx,
+            source: Arc::new(Mutex::new(Source::Push)),
+            stop: Arc::default(),
+            repaint: Arc::new(|| {}),
+        };
+        guard.set_offset(3600);
+        assert_eq!(task.new_offset(3600), None);
+        guard.set_offset(7200);
+        assert_eq!(task.new_offset(3600), Some(7200));
+        // While it is being read again there is nothing better than the old one.
+        guard.set_offset(i64::MIN);
+        assert_eq!(task.new_offset(3600), None);
+        // The same moment, sent before and after: the same display time.
+        let edge = |at| Edge {
+            channel: 0,
+            kind: Kind::Motion,
+            active: true,
+            at,
+            origin: Origin::Camera,
+        };
+        assert!(task.send([edge(10_000 + 3600)], 3600));
+        assert!(task.send([edge(10_000 + 7200)], 7200));
+        let want = 10_000 + clock::display_offset();
+        assert_eq!(
+            rx.try_iter().map(|e| e.at).collect::<Vec<_>>(),
+            [want, want]
+        );
     }
 
     #[test]

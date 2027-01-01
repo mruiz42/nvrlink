@@ -40,7 +40,7 @@ impl Target {
         let cam = pipeline::connect(o).await?;
         // Without an answer the device decides.
         let info = tokio::time::timeout(REPLY, cam.get_abilityinfo()).await;
-        if matches!(info, Ok(Ok(info)) if may_not(&info, o.channel)) {
+        if matches!(info, Ok(Ok(info)) if view_only(&info, o.channel, "reboot")) {
             anyhow::bail!("the user you are signed in as may not restart it");
         }
         match tokio::time::timeout(REPLY, cam.restart()).await {
@@ -56,10 +56,14 @@ impl Target {
     }
 }
 
-/// The ability info says this login can see the restart function but not use it.
-fn may_not(info: &AbilityInfo, channel: u8) -> bool {
+/// The ability info says this login can see `function` of the device but not use it.
+pub(crate) fn view_only(info: &AbilityInfo, channel: u8, function: &str) -> bool {
     let listed = abilities(&[&info.system], channel, false);
-    listed.contains(&"reboot_ro") && !listed.contains(&"reboot_rw")
+    let has = |right: &str| {
+        let mut all = listed.iter();
+        all.any(|a| a.strip_suffix(right) == Some(function))
+    };
+    has("_ro") && !has("_rw")
 }
 
 /// The restarts asked for since the app was started, by the device's key prefix.
@@ -162,9 +166,10 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(may_not(&info("general_ro, reboot_ro"), 0));
-        assert!(!may_not(&info("general_rw, reboot_rw"), 0));
+        assert!(view_only(&info("general_rw, reboot_ro"), 0, "reboot"));
+        assert!(!view_only(&info("general_ro, reboot_rw"), 0, "reboot"));
+        assert!(view_only(&info("general_ro, reboot_rw"), 0, "general"));
         // Nothing said about it: the device decides.
-        assert!(!may_not(&info("general_ro"), 0));
+        assert!(!view_only(&info("general_ro"), 0, "reboot"));
     }
 }

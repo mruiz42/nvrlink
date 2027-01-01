@@ -277,6 +277,47 @@ impl BcCamera {
 	}
 }
 
+impl Dst {
+	/// How many seconds this schedule adds at the moment a clock without daylight saving
+	/// shows `standard` (seconds since 1970 as that clock counts them). None when the
+	/// device doesn't say enough to tell (nvrlink patch).
+	pub fn seconds_at(&self, standard: i64) -> Option<i64> {
+		match self.enable? {
+			0 => return Some(0),
+			1 => {}
+			_ => return None,
+		}
+		let added = i64::from(self.offset?) * 3600;
+		let at = |secs| {
+			let t = OffsetDateTime::from_unix_timestamp(secs).ok()?;
+			Some(PrimitiveDateTime::new(t.date(), t.time()))
+		};
+		let (without, with) = (at(standard)?, at(standard + added)?);
+		// An unreadable schedule would count as "off" below.
+		dst_transition_for_year(
+			without.year(),
+			self.start_month,
+			self.start_week_index,
+			self.start_weekday.as_deref(),
+			self.start_hour,
+			self.start_minute,
+			self.start_second,
+		)?;
+		dst_transition_for_year(
+			without.year(),
+			self.end_month,
+			self.end_week_index,
+			self.end_weekday.as_deref(),
+			self.end_hour,
+			self.end_minute,
+			self.end_second,
+		)?;
+		// It starts by the clock without it and ends by the clock with it.
+		let on = dst_offset_seconds(self, without) != 0 && dst_offset_seconds(self, with) != 0;
+		Some(if on { added } else { 0 })
+	}
+}
+
 /// Compute the DST offset (in seconds) the camera will apply to a
 /// displayed local time at `instant_local`, given its `<Dst>` config.
 ///
@@ -1278,6 +1319,52 @@ mod tests {
 		assert_eq!(dst_offset_seconds(&dst, november), 3600);
 		assert_eq!(dst_offset_seconds(&dst, january), 3600);
 		assert_eq!(dst_offset_seconds(&dst, june), 0);
+	}
+
+	#[test]
+	fn daylight_saving_is_told_from_the_clock_without_it() {
+		let secs = |month, day, hour, minute| {
+			Date::from_calendar_date(2026, month, day)
+				.unwrap()
+				.with_hms(hour, minute, 0)
+				.unwrap()
+				.assume_utc()
+				.unix_timestamp()
+		};
+		use time::Month::*;
+		let eu = eu_dst_one_hour();
+		assert_eq!(eu.seconds_at(secs(July, 1, 12, 0)), Some(3600));
+		assert_eq!(eu.seconds_at(secs(December, 1, 12, 0)), Some(0));
+		// To the minute: on at 2:00 without it, off at 3:00 with it, which is 2:00 without.
+		assert_eq!(eu.seconds_at(secs(March, 29, 1, 59)), Some(0));
+		assert_eq!(eu.seconds_at(secs(March, 29, 2, 0)), Some(3600));
+		assert_eq!(eu.seconds_at(secs(October, 25, 1, 59)), Some(3600));
+		assert_eq!(eu.seconds_at(secs(October, 25, 2, 0)), Some(0));
+		// South: October to April.
+		let south = Dst {
+			start_month: Some(10),
+			start_week_index: Some(1),
+			end_month: Some(4),
+			end_week_index: Some(1),
+			..eu_dst_one_hour()
+		};
+		assert_eq!(south.seconds_at(secs(January, 1, 0, 0)), Some(3600));
+		assert_eq!(south.seconds_at(secs(December, 31, 23, 30)), Some(3600));
+		assert_eq!(south.seconds_at(secs(July, 1, 12, 0)), Some(0));
+		assert_eq!(south.seconds_at(secs(April, 5, 1, 59)), Some(3600));
+		assert_eq!(south.seconds_at(secs(April, 5, 2, 0)), Some(0));
+		assert_eq!(south.seconds_at(secs(October, 4, 1, 59)), Some(0));
+		assert_eq!(south.seconds_at(secs(October, 4, 2, 0)), Some(3600));
+		// Off, and not known.
+		let with = |enable, end_weekday: Option<&str>| Dst {
+			enable,
+			end_weekday: end_weekday.map(str::to_owned),
+			..eu_dst_one_hour()
+		};
+		let july = secs(July, 1, 12, 0);
+		assert_eq!(with(Some(0), None).seconds_at(july), Some(0));
+		assert_eq!(with(Some(1), None).seconds_at(july), None);
+		assert_eq!(with(None, Some("Sunday")).seconds_at(july), None);
 	}
 
 	#[test]

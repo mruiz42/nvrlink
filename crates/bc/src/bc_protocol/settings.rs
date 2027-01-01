@@ -77,6 +77,16 @@ impl BcCamera {
 		}
 	}
 
+	/// Write a section about the device as a whole, without a channel. Nothing is read back:
+	/// a clock runs on, so its caller has to judge what it then shows.
+	pub async fn write_device_setting(&self, set_id: u32, xml: String) -> Result<()> {
+		let mut set = self.setting_message(set_id, self.new_message_num(), Some(xml));
+		if let BcBody::ModernMsg(m) = &mut set.body {
+			m.extension = None;
+		}
+		self.send_write(set).await
+	}
+
 	async fn read_reply(&self, ask: Bc) -> Result<String> {
 		let get_id = ask.meta.msg_id;
 		let connection = self.get_connection();
@@ -144,11 +154,16 @@ impl BcCamera {
 
 	/// Send a whole section. No answer is not an error here: see [`SET_TIMEOUT`].
 	async fn write_setting(&self, set_id: u32, xml: String) -> Result<()> {
+		let set = self.setting_message(set_id, self.new_message_num(), Some(xml));
+		self.send_write(set).await
+	}
+
+	async fn send_write(&self, set: Bc) -> Result<()> {
 		let connection = self.get_connection();
-		let msg_num = self.new_message_num();
-		let mut sub = connection.subscribe(set_id, msg_num).await?;
-		sub.send(self.setting_message(set_id, msg_num, Some(xml)))
+		let mut sub = connection
+			.subscribe(set.meta.msg_id, set.meta.msg_num)
 			.await?;
+		sub.send(set).await?;
 		super::set_helpers::await_set_reply_with_quirk(&mut sub, SET_TIMEOUT).await
 	}
 }
@@ -289,6 +304,30 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock.build().await).await;
 		let got = cam.read_device_setting(MSG_ID_GET_DISKS).await;
 		assert_eq!(got.unwrap(), disks);
+	}
+
+	#[tokio::test]
+	async fn a_device_section_is_written_without_a_channel() {
+		let clock = "<body>\n<SystemGeneral version=\"1.1\" />\n</body>";
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_SET_GENERAL)
+			.reply_with_xml(move |req, xml| {
+				let BcBody::ModernMsg(m) = &req.body else {
+					panic!("a modern message")
+				};
+				assert!(m.extension.is_none());
+				assert_eq!(xml.raw.as_deref(), Some(clock));
+				reply_200_empty(req)
+			})
+			.expect_msg(MSG_ID_SET_GENERAL)
+			.reply_with(|req| reply_err_code(req, 400));
+		let cam = BcCamera::from_mock_connection(mock.build().await).await;
+		let write = || cam.write_device_setting(MSG_ID_SET_GENERAL, clock.into());
+		write().await.unwrap();
+		assert!(matches!(
+			write().await,
+			Err(Error::CameraServiceUnavailable { code: 400, .. })
+		));
 	}
 
 	#[tokio::test]
