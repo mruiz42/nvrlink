@@ -122,6 +122,60 @@ pub fn get(xml: &str, path: &str) -> Option<String> {
 	Some(text.trim().to_owned())
 }
 
+/// The full path of the first element that `tail` names, however deep it is: devices put the
+/// same value in different places. `locate(xml, "sensInfoNew/sensitivityDefault")`.
+pub fn locate(xml: &str, tail: &str) -> Option<String> {
+	let tail: Vec<&str> = tail.split('/').collect();
+	let mut reader = Reader::from_str(xml);
+	// The elements open now below the root, each with its number among those of its name,
+	// and for every level the names seen so far.
+	let mut open: Vec<(String, usize)> = Vec::new();
+	let mut seen: Vec<Vec<String>> = vec![Vec::new()];
+	let mut in_root = false;
+	loop {
+		let event = reader.read_event().ok()?;
+		match event {
+			Event::Start(ref e) | Event::Empty(ref e) => {
+				if !in_root {
+					in_root = true;
+					continue;
+				}
+				let name = String::from_utf8_lossy(e.name().as_ref().as_ref()).into_owned();
+				let level = seen.last_mut()?;
+				let n = level.iter().filter(|s| **s == name).count();
+				level.push(name.clone());
+				open.push((name, n));
+				if open.len() >= tail.len()
+					&& open[open.len() - tail.len()..]
+						.iter()
+						.map(|(n, _)| n.as_str())
+						.eq(tail.iter().copied())
+				{
+					let steps: Vec<String> = open
+						.iter()
+						.map(|(name, n)| match n {
+							0 => name.clone(),
+							n => format!("{name}[{n}]"),
+						})
+						.collect();
+					return Some(steps.join("/"));
+				}
+				if matches!(event, Event::Empty(_)) {
+					open.pop();
+				} else {
+					seen.push(Vec::new());
+				}
+			}
+			Event::End(_) => {
+				open.pop();
+				seen.pop();
+			}
+			Event::Eof => return None,
+			_ => {}
+		}
+	}
+}
+
 /// How many elements the last step of `path` names (its own `[n]` is ignored).
 pub fn count(xml: &str, path: &str) -> usize {
 	let base = match (path.ends_with(']'), path.rfind('[')) {
@@ -227,6 +281,23 @@ mod tests {
 			set(xml, "L/i[1]/n", "z").unwrap(),
 			xml.replace(">b<", ">z<")
 		);
+	}
+
+	#[test]
+	fn a_value_is_found_however_deep_it_is() {
+		let xml = "<?xml version=\"1.0\"?><body><M><list><s><v>1</v></s><s><x/><v>2</v><w>3</w>\
+			</s></list><new><v>4</v></new></M></body>";
+		let at = |tail: &str| {
+			let path = locate(xml, tail)?;
+			Some((path.clone(), get(xml, &path)?))
+		};
+		let found = |p: &str, v: &str| Some((p.to_owned(), v.to_owned()));
+		assert_eq!(at("v"), found("M/list/s/v", "1"));
+		assert_eq!(at("new/v"), found("M/new/v", "4"));
+		assert_eq!(at("w"), found("M/list/s[1]/w", "3"));
+		assert_eq!(at("M/new/v"), found("M/new/v", "4"));
+		assert_eq!(locate(xml, "new/w"), None);
+		assert_eq!(locate(xml, "body"), None, "the root is not a setting");
 	}
 
 	#[test]

@@ -55,10 +55,17 @@ impl BcCamera {
 
 	/// The settings section that message `get_id` reads, as the camera sent it.
 	pub async fn read_setting(&self, get_id: u32) -> Result<String> {
+		self.read_setting_for(get_id, None).await
+	}
+
+	/// The same for a section that the request has to name in `ask`, like the object
+	/// detection of one type.
+	pub async fn read_setting_for(&self, get_id: u32, ask: Option<&str>) -> Result<String> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub = connection.subscribe(get_id, msg_num).await?;
-		sub.send(self.setting_message(get_id, msg_num, None)).await?;
+		sub.send(self.setting_message(get_id, msg_num, ask.map(str::to_owned)))
+			.await?;
 		let reply = tokio::time::timeout(REPLY_TIMEOUT, sub.recv()).await??;
 		if reply.meta.response_code != 200 {
 			return Err(Error::CameraServiceUnavailable {
@@ -84,7 +91,18 @@ impl BcCamera {
 		set_id: u32,
 		edits: &[Edit<'_>],
 	) -> Result<String> {
-		let old = self.read_setting(get_id).await?;
+		self.change_setting_for(get_id, None, set_id, edits).await
+	}
+
+	/// The same for a section that reading has to name (see [`Self::read_setting_for`]).
+	pub async fn change_setting_for(
+		&self,
+		get_id: u32,
+		ask: Option<&str>,
+		set_id: u32,
+		edits: &[Edit<'_>],
+	) -> Result<String> {
+		let old = self.read_setting_for(get_id, ask).await?;
 		let mut new = old.clone();
 		for (path, value) in edits {
 			new = xml_edit::set(&new, path, value)?;
@@ -96,7 +114,7 @@ impl BcCamera {
 		let mut result = Err(Error::Other("the change was not checked"));
 		for wait in READ_BACK {
 			tokio::time::sleep(wait).await;
-			let now = self.read_setting(get_id).await?;
+			let now = self.read_setting_for(get_id, ask).await?;
 			result = match not_applied(&now, edits) {
 				None => return Ok(now),
 				Some(e) => Err(e),
@@ -200,6 +218,23 @@ mod tests {
 			matches!(&e, Error::SettingNotApplied { got, .. } if got == "auto"),
 			"{e}"
 		);
+	}
+
+	#[tokio::test]
+	async fn a_section_can_be_named_in_the_request() {
+		let ask = "<body>\n<AiDetectCfg version=\"1.1\">\n<chn>0</chn>\n<type>people</type>\n\
+			</AiDetectCfg>\n</body>";
+		let people = ask.replace("</type>", "</type>\n<sensitivity>60</sensitivity>");
+		let reply = people.clone();
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_GET_AI_ALARM)
+			.reply_with_xml(move |req, xml| {
+				assert_eq!(xml.raw.as_deref(), Some(ask));
+				reply_200_xml(req, raw(reply))
+			});
+		let cam = BcCamera::from_mock_connection(mock.build().await).await;
+		let got = cam.read_setting_for(MSG_ID_GET_AI_ALARM, Some(ask)).await;
+		assert_eq!(got.unwrap(), people);
 	}
 
 	#[tokio::test]

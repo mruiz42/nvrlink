@@ -102,6 +102,12 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
 - Turn on desktop notifications or a chime, and choose which cameras and kinds alert you,
   in **⚙ Settings → Alerts**.
 
+## Camera settings
+
+- **⚙ Settings → Cameras** (or right-click a camera and choose **Camera settings…**) changes
+  the camera itself: detection sensitivity, lights, picture and recording.
+- Only what your camera reports is shown, and every change is checked with the camera.
+
 ## AI labels
 
 <img src="assets/readme/ai.png" width="340" align="right" alt="The detection window: the camera picture with boxes around cars and a person, and the list of what was found, with scores.">
@@ -170,8 +176,9 @@ How it handles passwords, encryption and logs, and how to report a security prob
 
 ## What's next
 
-The aim: for everyday tasks, you shouldn't need the official app. Next up is camera
-settings from nvrlink (motion sensitivity and zones, AI sensitivity), then device setup.
+The aim: for everyday tasks, you shouldn't need the official app. Next up is
+the rest of the camera settings (motion zones, resolution and bitrate, the name in the
+picture, siren and zoom), then device setup.
 
 Questions, ideas and bugs: [open an issue](https://github.com/mruiz42/nvrlink/issues).
 To build it yourself or help out: [DEVELOPMENT.md](DEVELOPMENT.md) and
