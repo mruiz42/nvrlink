@@ -3124,6 +3124,7 @@ dependencies = [
  "env_logger",
  "get_if_addrs",
  "keyring",
+ "libc",
  "log",
  "notify-rust",
  "png",

@@ -21,6 +21,7 @@ mod logfile;
 mod login;
 mod model;
 mod notify;
+mod open_files;
 mod pipeline;
 mod playback;
 mod ptz;
@@ -239,6 +240,7 @@ fn main() -> Result<()> {
     // First, while this is the only thread (see the function).
     clock::init_display_offset();
     logfile::init();
+    open_files::raise_limit();
     let args = parse_args()?;
     let rt = tokio::runtime::Runtime::new()?;
 
