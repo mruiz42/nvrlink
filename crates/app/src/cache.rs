@@ -2,13 +2,7 @@
 //!
 //! One file per clip, holding the recorder's frames as they were sent, each with its Unix
 //! time. The store is least-recently-used within a fixed cap and deletes only files it wrote
-//! itself. See `openspec/changes/event-reel-2/design.md` for the decisions behind it.
-
-// Nothing calls the cache until event-reel-3 fills it and plays from it; that change removes
-// this allow. It is not limited to non-test builds: `open_default` and `cache_dir` read the
-// real environment, so no test calls them (their logic is tested through `open_apart_from` and
-// `cache_dir_from`).
-#![allow(dead_code)]
+//! itself. `event_clips` fills it and plays from it.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -294,6 +288,7 @@ fn read_head(r: &mut impl Read) -> io::Result<Option<Head>> {
 /// Reads a clip frame by frame. Generic over the source so the format is tested in memory.
 pub struct Reader<R: Read + Seek> {
     r: BufReader<R>,
+    #[cfg(test)]
     key: ClipKey,
     data_start: u64,
     /// Set after an error: the rest of the file can't be trusted.
@@ -310,12 +305,14 @@ impl<R: Read + Seek> Reader<R> {
         let data_start = header_len(&key);
         Ok(Self {
             r,
+            #[cfg(test)]
             key,
             data_start,
             done: false,
         })
     }
 
+    #[cfg(test)]
     pub fn key(&self) -> &ClipKey {
         &self.key
     }
@@ -537,9 +534,6 @@ fn remove_own(dir: &Path, file_name: &str) -> io::Result<Removed> {
 
 // ---- The cache --------------------------------------------------------------------------
 
-/// The size the cache keeps to: 5 GB.
-pub const CAP_BYTES: u64 = 5_000_000_000;
-
 /// What `Cache::reserve` decided.
 enum Reserved {
     /// The same clip is already in the index or being completed.
@@ -574,6 +568,8 @@ struct Clip {
     used: Used,
     /// Readers holding this clip. A pinned clip is never deleted.
     pins: u32,
+    /// To be deleted once nobody reads it, and not offered any more.
+    doomed: bool,
 }
 
 #[derive(Default)]
@@ -608,7 +604,7 @@ impl State {
 
 struct Inner {
     dir: PathBuf,
-    cap: u64,
+    cap: AtomicU64,
     state: Mutex<State>,
     parts: AtomicU64,
 }
@@ -628,6 +624,7 @@ impl Cache {
     /// When `dir` can't be created or listed.
     pub fn open(dir: &Path, cap: u64) -> io::Result<Cache> {
         fs::create_dir_all(dir)?;
+        only_for_this_user(dir);
         let mut state = State::default();
         for entry in fs::read_dir(dir)? {
             let Ok(entry) = entry else {
@@ -657,6 +654,7 @@ impl Cache {
                             size: own.size,
                             used: (own.modified, 0),
                             pins: 0,
+                            doomed: false,
                         },
                     );
                 }
@@ -681,7 +679,7 @@ impl Cache {
         Ok(Cache {
             inner: Arc::new(Inner {
                 dir: dir.to_owned(),
-                cap,
+                cap: AtomicU64::new(cap),
                 state: Mutex::new(state),
                 parts: AtomicU64::new(0),
             }),
@@ -727,9 +725,86 @@ impl Cache {
         self.lock().skipped.extend(still_live);
     }
 
-    /// The bytes the cached clips take.
-    pub fn total_bytes(&self) -> u64 {
-        self.lock().total
+    /// The bytes the cached clips take, and how many there are.
+    pub fn usage(&self) -> (u64, usize) {
+        let state = self.lock();
+        (state.total, state.clips.len())
+    }
+
+    pub fn cap(&self) -> u64 {
+        self.inner.cap.load(Ordering::Relaxed)
+    }
+
+    /// Another size cap in bytes: the least recently used clips go until the rest fits.
+    pub fn set_cap(&self, cap: u64) {
+        self.inner.cap.store(cap, Ordering::Relaxed);
+        let victims = {
+            let mut state = self.lock();
+            let over = state.total.saturating_sub(cap);
+            let names = Self::oldest(&state, over).0;
+            Self::book(&mut state, names)
+        };
+        self.delete_or_keep(victims);
+    }
+
+    /// Deletes every clip of the cameras `which` says yes to. One that is being read goes as
+    /// soon as it is closed, and is not offered any more.
+    pub fn remove_cameras(&self, which: impl Fn(&str) -> bool) {
+        let victims = {
+            let mut state = self.lock();
+            let mut names = Vec::new();
+            for (name, clip) in &mut state.clips {
+                if !which(&clip.key.camera) {
+                    continue;
+                }
+                if clip.pins > 0 {
+                    clip.doomed = true;
+                } else {
+                    names.push(name.clone());
+                }
+            }
+            Self::book(&mut state, names)
+        };
+        self.delete_or_keep(victims);
+    }
+
+    /// Takes clips out of the index for deletion.
+    fn book(state: &mut State, names: Vec<String>) -> Vec<(String, Clip)> {
+        let victims: Vec<_> = names
+            .into_iter()
+            .filter_map(|n| state.forget(&n).map(|c| (n, c)))
+            .collect();
+        state
+            .deleting
+            .extend(victims.iter().map(|(n, _)| n.clone()));
+        victims
+    }
+
+    /// Deletes the victims' files. One that can't be deleted now is back in the books.
+    fn delete_or_keep(&self, victims: Vec<(String, Clip)>) {
+        let failed = self.delete_victims(victims);
+        let mut state = self.lock();
+        for (name, clip) in failed {
+            state.total += clip.size;
+            state.clips.insert(name, clip);
+        }
+    }
+
+    /// The least recently used clips nobody reads that free `need` bytes, and what they free
+    /// (less than `need` when there aren't enough).
+    fn oldest(state: &State, need: u64) -> (Vec<String>, u64) {
+        let mut idle: Vec<_> = state.clips.iter().filter(|(_, c)| c.pins == 0).collect();
+        idle.sort_by(|(an, a), (bn, b)| (a.used, an).cmp(&(b.used, bn)));
+        let mut freed = 0;
+        let mut names = Vec::new();
+        for (victim, clip) in idle {
+            if freed >= need {
+                break;
+            }
+            freed += clip.size;
+            names.push(victim.clone());
+        }
+        (names, freed)
     }
 
     /// Starts a new clip. Nothing is kept until `ClipWriter::finish`.
@@ -790,7 +865,7 @@ impl Cache {
         state
             .clips
             .iter()
-            .filter(|(_, c)| c.key == *key && c.from <= from && to <= c.to)
+            .filter(|(_, c)| !c.doomed && c.key == *key && c.from <= from && to <= c.to)
             .min_by_key(|(n, c)| (c.to - c.from, (*n).clone()))
             .map(|(n, _)| n.clone())
     }
@@ -853,6 +928,7 @@ impl Cache {
             size,
             used,
             pins: 0,
+            doomed: false,
         };
         // Nothing should be indexed under a pending name; if it is, keep the books right.
         if let Some(old) = state.clips.insert(name.clone(), clip) {
@@ -902,7 +978,8 @@ impl Cache {
     /// clips that are not in use until it fits under the cap, takes them out of the index and
     /// returns them for deletion. Nothing changes unless it returns `Victims`.
     fn reserve(&self, name: &str, size: u64) -> Reserved {
-        if size > self.inner.cap {
+        let cap = self.cap();
+        if size > cap {
             return Reserved::NoRoom;
         }
         let mut state = self.lock();
@@ -913,28 +990,12 @@ impl Cache {
         if state.deleting.contains(name) {
             return Reserved::Taken;
         }
-        let need = (state.total + size).saturating_sub(self.inner.cap);
-        let mut idle: Vec<_> = state.clips.iter().filter(|(_, c)| c.pins == 0).collect();
-        idle.sort_by(|(an, a), (bn, b)| (a.used, an).cmp(&(b.used, bn)));
-        let mut freed = 0;
-        let mut names = Vec::new();
-        for (victim, clip) in idle {
-            if freed >= need {
-                break;
-            }
-            freed += clip.size;
-            names.push(victim.clone());
-        }
+        let need = (state.total + size).saturating_sub(cap);
+        let (names, freed) = Self::oldest(&state, need);
         if freed < need {
             return Reserved::NoRoom;
         }
-        let victims: Vec<_> = names
-            .into_iter()
-            .filter_map(|n| state.forget(&n).map(|c| (n, c)))
-            .collect();
-        state
-            .deleting
-            .extend(victims.iter().map(|(n, _)| n.clone()));
+        let victims = Self::book(&mut state, names);
         state.pending.insert(name.to_owned());
         state.total += size;
         Reserved::Victims(victims)
@@ -1004,7 +1065,7 @@ impl Cache {
             log::warn!("cache: can't mark {name} used: {e}");
         }
         Some(ClipReader {
-            reader,
+            reader: Some(reader),
             cache: self.clone(),
             name,
         })
@@ -1036,9 +1097,32 @@ impl Cache {
     }
 
     /// Whether a clip covers the span `from..=to` (Unix seconds). Does not count as a use.
+    #[cfg(test)]
     pub fn contains(&self, key: &ClipKey, from: i64, to: i64) -> bool {
-        Self::find(&self.lock(), key, from, to).is_some()
+        self.size_of(key, from, to).is_some()
     }
+
+    /// The size of the clip that covers the span `from..=to` (Unix seconds), if there is one.
+    /// Does not count as a use.
+    pub fn size_of(&self, key: &ClipKey, from: i64, to: i64) -> Option<u64> {
+        let state = self.lock();
+        let name = Self::find(&state, key, from, to)?;
+        state.clips.get(&name).map(|c| c.size)
+    }
+}
+
+/// Keeps other users of this computer out of the cache folder (best effort; on Windows the
+/// user's own app folder is that already).
+fn only_for_this_user(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+            log::warn!("cache: can't close the folder to other users: {e}");
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
 }
 
 /// Sets a file's modified time. Opened for writing only because Windows requires it.
@@ -1051,7 +1135,8 @@ fn touch(path: &Path, when: SystemTime) -> io::Result<()> {
 
 /// A clip open for reading. While it lives the clip is not deleted.
 pub struct ClipReader {
-    reader: Reader<File>,
+    /// `None` only while it is dropped.
+    reader: Option<Reader<File>>,
     cache: Cache,
     name: String,
 }
@@ -1059,28 +1144,44 @@ pub struct ClipReader {
 impl ClipReader {
     /// See `Reader::next`.
     pub fn next(&mut self) -> io::Result<Option<Record>> {
-        self.reader.next()
+        self.reader.as_mut().map_or(Ok(None), Reader::next)
     }
 
     /// See `Reader::seek`.
     pub fn seek(&mut self, unix_ms: i64) -> io::Result<()> {
-        self.reader.seek(unix_ms)
+        self.reader.as_mut().map_or(Ok(()), |r| r.seek(unix_ms))
     }
 
-    pub fn key(&self) -> &ClipKey {
-        self.reader.key()
+    /// The first and last Unix second it covers.
+    pub fn span(&self) -> (i64, i64) {
+        let state = self.cache.lock();
+        state
+            .clips
+            .get(&self.name)
+            .map_or((0, 0), |c| (c.from, c.to))
     }
 }
 
 impl Drop for ClipReader {
     fn drop(&mut self) {
-        if let Some(clip) = self.cache.lock().clips.get_mut(&self.name) {
+        // Windows doesn't delete an open file.
+        self.reader = None;
+        let victims = {
+            let mut state = self.cache.lock();
+            let Some(clip) = state.clips.get_mut(&self.name) else {
+                return;
+            };
             clip.pins = clip.pins.saturating_sub(1);
-        }
+            if !clip.doomed || clip.pins > 0 {
+                return;
+            }
+            Cache::book(&mut state, vec![self.name.clone()])
+        };
+        self.cache.delete_or_keep(victims);
     }
 }
 
-/// Opens the cache at `dir` under `CAP_BYTES`, unless there is no folder or it overlaps the
+/// Opens the cache at `dir` under `cap`, unless there is no folder or it overlaps the
 /// folder of the saved clips (see `apart`): then there is no cache.
 fn open_apart_from(dir: Option<PathBuf>, saved: &Path, cap: u64) -> Option<Cache> {
     let Some(dir) = dir else {
@@ -1101,11 +1202,11 @@ fn open_apart_from(dir: Option<PathBuf>, saved: &Path, cap: u64) -> Option<Cache
 }
 
 impl Cache {
-    /// The cache in its place under the operating system's cache folder, with the 5 GB cap.
-    /// `None` (with a warning) when there is no such folder, it overlaps the folder of the
-    /// clips the user saves, or it can't be opened: every lookup then misses.
-    pub fn open_default() -> Option<Cache> {
-        open_apart_from(cache_dir(), &crate::fetch::clips_dir(), CAP_BYTES)
+    /// The cache at `dir` (see [`cache_dir`]) with the size cap `cap` in bytes. `None` (with a
+    /// warning) when there is no such folder, it overlaps the folder of the clips the user
+    /// saves, or it can't be opened: every lookup then misses.
+    pub fn open_at(dir: Option<PathBuf>, cap: u64) -> Option<Cache> {
+        open_apart_from(dir, &crate::fetch::clips_dir(), cap)
     }
 }
 
@@ -1539,7 +1640,7 @@ mod tests {
         assert!(w.finish().is_err());
         assert!(!cache.contains(&hd(CAM), 36_000, 36_000));
         assert!(dir.names().is_empty());
-        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.usage().0, 0);
     }
 
     #[test]
@@ -1557,9 +1658,9 @@ mod tests {
             w.video(Codec::H264, false, 36_010_000, &[7; 10]).unwrap();
         }
         assert_eq!(a.finish().unwrap(), Outcome::Kept);
-        let total = cache.total_bytes();
+        let total = cache.usage().0;
         assert_eq!(b.finish().unwrap(), Outcome::Kept);
-        assert_eq!(cache.total_bytes(), total);
+        assert_eq!(cache.usage().0, total);
         assert_eq!(dir.names().len(), 1, "no leftover part");
     }
 
@@ -1593,7 +1694,7 @@ mod tests {
 
         let mut r = cache.open_clip(&k, 36_000, 36_001).expect("a hit");
         assert!(modified() > long_ago, "opening is using");
-        assert_eq!(r.key(), &k);
+        assert_eq!(r.span(), (36_000, 36_001));
         r.seek(36_001_000).unwrap();
         let got: Vec<_> = std::iter::from_fn(|| r.next().unwrap()).collect();
         assert_eq!(got.len(), 3);
@@ -1615,12 +1716,12 @@ mod tests {
         let dir = Scratch::new(name);
         let probe = Cache::open(&dir.0, 10_000).unwrap();
         put(&probe, &cam(0), 36_000, 36_010, 100);
-        let one = probe.total_bytes();
+        let one = probe.usage().0;
         fs::remove_dir_all(&dir.0).unwrap();
         let cache = Cache::open(&dir.0, 2 * one + one / 2).unwrap();
         assert_eq!(put(&cache, &cam(1), 36_000, 36_010, 100), Outcome::Kept);
         assert_eq!(put(&cache, &cam(2), 36_000, 36_010, 100), Outcome::Kept);
-        assert_eq!(cache.total_bytes(), 2 * one);
+        assert_eq!(cache.usage().0, 2 * one);
         (dir, cache)
     }
 
@@ -1685,6 +1786,53 @@ mod tests {
         assert_eq!(put(&cache, &cam(1), 36_000, 36_010, 100), Outcome::Kept);
     }
 
+    #[test]
+    fn a_smaller_cap_deletes_the_least_recently_used_at_once() {
+        let (dir, cache) = full_of_two("smaller");
+        drop(cache.open_clip(&cam(1), 36_000, 36_010).unwrap());
+        let (bytes, clips) = cache.usage();
+        assert_eq!(clips, 2);
+        cache.set_cap(bytes / 2);
+        assert_eq!(held(&cache), [1]);
+        assert_eq!(cache.usage(), (bytes / 2, 1));
+        assert_eq!(dir.names().len(), 1);
+        // And a bigger one makes room.
+        cache.set_cap(10_000);
+        for n in [2, 3] {
+            put(&cache, &cam(n), 36_000, 36_010, 100);
+        }
+        assert_eq!(held(&cache), [1, 2, 3]);
+    }
+
+    #[test]
+    fn the_clips_of_some_cameras_are_deleted_even_while_one_is_read() {
+        let (dir, cache) = full_of_two("remove");
+        cache.set_cap(10_000);
+        put(&cache, &cam(3), 36_000, 36_010, 100);
+        let mut reading = cache.open_clip(&cam(1), 36_000, 36_010).unwrap();
+        assert_eq!(reading.span(), (36_000, 36_010));
+        let gone = [cam(1).camera, cam(2).camera];
+        cache.remove_cameras(|c| gone.iter().any(|g| g == c));
+        assert_eq!(held(&cache), [3], "neither is offered any more");
+        assert!(reading.next().unwrap().is_some(), "the reader carries on");
+        assert_eq!(dir.names().len(), 2);
+        drop(reading);
+        assert_eq!(dir.names().len(), 1, "then its file goes too");
+        cache.remove_cameras(|_| true);
+        assert_eq!(cache.usage(), (0, 0));
+        assert!(dir.names().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_is_closed_to_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Scratch::new("private");
+        let _cache = Cache::open(&dir.0, 10_000).unwrap();
+        let mode = fs::metadata(&dir.0).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
     /// Makes a file look untouched for an hour, by its modified time.
     fn age(path: &Path) {
         touch(path, SystemTime::now() - Duration::from_secs(3_600)).unwrap();
@@ -1700,7 +1848,7 @@ mod tests {
     #[test]
     fn only_the_caches_own_files_are_deleted() {
         let (dir, cache) = full_of_two("own");
-        let total = cache.total_bytes();
+        let total = cache.usage().0;
         drop(cache);
         // Things the cache did not write: a stranger's file, our name with no magic, our name
         // with a foreign camera hash, a folder named like a clip, and a link named like one.
@@ -1729,11 +1877,7 @@ mod tests {
         fs::rename(&borrowed, dir.0.join(clip_name(&cam(7), 36_000, 36_010))).unwrap();
 
         let cache = Cache::open(&dir.0, total).unwrap();
-        assert_eq!(
-            cache.total_bytes(),
-            total,
-            "none of those count toward the cap"
-        );
+        assert_eq!(cache.usage().0, total, "none of those count toward the cap");
         // Making room evicts clips 1 and 2 in turn and never goes near the others.
         assert_eq!(put(&cache, &cam(3), 36_000, 36_010, 100), Outcome::Kept);
         assert_eq!(put(&cache, &cam(4), 36_000, 36_010, 100), Outcome::Kept);
@@ -1741,10 +1885,10 @@ mod tests {
         assert!(stranger.is_file() && no_magic.is_file() && borrowed.is_file());
         // Adding a clip whose final name a stranger holds is refused, and the stranger keeps
         // its bytes.
-        let before = cache.total_bytes();
+        let before = cache.usage().0;
         assert_eq!(put(&cache, &cam(11), 36_000, 36_010, 100), Outcome::Refused);
         assert_eq!(fs::read(&collider).unwrap(), vec![4u8; 5_000]);
-        assert_eq!(cache.total_bytes(), before);
+        assert_eq!(cache.usage().0, before);
         assert!(
             dir.names().iter().all(|n| !n.ends_with(PART_EXT)),
             "no part left"
@@ -1808,13 +1952,13 @@ mod tests {
         assert!(live.is_file(), "recent: a live writer's");
         assert!(alien.is_file());
         assert!(!cache.contains(&k, 36_000, 36_010));
-        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.usage().0, 0);
     }
 
     #[test]
     fn clips_and_their_order_survive_a_restart() {
         let (dir, cache) = full_of_two("restart");
-        let total = cache.total_bytes();
+        let total = cache.usage().0;
         // Clip 1 was read after clip 2: say so in the files' times, not by sleeping.
         let file = |n: u32| dir.0.join(clip_name(&cam(n), 36_000, 36_010));
         let at = |s| UNIX_EPOCH + std::time::Duration::from_secs(s);
@@ -1831,7 +1975,7 @@ mod tests {
         let cache = Cache::open(&dir.0, total).unwrap();
         assert!(!part.exists(), "removed, and never found");
         assert_eq!(held(&cache), [1, 2], "finished clips are found");
-        assert_eq!(cache.total_bytes(), total, "and their sizes count");
+        assert_eq!(cache.usage().0, total, "and their sizes count");
         assert_eq!(put(&cache, &cam(3), 36_000, 36_010, 100), Outcome::Kept);
         assert_eq!(held(&cache), [1, 3], "the one used first goes first");
         // Restarting again keeps what is left.
@@ -1913,7 +2057,7 @@ mod tests {
         // The second one is gone too: dropped when the room is needed again.
         assert_eq!(put(&cache, &cam(1), 36_000, 36_010, 100), Outcome::Kept);
         assert_eq!(
-            cache.total_bytes(),
+            cache.usage().0,
             fs::metadata(dir.0.join(clip_name(&cam(3), 36_000, 36_010)))
                 .unwrap()
                 .len()
@@ -1956,7 +2100,7 @@ mod tests {
         assert!(cache.open_clip(&cam(2), 36_000, 36_010).is_none());
         assert!(!cache.contains(&cam(2), 36_000, 36_010));
         assert!(file(2).exists());
-        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(cache.usage().0, 0);
     }
 
     #[cfg(unix)]
@@ -1972,11 +2116,11 @@ mod tests {
             return; // running as root: permissions do not apply
         }
         assert!(classify(&dir.0, &file(1).file_name().unwrap().to_string_lossy()).is_err());
-        let total = cache.total_bytes();
+        let total = cache.usage().0;
         // Neither can be deleted for the room, so the new clip is refused and they stay booked.
         assert_eq!(put(&cache, &cam(3), 36_000, 36_010, 100), Outcome::Refused);
         assert_eq!(held(&cache), [1, 2]);
-        assert_eq!(cache.total_bytes(), total);
+        assert_eq!(cache.usage().0, total);
         for n in [1, 2] {
             fs::set_permissions(file(n), fs::Permissions::from_mode(0o600)).unwrap();
         }

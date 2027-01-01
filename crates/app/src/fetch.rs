@@ -489,13 +489,13 @@ fn place(tmp: &Path, path: &Path) -> Result<PathBuf> {
 /// Ask the recorder for `from..=to` (device seconds, within one recording and one day). The
 /// caller holds the session's turns (`LoginGuard::replay_turn` and `download_turn`).
 pub async fn start(cam: &BcCamera, stream: StreamKind, from: i64, to: i64) -> Result<StreamData> {
-    let (_, data) = tokio::time::timeout(
-        REQUEST,
-        cam.download_range(stream, to_xml(from), to_xml(to), 0),
-    )
-    .await
-    .context("starting the download timed out")?
-    .context("starting the download")?;
+    let begin = cam.download_range(stream, to_xml(from), to_xml(to), 0);
+    let Ok(begun) = tokio::time::timeout(REQUEST, begin).await else {
+        // It may still start, with nobody to read it.
+        cam.stop_download().await;
+        bail!("starting the download timed out");
+    };
+    let (_, data) = begun.context("starting the download")?;
     Ok(data)
 }
 

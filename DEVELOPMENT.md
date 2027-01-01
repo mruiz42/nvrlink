@@ -109,6 +109,11 @@ The script sets it for the playback shot. `NVRLINK_FAKE_PLAYBACK=events` is a da
 cameras that record only events. Both have a burst of events 8 minutes before the playhead,
 to play as a Moment (not in the first minutes of a day).
 
+With it, **Settings → Video → Keep event clips on this computer** makes the clips of the
+scripted events from the test clips, in a folder of its own (`event-clips-sample` beside the
+real one). Picking a marked event plays that file; at its end there is no recorder to go on
+from.
+
 With `NVRLINK_FAKE_DEVICES=1`, Settings → Cameras shows an imaginary camera.
 `NVRLINK_FAKE_VIEWER=1` signs in there as a user who may only look.
 `NVRLINK_FAKE_CAMERA=refuses` makes it refuse every change.

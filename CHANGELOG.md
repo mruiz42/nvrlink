@@ -37,6 +37,19 @@
 - **Leave Moment**, Esc, or picking anything else goes on with ordinary playback.
 - The arrow on a Moment's row shows its events, each to be played on its own as before.
 
+### Event clips on this computer
+- **⚙ Settings → Video → Keep event clips on this computer** downloads the events of the day
+  you look at in playback, in the background, with 5 seconds before and after (of a long
+  event, its first two minutes). Off until you turn it on: the clips are footage that anyone
+  who can open your files on this computer can watch.
+- A small disk in the event list marks an event whose clip is here. Picking it plays it at
+  once, and playback goes on from the recorder where the clip ends.
+- It waits while anything else needs the recorder: a seek, a clip being saved, more than one
+  camera playing, or a speed above 1×.
+- Settings shows the folder and how much is used. Above the size you choose (5 GB at first)
+  the clips not watched for longest are deleted. **Clear…** deletes them all, after asking,
+  and removing a device deletes its clips.
+
 ## 0.7.0 (unreleased)
 
 ### Camera settings

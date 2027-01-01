@@ -91,6 +91,8 @@ pub struct Context<'a> {
     pub watched: Vec<(String, Result<f32, &'static str>)>,
     /// How many more there are on devices that aren't signed in.
     pub watched_elsewhere: usize,
+    /// The event clips on this computer.
+    pub event_clips: crate::event_clips::Usage,
 }
 
 /// What a camera last said it can do (None: not asked yet).
@@ -224,6 +226,8 @@ pub enum Action {
     SetClock(String, Option<crate::device_clock::Jump>),
     /// Drop the device's encryption exception (key prefix).
     ForgetUnencrypted(String),
+    /// Delete the event clips on this computer.
+    ClearEventClips,
     /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
     ClearPins,
     /// Pin a camera to HD or SD, or (`None`) let it follow the Stream quality setting.
@@ -762,6 +766,79 @@ fn video(ui: &mut egui::Ui, s: &mut Settings, cx: &Context, action: &mut Option<
             help(ui, "Turned off with --hw off for this session.");
         }
     });
+    event_clips(ui, &mut s.event_clips, &cx.event_clips, action);
+}
+
+/// Keeping event clips on this computer: the switch, how much, where, and deleting them.
+fn event_clips(
+    ui: &mut egui::Ui,
+    s: &mut crate::settings::EventClips,
+    usage: &crate::event_clips::Usage,
+    action: &mut Option<Action>,
+) {
+    title(ui, "Event clips on this computer");
+    group(ui, |ui| {
+        toggle(
+            ui,
+            &mut s.on,
+            "Keep event clips on this computer",
+            "While you look at a day in playback, its events are downloaded from the recorder in \
+             the background, with a few seconds before and after. Picking one then plays it at \
+             once.",
+        );
+        help(
+            ui,
+            "The clips are camera footage with sound. They are not encrypted: anyone who can \
+             open your files on this computer can watch them, without the recorder's password.",
+        );
+        if let Some(dir) = &usage.dir {
+            help(ui, &format!("Folder: {}", dir.display()));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Use at most");
+            egui::ComboBox::from_id_salt("event_clips_size")
+                .selected_text(format!("{} GB", s.size_gb))
+                .show_ui(ui, |ui| {
+                    for gb in crate::event_clips::SIZES {
+                        ui.selectable_value(&mut s.size_gb, gb, format!("{gb} GB"));
+                    }
+                });
+        });
+        help(
+            ui,
+            "When it is full, the clips not watched for longest are deleted first. Removing a \
+             device deletes its clips.",
+        );
+        ui.horizontal(|ui| {
+            if usage.failed {
+                ui.label("This folder can't be used, so no clips are kept.");
+                return;
+            }
+            ui.label(event_clips_text(usage));
+            let clear = ui.add_enabled(usage.clips > 0, egui::Button::new("Clear…"));
+            if clear.clicked() {
+                *action = Some(Action::ClearEventClips);
+            }
+        });
+        if !s.on && usage.clips > 0 {
+            help(ui, "These stay until you clear them.");
+        }
+    });
+}
+
+/// How much the event clips take.
+fn event_clips_text(u: &crate::event_clips::Usage) -> String {
+    if u.clips == 0 {
+        return "No clips kept".into();
+    }
+    let size = if u.bytes >= 1_000_000_000 {
+        format!("{:.1} GB", u.bytes as f64 / 1e9)
+    } else {
+        format!("{} MB", u.bytes.div_ceil(1_000_000))
+    };
+    let s = if u.clips == 1 { "" } else { "s" };
+    format!("{} clip{s}, {size}", u.clips)
 }
 
 /// Person, vehicle, animal and any-motion switches, in the kinds' colours.
