@@ -431,7 +431,12 @@ impl Arrangement {
     /// becomes the selected one, so its sound and outline carry over.
     pub fn enter_playback(&mut self) {
         if self.live_preset.is_none() {
-            let watched = self.watched();
+            // A page without cameras (the last one, say): better another page's camera
+            // than an empty tile.
+            let watched = self
+                .watched()
+                .or_else(|| self.selected().and_then(|k| self.slot_of(k)))
+                .or_else(|| self.slots.iter().position(Option::is_some));
             self.live_preset = Some(self.preset.clone());
             self.set_preset("1");
             self.page = watched.unwrap_or(0);
@@ -725,6 +730,28 @@ mod tests {
         b.select("c6");
         b.enter_playback();
         assert_eq!(b.visible(), vec![Some("c6".to_owned())]);
+    }
+
+    #[test]
+    fn playback_from_a_page_without_cameras_opens_on_one_that_has_video() {
+        // 2x2, two cameras on page 1 and none on page 0, which is showing.
+        let empty_page = || {
+            let mut a = Arrangement::new(&keys(6));
+            a.set_preset("4");
+            for slot in 0..4 {
+                a.remove(slot);
+            }
+            a.page = 0;
+            assert!(a.visible().iter().all(Option::is_none));
+            a
+        };
+        let mut a = empty_page();
+        a.enter_playback();
+        assert_eq!(a.visible(), vec![Some("c4".to_owned())], "the first one");
+        let mut b = empty_page();
+        b.select("c5");
+        b.enter_playback();
+        assert_eq!(b.visible(), vec![Some("c5".to_owned())], "the selected one");
     }
 
     #[test]

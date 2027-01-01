@@ -39,6 +39,10 @@ rfd = { version = "=0.18.0", default-features = false, features = ["xdg-portal"]
 # Model file checks and the pinned catalog.
 detect = { path = "../detect" }
 
+[target.'cfg(unix)'.dependencies]
+# Already in the tree; raises the open-file limit (#26).
+libc = "=0.2.191"
+
 [build-dependencies]
 # Embeds assets/icon/nvrlink.ico into the .exe. No-op on other targets (see build.rs).
 winres = "=0.1.12"
@@ -46,3 +50,5 @@ winres = "=0.1.12"
 [dev-dependencies]
 # The scripted connection (`MockConnection`) for pipeline tests without a device.
 bc = { package = "bairelay-neolink-core", path = "../bc", features = ["test-util"] }
+# The format eframe keeps the settings in.
+ron = "=0.12.3"

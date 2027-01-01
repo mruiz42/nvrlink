@@ -78,6 +78,21 @@ fn bc_legacy_login_msg(buf: &'_ [u8]) -> IResult<&'_ [u8], LegacyMsg> {
 	Ok((buf, LegacyMsg::LoginMsg { username, password }))
 }
 
+/// Say that a message's XML could not be parsed, without saying what was in it: messages
+/// can hold user names, passwords and tokens, and users attach their logs to bug reports
+/// (nvrlink patch). The contents are there at trace level only.
+fn log_unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Display) {
+	error!("{}", unparsed(part, msg_id, contents, why));
+	trace!("It was: {:?}", String::from_utf8_lossy(contents));
+}
+
+fn unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Display) -> String {
+	format!(
+		"{part} of message {msg_id} ({} bytes) could not be parsed: {why}",
+		contents.len()
+	)
+}
+
 fn bc_modern_msg<'a>(
 	context: &BcContext,
 	header: &BcHeader,
@@ -147,8 +162,8 @@ fn bc_modern_msg<'a>(
 		}
 		// Apply the XML parse function, but throw away the reference to decrypted in the Ok and
 		// Err case. This error-error-error thing is the same idiom Nom uses internally.
-		let parsed = Extension::try_parse(processed_ext_buf).map_err(|_| {
-			log::error!("Extension buffer: {:?}", processed_ext_buf);
+		let parsed = Extension::try_parse(processed_ext_buf).map_err(|e| {
+			log_unparsed("Extension", header.msg_id, processed_ext_buf, &e);
 			Err::Error(make_error(
 				buf,
 				"Unable to parse Extension XML",
@@ -241,13 +256,7 @@ fn bc_modern_msg<'a>(
 				);
 			}
 			let xml = BcXml::try_parse(processed_payload_buf.as_slice()).map_err(|e| {
-				error!("header.msg_id: {}", header.msg_id);
-				error!(
-					"processed_payload_buf: {:X?}::{:?}",
-					processed_payload_buf,
-					std::str::from_utf8(&processed_payload_buf)
-				);
-				log::error!("e: {:?}", e);
+				log_unparsed("Payload", header.msg_id, &processed_payload_buf, &e);
 				Err::Error(make_error(
 					buf,
 					"Unable to parse Payload XML",
@@ -320,6 +329,15 @@ mod tests {
 		let _ = env_logger::Builder::from_env(Env::default().default_filter_or("info"))
 			.is_test(true)
 			.try_init();
+	}
+
+	#[test]
+	fn an_unreadable_message_is_reported_without_its_contents() {
+		let xml = b"<body><LoginUser><userName>ann</userName><password>hunter2</pass";
+		let why = BcXml::try_parse(&xml[..]).expect_err("cut short");
+		let line = unparsed("Payload", 58, xml, &why);
+		assert!(line.starts_with("Payload of message 58 (64 bytes)"), "{line}");
+		assert!(!line.contains("hunter2") && !line.contains("ann"), "{line}");
 	}
 
 	#[test]

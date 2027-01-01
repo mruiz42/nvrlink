@@ -539,9 +539,7 @@ mod tests {
 			.await
 			.unwrap();
 		// Re-registering without unhandle first would fail with
-		// SimultaneousSubscriptionId — not directly here because
-		// AddHandler errors flow through the poller result channel,
-		// not the send().
+		// SimultaneousSubscriptionId.
 		conn.unhandle_msg(42).await.unwrap();
 		conn.handle_msg(42, |_bc| Box::pin(async { None }))
 			.await

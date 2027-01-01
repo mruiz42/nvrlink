@@ -152,12 +152,26 @@ pub enum CheckStream {
 }
 
 /// How a class of object is judged, as the Tune AI tab edits it.
+///
+/// A value missing from the saved settings reads as "not a number", which
+/// [`Tuning::clamped`] replaces with the camera's preset. Without a default here, one
+/// missing value made the whole settings unreadable and everything went back to defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClassTuning {
     /// Least detection score.
     pub score: f32,
     /// Least box height, in percent of the picture height.
     pub min_size_pct: f32,
+}
+
+impl Default for ClassTuning {
+    fn default() -> Self {
+        Self {
+            score: f32::NAN,
+            min_size_pct: f32::NAN,
+        }
+    }
 }
 
 /// A camera's hand-set limits.
@@ -171,9 +185,16 @@ pub struct Tuning {
     pub movement: f32,
 }
 
+/// Nothing set: [`Tuning::clamped`] fills in the camera's preset.
 impl Default for Tuning {
     fn default() -> Self {
-        Self::from_preset(Sensitivity::default())
+        let class = ClassTuning::default();
+        Self {
+            person: class,
+            vehicle: class,
+            animal: class,
+            movement: f32::NAN,
+        }
     }
 }
 
@@ -594,6 +615,27 @@ mod tests {
         assert_eq!(s.alerts, Alerts::default());
         let empty: Settings = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, Settings::default());
+    }
+
+    #[test]
+    fn a_tuning_with_values_missing_keeps_the_other_settings() {
+        // As eframe stores them.
+        let s: Settings = ron::from_str(
+            r#"(display: (tile_info: false), labels: (
+                camera_sensitivity: {"a/ch0": Low},
+                custom: {"a/ch0": (person: (score: 0.8), movement: 0.5)},
+            ))"#,
+        )
+        .unwrap();
+        assert!(!s.display.tile_info);
+        // What is missing comes from the camera's own preset.
+        let (t, low) = (
+            s.labels.tuning_for("a/ch0").unwrap(),
+            Tuning::from_preset(Sensitivity::Low),
+        );
+        assert_eq!((t.person.score, t.movement), (0.8, 0.5));
+        assert_eq!(t.person.min_size_pct, low.person.min_size_pct);
+        assert_eq!((t.vehicle, t.animal), (low.vehicle, low.animal));
     }
 
     #[test]

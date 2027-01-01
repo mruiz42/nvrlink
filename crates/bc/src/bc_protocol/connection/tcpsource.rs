@@ -74,6 +74,25 @@ impl Sink<Bc> for TcpSource {
 	}
 }
 
+/// Have the system check that the device is still there (nvrlink patch). One that loses
+/// power or its network doesn't close the connection, and nothing ever arrived to say so:
+/// every request hung, and nothing reconnected.
+fn notice_a_lost_device(stream: &TcpStream) -> std::io::Result<()> {
+	let socket = socket2::SockRef::from(stream);
+	// While nothing arrives: after 15 s of silence, every 5 s.
+	let alive = socket2::TcpKeepalive::new()
+		.with_time(Duration::from_secs(15))
+		.with_interval(Duration::from_secs(5));
+	#[cfg(unix)]
+	let alive = alive.with_retries(3);
+	socket.set_tcp_keepalive(&alive)?;
+	// While something sent is unanswered, keepalive rests and Linux keeps resending for
+	// about a quarter of an hour.
+	#[cfg(target_os = "linux")]
+	socket.set_tcp_user_timeout(Some(Duration::from_secs(30)))?;
+	Ok(())
+}
+
 /// Helper to create a TcpStream with a connect timeout (see
 /// [`TCP_CONNECT_TIMEOUT`]). Returns `Error::Io(TimedOut)` rather than
 /// blocking on the OS connect syscall.
@@ -84,12 +103,43 @@ async fn connect_to(addr: SocketAddr) -> Result<TcpStream> {
 	};
 
 	match tokio::time::timeout(TCP_CONNECT_TIMEOUT, socket.connect(addr)).await {
-		Ok(Ok(stream)) => Ok(stream),
+		Ok(Ok(stream)) => {
+			// Without it the connection still works; it only takes longer to notice a
+			// device that is gone.
+			if let Err(e) = notice_a_lost_device(&stream) {
+				log::debug!("TCP keepalive for {addr}: {e}");
+			}
+			Ok(stream)
+		}
 		Ok(Err(e)) => Err(e.into()),
 		Err(_) => Err(std::io::Error::new(
 			std::io::ErrorKind::TimedOut,
 			format!("TCP connect to {addr} timed out after {TCP_CONNECT_TIMEOUT:?}"),
 		)
 		.into()),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_connection_checks_that_the_device_is_still_there() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let stream = connect_to(listener.local_addr().unwrap()).await.unwrap();
+		let socket = socket2::SockRef::from(&stream);
+		assert!(socket.keepalive().unwrap());
+		#[cfg(target_os = "linux")]
+		{
+			assert_eq!(
+				socket.tcp_keepalive_time().unwrap(),
+				Duration::from_secs(15)
+			);
+			assert_eq!(
+				socket.tcp_user_timeout().unwrap(),
+				Some(Duration::from_secs(30))
+			);
+		}
 	}
 }

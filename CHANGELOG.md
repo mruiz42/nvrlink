@@ -1,5 +1,52 @@
 # Changelog
 
+## 0.6.2 (unreleased)
+
+### Security
+- Linux: updated the desktop notification and portal libraries (`zbus`, `zvariant`), which
+  could be made to stop answering or use up memory by another program on the same computer.
+
+### Playback: the right time and the right clip
+- **The time shown is the recording's own.** Some cameras stamp their footage in local
+  time where others use UTC, and the difference was added twice: a clip from 15:08 played
+  with the marker at 7:08. Each recording's first picture is now checked against the
+  recording's own start and end. Saved clips are cut by the corrected time too.
+- **A click plays the clip you meant.** Between recordings, playback always took the next
+  one, however close the click was to the one before. Now the nearest clip on the row you
+  clicked plays, from its start, and the marker goes there at once. Hovering outlines the
+  clip that would play and shows its time.
+- **Any moment inside an event can be picked.** A click on an event's mark always played it
+  from its start. On a mark wide enough to aim within, it now plays the time you clicked;
+  narrow marks and the left edge still play the event from its start.
+- **Zooming the timeline goes where you point.** Scrolling over it used to slide away from
+  the pointer. Pinching works too, and scrolling sideways (or Shift and the wheel) moves
+  along. The zoom buttons no longer jump to the playhead when you are looking elsewhere.
+- The marker follows the camera you clicked, and a camera that has to skip ahead no longer
+  takes the other tiles' clock with it.
+
+### Playback and window
+- Holding pan/tilt or talk is no longer cut short when the window is slow to redraw.
+- Playback opened from a page without cameras shows a camera instead of an empty tile.
+- The event list scrolls to the time you clicked even if its events were still loading, and
+  ±30 s leaves it where you scrolled it.
+
+### Connection
+- **A device that loses power or its network is noticed** in about 30 seconds and
+  reconnected. Before, nothing said it was gone and every request waited.
+- One stream that stops being read no longer freezes the others from the same recorder.
+- A recording the recorder refuses to start is closed again, instead of using up one of its
+  few playback slots. The last moments of a recording are no longer lost.
+
+### Logs and settings
+- **Logs no longer contain what a message said when it can't be read**, which could include
+  user names and passwords: only its number, its size and the error.
+- One damaged AI labels tuning value no longer resets every setting, and a missing value
+  takes the camera's own preset.
+
+### Fewer "too many open files" errors (#26)
+- macOS allows an app started from the Dock only 256 open files and connections. nvrlink
+  now raises its own limit when it starts, and logs how many are open if it still runs out.
+
 ## 0.6.1 (2026-12-25)
 
 ### What's new
