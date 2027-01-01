@@ -55,7 +55,12 @@ fn bc_body<'a>(context: &BcContext, header: &BcHeader, buf: &'a [u8]) -> IResult
 		// request) login with an empty body; reading a fixed 64 bytes regardless
 		// swallowed the start of the next message.
 		let (buf, body) = match header.msg_id {
-			MSG_ID_LOGIN if header.body_len >= 64 => bc_legacy_login_msg(buf)?,
+			MSG_ID_LOGIN if header.body_len >= 64 => {
+				let (buf, body) = bc_legacy_login_msg(buf)?;
+				// Whatever follows the two hashes still belongs to this message.
+				let (buf, _) = take(header.body_len - 64)(buf)?;
+				(buf, body)
+			}
 			_ => {
 				let (buf, _) = take(header.body_len)(buf)?;
 				(buf, LegacyMsg::UnknownMsg)
@@ -134,8 +139,37 @@ fn bc_modern_msg<'a>(
 	let payload_len = header.body_len - ext_len;
 	let (buf, payload_buf) = take(payload_len)(buf)?;
 
+	// nvrlink patch: chosen once, for the extension and the payload alike.
+	const UNENCRYPTED: EncryptionProtocol = EncryptionProtocol::Unencrypted;
+	const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
+	let encryption_protocol = match header {
+		BcHeader {
+			msg_id: 1,
+			response_code,
+			..
+		} if (response_code >> 8) & 0xff == 0xdd => {
+			// 0xdd means we are setting the encryption method
+			// Durig login, the max encryption is BcEncrypt since
+			// the nonce has not been exchanged yet
+			match response_code & 0xff {
+				0x00 => &UNENCRYPTED,
+				_ => &BC_ENCRYPTED,
+			}
+		}
+		BcHeader { msg_id: 1, .. } => {
+			match &context.get_encrypted() {
+				EncryptionProtocol::Aes { .. } | EncryptionProtocol::FullAes { .. } => {
+					// During login max is BcEncrypt
+					&BC_ENCRYPTED
+				}
+				n => *n,
+			}
+		}
+		_ => context.get_encrypted(),
+	};
+
 	let decrypted;
-	let processed_ext_buf = match context.get_encrypted() {
+	let processed_ext_buf = match encryption_protocol {
 		EncryptionProtocol::Unencrypted => ext_buf,
 		encryption_protocol => {
 			decrypted = encryption_protocol.decrypt(header.channel_id as u32, ext_buf);
@@ -170,8 +204,9 @@ fn bc_modern_msg<'a>(
 				ErrorKind::MapRes,
 			))
 		})?;
+		// nvrlink patch: any value but 0, as the codec has it.
 		if let Extension {
-			binary_data: Some(1),
+			binary_data: Some(1..),
 			encrypt_len,
 			..
 		} = parsed
@@ -191,35 +226,6 @@ fn bc_modern_msg<'a>(
 	// As binary
 	let payload;
 	if payload_len > 0 {
-		// Extract remainder of message as binary, if it exists
-		const UNENCRYPTED: EncryptionProtocol = EncryptionProtocol::Unencrypted;
-		const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
-		let encryption_protocol = match header {
-			BcHeader {
-				msg_id: 1,
-				response_code,
-				..
-			} if (response_code >> 8) & 0xff == 0xdd => {
-				// 0xdd means we are setting the encryption method
-				// Durig login, the max encryption is BcEncrypt since
-				// the nonce has not been exchanged yet
-				match response_code & 0xff {
-					0x00 => &UNENCRYPTED,
-					_ => &BC_ENCRYPTED,
-				}
-			}
-			BcHeader { msg_id: 1, .. } => {
-				match &context.get_encrypted() {
-					EncryptionProtocol::Aes { .. } | EncryptionProtocol::FullAes { .. } => {
-						// During login max is BcEncrypt
-						&BC_ENCRYPTED
-					}
-					n => *n,
-				}
-			}
-			_ => context.get_encrypted(),
-		};
-
 		let processed_payload_buf =
 			encryption_protocol.decrypt(header.channel_id as u32, payload_buf);
 		if context.in_bin_mode.contains(&(header.msg_num)) || in_binary {
@@ -278,6 +284,25 @@ fn bc_modern_msg<'a>(
 	}
 
 	Ok((buf, ModernMsg { extension, payload }))
+}
+
+/// How much of `buf` to drop after [`Bc::deserialize`] failed on it: the message, when its
+/// header makes sense, else everything up to the next thing that looks like a header.
+/// nvrlink patch, for reading captures.
+#[cfg(any(test, feature = "pcap-decode-api"))]
+pub(crate) fn bad_message_len(buf: &[u8]) -> usize {
+	if let Ok((body, header)) = bc_header(buf) {
+		return buf.len().min(buf.len() - body.len() + header.body_len as usize);
+	}
+	let magic = |w: &[u8]| {
+		let m = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+		m == MAGIC_HEADER || m == MAGIC_HEADER_REV
+	};
+	buf.windows(4)
+		.skip(1)
+		.position(magic)
+		// Nothing yet: keep the last bytes, a header may have begun in them.
+		.map_or(buf.len().saturating_sub(3).max(1).min(buf.len()), |i| i + 1)
 }
 
 /// Upper bound on a single Baichuan TCP message body. Real-world
@@ -904,5 +929,124 @@ mod tests {
 			let mut buf = BytesMut::from(&bytes[..]);
 			let _ = Bc::deserialize(&context, &mut buf);
 		}
+	}
+
+	/// nvrlink patch: a longer legacy login is read to its end, so the next message is found.
+	#[test]
+	fn a_long_legacy_login_leaves_the_next_message_intact() {
+		let header = |msg_id: u32, body_len: u32| {
+			let mut h = Vec::new();
+			h.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
+			h.extend_from_slice(&msg_id.to_le_bytes());
+			h.extend_from_slice(&body_len.to_le_bytes());
+			h.extend_from_slice(&[0, 0, 1, 0]);
+			h.extend_from_slice(&0u16.to_le_bytes());
+			h.extend_from_slice(&0x6514u16.to_le_bytes());
+			h
+		};
+		let mut wire = header(MSG_ID_LOGIN, 100);
+		wire.extend_from_slice(&[b'a'; 32]);
+		wire.extend_from_slice(&[b'b'; 32]);
+		wire.extend_from_slice(&[0; 36]);
+		wire.extend_from_slice(&header(93, 0));
+		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
+		let mut buf = BytesMut::from(&wire[..]);
+		let login = Bc::deserialize(&context, &mut buf).expect("login");
+		assert!(matches!(login.body, BcBody::LegacyMsg(LegacyMsg::LoginMsg { .. })));
+		let next = Bc::deserialize(&context, &mut buf).expect("the next message");
+		assert_eq!(next.meta.msg_id, 93);
+		assert!(buf.is_empty());
+	}
+
+	/// nvrlink patch: the parser and the codec agree that any value but 0 means binary.
+	#[test]
+	fn any_binary_data_value_but_zero_means_binary() {
+		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
+		let msg = Bc::new(
+			BcMeta {
+				msg_id: MSG_ID_VIDEO,
+				channel_id: 0,
+				msg_num: 1,
+				stream_type: 0,
+				response_code: 200,
+				class: 0x6414,
+			},
+			Some(Extension {
+				binary_data: Some(2),
+				..Default::default()
+			}),
+			Some(BcPayloads::Binary(vec![1, 2, 3])),
+		);
+		let wire = msg.serialize(vec![], context.get_encrypted()).expect("wire");
+		let back = Bc::deserialize(&context, &mut BytesMut::from(&wire[..])).expect("parse");
+		assert_eq!(back, msg);
+	}
+
+	/// nvrlink patch: while logging in, both halves of a message use the login's encryption.
+	#[test]
+	fn a_login_message_uses_one_encryption_for_both_halves() {
+		let key = *b"0123456789abcdef";
+		let context = BcContext::new_with_encryption(EncryptionProtocol::aes(key));
+		let msg = Bc::new_from_ext_xml(
+			BcMeta {
+				msg_id: MSG_ID_LOGIN,
+				channel_id: 0,
+				msg_num: 1,
+				stream_type: 0,
+				response_code: 200,
+				class: 0x6414,
+			},
+			Extension {
+				user_name: Some("ann".into()),
+				..Default::default()
+			},
+			BcXml {
+				encryption: Some(Encryption {
+					version: "1.1".into(),
+					type_: "md5".into(),
+					nonce: "AB".into(),
+				}),
+				..Default::default()
+			},
+		);
+		let wire = msg
+			.serialize(vec![], &EncryptionProtocol::BCEncrypt)
+			.expect("wire");
+		let back = Bc::deserialize(&context, &mut BytesMut::from(&wire[..])).expect("parse");
+		assert_eq!(back, msg);
+	}
+
+	/// nvrlink patch: reading a capture goes on behind a message that makes no sense.
+	#[test]
+	fn a_bad_message_is_stepped_over() {
+		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
+		let meta = |msg_id| BcMeta {
+			msg_id,
+			channel_id: 0,
+			msg_num: 1,
+			stream_type: 0,
+			response_code: 200,
+			class: 0x6414,
+		};
+		let good = Bc::new_from_meta(meta(93))
+			.serialize(vec![], context.get_encrypted())
+			.expect("wire");
+		let bad = Bc::new(
+			meta(MSG_ID_GET_EMAIL),
+			None,
+			Some(BcPayloads::Binary(b"<not xml".to_vec())),
+		)
+		.serialize(vec![], context.get_encrypted())
+		.expect("wire");
+		for junk in [bad, vec![7; 5]] {
+			let mut buf = BytesMut::from(&[&junk[..], &good[..]].concat()[..]);
+			Bc::deserialize(&context, &mut buf).expect_err("bad");
+			let skip = bad_message_len(&buf);
+			assert_eq!(skip, junk.len());
+			buf.advance(skip);
+			assert_eq!(Bc::deserialize(&context, &mut buf).expect("good").meta.msg_id, 93);
+		}
+		assert_eq!(bad_message_len(&[7]), 1);
+		assert_eq!(bad_message_len(&[7; 10]), 7);
 	}
 }

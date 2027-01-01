@@ -66,30 +66,27 @@ impl<'a> BcSubscription<'a> {
 	}
 
 	pub async fn recv(&mut self) -> Result<Bc> {
-		let bc = self.rx.next().await.ok_or(Error::DroppedSubscriber)?;
-		if let Ok(bc) = &bc {
-			if let Some(msg_num) = self.msg_num {
-				// `bc.meta.msg_num` is wire-derived. The `Poller`
-				// upstream filters by `msg_num` before delivery, so a
-				// mismatch here is a Poller invariant violation rather
-				// than a hostile-peer vector — but `assert!`-aborting
-				// the connection task on a Poller bug is still the wrong
-				// tool. Drop the message with a warn and let `recv`
-				// return the next one.
-				if bc.meta.msg_num as u32 != msg_num {
+		loop {
+			let bc = self.rx.next().await.ok_or(Error::DroppedSubscriber)??;
+			match self.msg_num {
+				// `bc.meta.msg_num` is wire-derived. The `Poller` upstream filters by
+				// `msg_num` before delivery, so a mismatch here is a Poller bug. Skip the
+				// message. (nvrlink patch: it was returned as an error.)
+				Some(msg_num) if bc.meta.msg_num as u32 != msg_num => {
 					log::warn!(
 						"BcSub::recv msg_num mismatch (got {}, want {}); dropping",
 						bc.meta.msg_num,
 						msg_num,
 					);
-					return Err(Error::Other("BcSub::recv msg_num mismatch"));
 				}
-			} else {
-				// Leaning number now
-				self.msg_num = Some(bc.meta.msg_num as u32);
+				Some(_) => return Ok(bc),
+				None => {
+					// Learning the number now
+					self.msg_num = Some(bc.meta.msg_num as u32);
+					return Ok(bc);
+				}
 			}
 		}
-		bc
 	}
 
 	#[allow(unused)]
@@ -273,5 +270,28 @@ mod tests {
 			.expect("got one")
 			.expect("ok");
 		assert_eq!(first.meta.msg_num, 7);
+	}
+
+	/// nvrlink patch: a message with another number is skipped, as the comment says.
+	#[tokio::test]
+	async fn bcsub_recv_skips_a_message_with_another_number() {
+		let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bc>>(4);
+		let mock = MockConnection::new().build().await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		let conn = cam.get_connection();
+		let mut sub = BcSubscription::new(rx, Some(7), &conn);
+		for msg_num in [6, 7] {
+			tx.send(Ok(Bc::new_from_meta(BcMeta {
+				msg_id: 5,
+				channel_id: 0,
+				msg_num,
+				stream_type: 0,
+				response_code: 200,
+				class: 0x6414,
+			})))
+			.await
+			.unwrap();
+		}
+		assert_eq!(sub.recv().await.expect("ok").meta.msg_num, 7);
 	}
 }

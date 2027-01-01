@@ -511,7 +511,16 @@ pub mod pcap_decode_api {
 						});
 					}
 					Err(Error::NomIncomplete(_)) => break,
-					Err(e) => return Err(e),
+					Err(e) => {
+						// nvrlink patch: step over the message, or every later call
+						// would stop at it again.
+						let buf = match direction {
+							Direction::ClientToCamera => &mut self.c2d.bc_buf,
+							Direction::CameraToClient => &mut self.d2c.bc_buf,
+						};
+						bytes::Buf::advance(buf, crate::bc::de::bad_message_len(buf));
+						return Err(e);
+					}
 				}
 			}
 			Ok(())

@@ -147,7 +147,7 @@ impl std::fmt::Debug for BcMediaIframe {
 			)
 			.entry(
 				&"data[-10..-1]",
-				&self.data[std::cmp::max(0, self.data.len() - 20)..self.data.len()].to_vec(),
+				&self.data[self.data.len().saturating_sub(20)..self.data.len()].to_vec(),
 			)
 			.entry(&"data.len()", &self.data.len())
 			.finish()
@@ -185,7 +185,7 @@ impl std::fmt::Debug for BcMediaPframe {
 			)
 			.entry(
 				&"data[-20..-1]",
-				&self.data[std::cmp::max(0, self.data.len() - 20)..self.data.len()].to_vec(),
+				&self.data[self.data.len().saturating_sub(20)..self.data.len()].to_vec(),
 			)
 			.entry(&"data.len()", &self.data.len())
 			.finish()
@@ -279,17 +279,16 @@ pub struct BcMediaAdpcm {
 impl BcMediaAdpcm {
 	/// The block size, this is bytes without the block header
 	pub fn block_size(&self) -> u32 {
-		self.data.len() as u32 - 4
+		(self.data.len() as u32).saturating_sub(4)
 	}
 
 	/// Returns duration in micro seconds;
 	pub fn duration(&self) -> Option<u32> {
-		let samples = self.block_size() * 2;
+		let samples = u64::from(self.block_size()) * 2;
 		// Always 8000Hz for ADPCM
-		const SAMPLE_FREQUENCY: u32 = 8000;
-		const MICROSECONDS: u32 = 1000000;
-		let duration = samples * MICROSECONDS / SAMPLE_FREQUENCY;
-		Some(duration)
+		const SAMPLE_FREQUENCY: u64 = 8000;
+		const MICROSECONDS: u64 = 1000000;
+		u32::try_from(samples * MICROSECONDS / SAMPLE_FREQUENCY).ok()
 	}
 }
 
@@ -325,10 +324,6 @@ mod tests {
 
 	#[test]
 	fn bc_media_iframe_debug_long_data() {
-		// The Debug impls use `self.data.len() - 20` unchecked, so
-		// callers must supply at least 20 bytes. Production callers
-		// always pass real iframes (many KB); we don't add a
-		// short-data test because it panics on unsigned underflow.
 		let frame = iframe_with_data((0u8..=60).collect());
 		let s = format!("{:?}", frame);
 		assert!(s.contains("data[0..10]"));
@@ -446,5 +441,19 @@ mod tests {
 			data: vec![0u8; 36],
 		};
 		assert_eq!(adpcm.duration(), Some(8000));
+	}
+
+	/// nvrlink patch: short and long frames neither panic nor wrap.
+	#[test]
+	fn short_and_long_frames_are_safe() {
+		for n in [0, 1, 19, 20, 21] {
+			let _ = format!("{:?}", iframe_with_data(vec![0; n]));
+			let _ = format!("{:?}", pframe_with_data(vec![0; n]));
+		}
+		let adpcm = |n| BcMediaAdpcm { data: vec![0; n] };
+		assert_eq!(adpcm(0).block_size(), 0);
+		assert_eq!(adpcm(3).duration(), Some(0));
+		// The most a frame can hold: two samples a byte at 8000 a second.
+		assert_eq!(adpcm(65_004).duration(), Some(16_250_000));
 	}
 }

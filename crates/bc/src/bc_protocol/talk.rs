@@ -314,7 +314,15 @@ impl BcCamera {
 			// from now, if it ran dry meanwhile).
 			playing_until =
 				playing_until.max(Instant::now()) + play_time([block.len()], sample_rate);
-			tokio::time::timeout(TALK_ACK_TIMEOUT, sub.recv()).await??;
+			let reply = tokio::time::timeout(TALK_ACK_TIMEOUT, sub.recv()).await??;
+			// nvrlink patch: a refused block was taken for a played one. 201 and 300 are
+			// successes too (reolink_aio).
+			if !matches!(reply.meta.response_code, 200 | 201 | 300) {
+				return Err(Error::CameraServiceUnavailable {
+					id: reply.meta.msg_id,
+					code: reply.meta.response_code,
+				});
+			}
 		}
 		Ok(playing_until)
 	}
@@ -993,5 +1001,31 @@ mod tests {
 			cam.talk_ability().await.unwrap_err(),
 			Error::MissingAbility { .. }
 		));
+	}
+
+	/// nvrlink patch: a block the camera refuses ends the talk with its answer, and the
+	/// speaker is given back.
+	#[tokio::test]
+	async fn talk_says_when_the_camera_refuses_a_block() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_TALKCONFIG)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_TALK)
+			.reply_with(|req| reply_err_code(req, 400))
+			.expect_msg(MSG_ID_TALKRESET)
+			.reply_with(reply_200_empty)
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		let config = ok_talk_config();
+		let (tx, rx) = tokio::sync::mpsc::channel(1);
+		let (block, _) = talk_format(&config).expect("usable");
+		tx.send(vec![0; block]).await.unwrap();
+		drop(tx);
+		let err = cam.talk_stream_async(rx, config).await.expect_err("refused");
+		assert!(
+			matches!(err, Error::CameraServiceUnavailable { code: 400, .. }),
+			"{err:?}"
+		);
 	}
 }
