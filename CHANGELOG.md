@@ -13,6 +13,8 @@
 - Only what the camera reports is shown. Every change is read back from the camera, and
   nothing else in its settings is touched. If it refuses, the control says why and goes back
   to what the camera has.
+- Settings the camera lists as view only for the user you are signed in as are shown greyed
+  out.
 
 ### Playback by events (#46)
 - **The event list covers the cameras on screen.** One camera: its events. A grid: those of

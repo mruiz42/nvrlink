@@ -108,6 +108,9 @@ the calendar, the timeline and the event list with a scripted day. It opens no c
 The script sets it for the playback shot. `NVRLINK_FAKE_PLAYBACK=events` is a day of
 cameras that record only events.
 
+With `NVRLINK_FAKE_DEVICES=1`, Settings → Cameras shows an imaginary camera.
+`NVRLINK_FAKE_VIEWER=1` signs in there as a user who may only look.
+
 Other `NVRLINK_FAKE_*` switches, for shots of the device list and the AI labels, are
 described on `crates/app/src/fake.rs`.
 

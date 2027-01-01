@@ -8,16 +8,18 @@
 //! The message numbers, value names and ranges follow reolink_aio (MIT), which was used as
 //! a protocol reference.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use bc::bc::model as msg;
+use bc::bc::xml::{AbilityInfo, AbilityInfoSubModule, AbilityInfoToken};
 use bc::bc::xml_edit;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::layout::ChannelKey;
 use crate::pipeline::{self, LiveOpts, Repaint};
+use crate::talk::abilities;
 
 /// The tabs of Settings → Cameras.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -123,6 +125,36 @@ impl Part {
                  </AiDetectCfg>\n</body>\n"
             )),
             _ => None,
+        }
+    }
+
+    /// Whether the ability info says this login may look at it but not change it. Only
+    /// when it says so: the names of most parts aren't known, and a change the camera
+    /// refuses is shown as that.
+    fn read_only(self, info: &AbilityInfo, channel: u8, recorder: bool) -> bool {
+        let named = |name: &str| {
+            let groups = [
+                &info.system,
+                &info.alarm,
+                &info.image,
+                &info.video,
+                &info.io,
+            ];
+            let all = abilities(&groups, channel, recorder);
+            let has = |kind| all.iter().any(|a| a.strip_suffix(kind) == Some(name));
+            has("_ro") && !has("_rw")
+        };
+        // No name to go by: everything in its group is for looking only.
+        let group = |g| {
+            let all = abilities(&[g], channel, recorder);
+            !all.is_empty() && all.iter().all(|a| a.ends_with("_ro"))
+        };
+        match self {
+            Part::Motion => named("motion"),
+            Part::Led => named("ledState"),
+            Part::Ai(_) => group(&info.alarm),
+            Part::Picture => group(&info.image),
+            Part::Spotlight | Part::Schedule | Part::Record => false,
         }
     }
 }
@@ -410,6 +442,8 @@ struct State {
     /// What the camera last reported of each part; an error: why it can't be read.
     parts: HashMap<Part, Result<String, String>>,
     outcomes: HashMap<usize, Outcome>,
+    /// Parts this login may not change.
+    read_only: HashSet<Part>,
     /// Parts not answered yet.
     reading: usize,
     /// Why the camera can't be reached at all.
@@ -432,18 +466,45 @@ enum Cmd {
 /// Where the settings are.
 pub enum Source {
     Camera(LiveOpts),
-    /// An imaginary camera (screenshots and tests), which takes what it is given.
-    Sample(HashMap<Part, String>),
+    /// An imaginary camera (screenshots and tests), which takes what it is given, and what
+    /// it says this login may do.
+    Sample(HashMap<Part, String>, Box<AbilityInfo>),
 }
 
 impl Source {
     async fn read(&self, part: Part) -> anyhow::Result<String> {
         match self {
             Source::Camera(o) => read(o, part).await.map(|(_, xml)| xml),
-            Source::Sample(parts) => parts
+            Source::Sample(parts, _) => parts
                 .get(&part)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("the camera doesn't have it")),
+        }
+    }
+
+    /// The parts this login may not change: none when the camera doesn't say.
+    async fn read_only(&self, recorder: bool) -> HashSet<Part> {
+        let of = |info: &AbilityInfo, channel| {
+            Part::ALL
+                .into_iter()
+                .filter(|p| p.read_only(info, channel, recorder))
+                .collect()
+        };
+        match self {
+            Source::Camera(o) => {
+                let info = match pipeline::connect(o).await {
+                    Ok(cam) => cam.get_abilityinfo().await.map_err(anyhow::Error::from),
+                    Err(e) => Err(e),
+                };
+                match info {
+                    Ok(info) => of(&info, o.channel),
+                    Err(e) => {
+                        log::debug!("camera settings, abilities: {e:#}");
+                        HashSet::new()
+                    }
+                }
+            }
+            Source::Sample(_, info) => of(info, 0),
         }
     }
 
@@ -461,7 +522,7 @@ impl Source {
                     .change_setting_for(get, ask.as_deref(), c.part.set(), &edits)
                     .await?)
             }
-            Source::Sample(parts) => {
+            Source::Sample(parts, _) => {
                 let now = parts.get_mut(&c.part).expect("it was shown");
                 for (path, v) in edits(now, c, value)? {
                     *now = xml_edit::set(now, &path, &v)?;
@@ -503,6 +564,8 @@ fn edits(xml: &str, c: &Control, value: &str) -> anyhow::Result<Vec<(String, Str
 /// One camera's settings, while Settings → Cameras shows it.
 pub struct CameraSettings {
     pub key: ChannelKey,
+    /// The camera is one of a recorder's.
+    pub recorder: bool,
     tx: UnboundedSender<Cmd>,
     state: Arc<Mutex<State>>,
     /// A slider being moved: nothing is sent until it is let go.
@@ -517,6 +580,7 @@ impl CameraSettings {
         rt: &tokio::runtime::Handle,
         repaint: Repaint,
         key: ChannelKey,
+        recorder: bool,
         source: Source,
     ) -> Self {
         let (tx, rx) = unbounded_channel();
@@ -524,9 +588,10 @@ impl CameraSettings {
             reading: Part::ALL.len(),
             ..State::default()
         }));
-        rt.spawn(run(source, rx, state.clone(), repaint));
+        rt.spawn(run(source, recorder, rx, state.clone(), repaint));
         let s = Self {
             key,
+            recorder,
             tx,
             state,
             moving: None,
@@ -576,9 +641,14 @@ impl CameraSettings {
         self.state().outcomes.get(&n).cloned()
     }
 
+    /// Whether this login may only look at control `n`.
+    pub fn read_only(&self, n: usize) -> bool {
+        self.state().read_only.contains(&CONTROLS[n].part)
+    }
+
     /// Set control `n`, after asking if that is called for.
     pub fn set(&mut self, n: usize, value: String) {
-        if CONTROLS[n].confirm.is_some_and(|(v, _)| v == value) {
+        if !self.read_only(n) && CONTROLS[n].confirm.is_some_and(|(v, _)| v == value) {
             self.asking = Some((n, value));
             return;
         }
@@ -595,7 +665,7 @@ impl CameraSettings {
     }
 
     fn send(&mut self, n: usize, value: String) {
-        if self.value(n).as_ref() == Some(&value) {
+        if self.read_only(n) || self.value(n).as_ref() == Some(&value) {
             return;
         }
         self.state()
@@ -607,6 +677,7 @@ impl CameraSettings {
 
 async fn run(
     mut source: Source,
+    recorder: bool,
     mut rx: UnboundedReceiver<Cmd>,
     state: Arc<Mutex<State>>,
     repaint: Repaint,
@@ -614,7 +685,7 @@ async fn run(
     // Ends when the page is closed or shows another camera, after what was asked for.
     while let Some(cmd) = rx.recv().await {
         match cmd {
-            Cmd::Read => read_all(&source, &state, &repaint).await,
+            Cmd::Read => read_all(&source, recorder, &state, &repaint).await,
             Cmd::Set(n, value) => {
                 let c = &CONTROLS[n];
                 let result = source.change(c, &value).await;
@@ -647,7 +718,7 @@ async fn run(
     }
 }
 
-async fn read_all(source: &Source, state: &Mutex<State>, repaint: &Repaint) {
+async fn read_all(source: &Source, recorder: bool, state: &Mutex<State>, repaint: &Repaint) {
     if let Source::Camera(o) = source
         && let Err(e) = pipeline::connect(o).await
     {
@@ -656,7 +727,12 @@ async fn read_all(source: &Source, state: &Mutex<State>, repaint: &Repaint) {
         s.reading = 0;
         return;
     }
-    state.lock().unwrap().error = None;
+    let read_only = source.read_only(recorder).await;
+    {
+        let mut s = state.lock().unwrap();
+        s.error = None;
+        s.read_only = read_only;
+    }
     // One at a time: a recorder passes each on to the camera, next to the video it sends.
     for part in Part::ALL {
         let got = source.read(part).await;
@@ -728,6 +804,34 @@ pub fn sample() -> HashMap<Part, String> {
     ])
 }
 
+/// The camera behind a test clip. `NVRLINK_FAKE_VIEWER=1`: signed in as [`viewer`].
+pub fn imaginary() -> Source {
+    let may_only_look = std::env::var("NVRLINK_FAKE_VIEWER").is_ok_and(|v| v == "1");
+    let info = if may_only_look {
+        viewer()
+    } else {
+        AbilityInfo::default()
+    };
+    Source::Sample(sample(), Box::new(info))
+}
+
+/// A login that may look at the imaginary camera's settings and not change them.
+pub fn viewer() -> AbilityInfo {
+    let only = |v: &str| {
+        Some(AbilityInfoToken {
+            sub_module: vec![AbilityInfoSubModule {
+                channel_id: Some(0),
+                ability_value: v.to_owned(),
+            }],
+        })
+    };
+    AbilityInfo {
+        alarm: only("motion_ro"),
+        image: only("ledState_ro"),
+        ..Default::default()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,8 +860,13 @@ mod tests {
     }
 
     async fn opened(parts: HashMap<Part, String>) -> CameraSettings {
+        opened_as(parts, AbilityInfo::default()).await
+    }
+
+    async fn opened_as(parts: HashMap<Part, String>, info: AbilityInfo) -> CameraSettings {
         let rt = tokio::runtime::Handle::current();
-        let s = CameraSettings::open(&rt, Arc::new(|| {}), "cam".into(), Source::Sample(parts));
+        let source = Source::Sample(parts, Box::new(info));
+        let s = CameraSettings::open(&rt, Arc::new(|| {}), "cam".into(), false, source);
         settled(&s).await;
         s
     }
@@ -815,6 +924,61 @@ mod tests {
         // Back on: no question.
         s.set(record, "1".into());
         assert!(s.asking.is_none());
+    }
+
+    fn listed(entries: &[(Option<u8>, &str)]) -> Option<AbilityInfoToken> {
+        Some(AbilityInfoToken {
+            sub_module: entries
+                .iter()
+                .map(|(c, v)| AbilityInfoSubModule {
+                    channel_id: *c,
+                    ability_value: (*v).to_owned(),
+                })
+                .collect(),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_login_that_may_only_look_changes_nothing() {
+        let mut s = opened_as(sample(), viewer()).await;
+        let light = nth(Part::Led, "Status light");
+        assert!(s.read_only(light));
+        assert!(s.read_only(nth(Part::Ai("people"), "Sensitivity")));
+        // Still shown.
+        assert_eq!(s.value(light).as_deref(), Some("open"));
+        s.set(light, "close".into());
+        settled(&s).await;
+        assert_eq!(s.value(light).as_deref(), Some("open"));
+        assert!(s.outcome(light).is_none());
+        // Nothing is said about recording: the camera decides.
+        assert!(!s.read_only(nth(Part::Schedule, "Record")));
+    }
+
+    #[test]
+    fn read_only_is_for_this_camera_and_only_when_it_says_so() {
+        let info = AbilityInfo {
+            alarm: listed(&[
+                (Some(0), "motion_ro, sound_ro"),
+                (Some(1), "motion_rw, sound_ro"),
+            ]),
+            image: listed(&[(None, "ledState_ro, isp_ro")]),
+            ..Default::default()
+        };
+        let ro = |part: Part, channel, recorder| part.read_only(&info, channel, recorder);
+        assert!(ro(Part::Motion, 0, true));
+        assert!(!ro(Part::Motion, 1, true));
+        assert!(!ro(Part::Motion, 2, true), "not listed");
+        assert!(ro(Part::Ai("people"), 0, true));
+        assert!(
+            !ro(Part::Ai("people"), 1, true),
+            "one of them can be changed"
+        );
+        // An entry without a channel counts for a single camera only.
+        assert!(ro(Part::Led, 0, false) && ro(Part::Picture, 0, false));
+        assert!(!ro(Part::Led, 0, true) && !ro(Part::Picture, 0, true));
+        for part in Part::ALL {
+            assert!(!part.read_only(&AbilityInfo::default(), 0, false));
+        }
     }
 
     #[test]

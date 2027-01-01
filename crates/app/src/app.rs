@@ -1447,14 +1447,17 @@ impl App {
                 _ => cameras.first().map(|c| c.key.clone()),
             })
             .flatten();
-        if self.camera_settings.as_ref().map(|s| &s.key) != wanted.as_ref() {
-            self.camera_settings = wanted.and_then(|key| {
+        // The recorder flag may still change right after sign-in.
+        let wanted = wanted.map(|k| (self.is_recorder(&k), k));
+        let shown = self.camera_settings.as_ref();
+        if shown.map(|s| (s.recorder, &s.key)) != wanted.as_ref().map(|(r, k)| (*r, k)) {
+            self.camera_settings = wanted.and_then(|(recorder, key)| {
                 let source = match &self.channel(&key)?.source {
                     Source::Live(o) => camera_settings::Source::Camera(o.clone()),
-                    _ => camera_settings::Source::Sample(camera_settings::sample()),
+                    _ => camera_settings::imaginary(),
                 };
                 let (rt, repaint) = (self.rt.handle(), self.repaint.clone());
-                Some(CameraSettings::open(rt, repaint, key, source))
+                Some(CameraSettings::open(rt, repaint, key, recorder, source))
             });
         }
         let before = self.settings.clone();

@@ -14,6 +14,9 @@ pub struct View {
     pub tab: Tab,
 }
 
+/// A control the camera has: its place in [`CONTROLS`], and its value.
+type Shown<'a> = (usize, &'a Control, String);
+
 /// How long "Saved" stays next to a control.
 const SAVED_FOR: std::time::Duration = std::time::Duration::from_secs(4);
 
@@ -84,7 +87,7 @@ pub fn show(
     ui.add_space(6.0);
 
     // The controls this camera has, by heading.
-    let mut groups: Vec<(&str, Vec<(usize, &Control, String)>)> = Vec::new();
+    let mut groups: Vec<(&str, Vec<Shown>)> = Vec::new();
     for (n, c) in CONTROLS
         .iter()
         .enumerate()
@@ -106,7 +109,14 @@ pub fn show(
     }
     for (heading, controls) in groups {
         group(ui, |ui| {
-            ui.label(RichText::new(heading).size(14.0).strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(heading).size(14.0).strong());
+                if controls.iter().all(|(n, ..)| s.read_only(*n)) {
+                    ui.weak("View only").on_hover_text(
+                        "The user you are signed in as may not change these on this camera.",
+                    );
+                }
+            });
             ui.add_space(4.0);
             for (n, c, value) in controls {
                 row(ui, s, n, c, &value);
@@ -117,14 +127,21 @@ pub fn show(
 
 fn row(ui: &mut egui::Ui, s: &mut CameraSettings, n: usize, c: &Control, value: &str) {
     ui.horizontal(|ui| {
-        let label = ui.add_sized(
-            [150.0, 20.0],
-            egui::Label::new(c.label).halign(egui::Align::Min),
-        );
+        let left = egui::Layout::left_to_right(egui::Align::Center);
+        let label = ui
+            .allocate_ui_with_layout(egui::vec2(150.0, 20.0), left, |ui| {
+                ui.set_min_width(150.0);
+                ui.label(c.label)
+            })
+            .inner;
         if !c.help.is_empty() {
             label.on_hover_text(c.help);
         }
-        if let Some(new) = editor(ui, s, n, c, value) {
+        let may = !s.read_only(n);
+        let picked = ui
+            .add_enabled_ui(may, |ui| editor(ui, s, n, c, value))
+            .inner;
+        if let Some(new) = picked {
             s.set(n, new);
         }
         match s.outcome(n) {
