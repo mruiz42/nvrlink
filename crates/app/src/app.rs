@@ -12,7 +12,7 @@ use eframe::egui::{
 use eframe::egui_wgpu;
 use video::HwMode;
 
-use bc::bc_protocol::{Direction, Encryption, StreamKind};
+use bc::bc_protocol::{Direction, Encryption, LensPart, StreamKind};
 
 use crate::alerts::{self, AlertService, Alerts};
 use crate::camera_settings::{self, CameraSettings};
@@ -409,6 +409,8 @@ pub struct App {
     /// Pan/tilt of the live camera shown alone (if it has it).
     ptz: Option<crate::ptz::Ptz>,
     ptz_speed: f32,
+    /// Optical zoom and focus of the selected camera.
+    lens: Option<crate::lens::Lens>,
     /// What each camera last reported about PTZ and talk, for Settings → Devices (the
     /// live objects exist for the selected camera only).
     detected: HashMap<ChannelKey, settings_ui::Detected>,
@@ -776,6 +778,7 @@ impl App {
             snapshot: None,
             clips: Default::default(),
             ptz: None,
+            lens: None,
             ptz_speed: crate::ptz::DEFAULT_SPEED,
             detected: HashMap::new(),
             talk: None,
@@ -2389,6 +2392,7 @@ impl App {
                         ui.weak("Scroll to zoom");
                     }
                     self.ptz_toolbar(ui);
+                    self.lens_toolbar(ui);
                     if let Some(t) = &self.talk {
                         t.notice(ui);
                     }
@@ -2596,6 +2600,61 @@ impl App {
         }
     }
 
+    /// Zoom and focus follow the selected live camera, like PTZ.
+    fn sync_lens(&mut self) {
+        let want = self.control_target();
+        let want = want
+            .map(|(k, o)| (k, crate::lens::Source::Camera(o)))
+            .or_else(|| {
+                let k = self.arrangement.selected().filter(|_| !self.playback_on)?;
+                let clip = self.channel(k).is_some_and(Channel::is_file);
+                Some((k.to_owned(), clip.then(crate::lens::fake).flatten()?))
+            });
+        match (want, &self.lens) {
+            (Some((k, _)), Some(l)) if l.key == k => {}
+            (Some((k, source)), _) => {
+                let (rt, repaint) = (self.rt.handle(), self.repaint.clone());
+                self.lens = Some(crate::lens::Lens::start(rt, repaint, k, source));
+            }
+            (None, _) => self.lens = None,
+        }
+    }
+
+    /// Toolbar controls for the lens, where the camera has one that moves.
+    fn lens_toolbar(&mut self, ui: &mut egui::Ui) {
+        let Some(l) = &mut self.lens else { return };
+        if l.place(LensPart::Zoom).is_none() && l.place(LensPart::Focus).is_none() {
+            return;
+        }
+        ui.separator();
+        menu_that_stays(ui, "Lens ▾", |ui| {
+            for (part, label, hint) in [
+                (
+                    LensPart::Zoom,
+                    "Zoom",
+                    "Moves the camera's own lens, so recordings change too",
+                ),
+                (
+                    LensPart::Focus,
+                    "Focus",
+                    "Many cameras focus by themselves after a zoom",
+                ),
+            ] {
+                let Some(p) = l.place(part) else { continue };
+                ui.label(label);
+                ui.spacing_mut().slider_width = 180.0;
+                let mut at = p.now;
+                let slider = egui::Slider::new(&mut at, p.min..=p.max).show_value(false);
+                let resp = ui.add(slider).on_hover_text(hint);
+                let held = resp.is_pointer_button_down_on() || resp.dragged();
+                l.slide(part, at, held);
+            }
+        });
+        if let Some(e) = l.error() {
+            ui.colored_label(ERROR_TEXT, "Lens failed").on_hover_text(e);
+        }
+    }
+
     /// Talk follows the selected live camera, like PTZ; selecting another stops any talk.
     fn sync_talk(&mut self) {
         if let Some(held) = self.fake_talk {
@@ -2679,7 +2738,7 @@ impl App {
         .on_hover_text("Speed (hold an arrow on the picture, or an arrow key, to move)");
         let Some(p) = &mut self.ptz else { return };
         let presets = p.presets();
-        ui.menu_button("Presets ▾", |ui| {
+        menu_that_stays(ui, "Presets ▾", |ui| {
             if presets.is_empty() {
                 ui.weak("No presets yet");
             }
@@ -3800,6 +3859,15 @@ fn speaker(painter: &egui::Painter, c: egui::Pos2, scale: f32, on: bool, stroke:
     }
 }
 
+/// A menu with more in it than buttons: a click inside doesn't close it.
+fn menu_that_stays(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    use egui::containers::menu::{MenuButton, MenuConfig};
+    let stays = egui::PopupCloseBehavior::CloseOnClickOutside;
+    MenuButton::new(label)
+        .config(MenuConfig::new().close_behavior(stays))
+        .ui(ui, add);
+}
+
 /// Smallest tile that gets the PTZ pad and the mic button drawn on it (the pad is 90 px
 /// square, 40 px above the bottom edge; the mic sits at the lower left).
 const CONTROLS_MIN: egui::Vec2 = vec2(220.0, 160.0);
@@ -4526,6 +4594,7 @@ impl App {
         if release && let Some(p) = &mut self.ptz {
             p.release_if_unseen();
         }
+        self.sync_lens();
         self.sync_talk();
         if release && let Some(t) = &mut self.talk {
             t.release_if_unseen();

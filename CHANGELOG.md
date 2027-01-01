@@ -16,6 +16,11 @@
 - Settings the camera lists as view only for the user you are signed in as are shown greyed
   out.
 
+### Optical zoom and focus
+- **Lens ▾** in the toolbar, next to the pan/tilt presets, for a camera shown alone that has a
+  lens that moves. It moves the camera's own lens; scrolling still enlarges only the picture.
+- The **Presets ▾** menu stays open while you type a name for a new one.
+
 ### Playback by events (#46)
 - **The event list covers the cameras on screen.** One camera: its events. A grid: those of
   the cameras on that page. The marks, the list and ◀ Event / Event ▶ now always agree.

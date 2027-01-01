@@ -19,6 +19,7 @@ mod groups;
 mod labeler;
 mod labels;
 mod layout;
+mod lens;
 mod logfile;
 mod login;
 mod model;

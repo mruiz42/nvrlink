@@ -59,7 +59,7 @@ pub use ledstate::LightState;
 pub use login::MaxEncryption;
 pub use motion::{MotionData, MotionStatus};
 pub use pirstate::PirState;
-pub use ptz::Direction;
+pub use ptz::{Direction, LensPart};
 pub use pushinfo::PhoneType;
 pub use resolution::*;
 use std::sync::Arc;
