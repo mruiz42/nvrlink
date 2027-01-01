@@ -319,6 +319,10 @@ impl Discoverer {
 				// Recv while channel is viable
 				while let Some(msg) = reply.next().await {
 					if let Ok((reply, addr)) = msg {
+						// nvrlink patch: a goodbye counts from the device we asked only.
+						if let Some(e) = reply.goodbye().filter(|_| addr == dest) {
+							return Err(e);
+						}
 						if let Some(result) = map(reply, addr) {
 							return Ok(result);
 						}
@@ -659,16 +663,20 @@ impl Discoverer {
 								}),
 						},
 						RegisterResult {
+							dev: register_dev,
 							dmap: register_dmap,
 							sid: register_sid,
 							..
 						},
 					) if cid == register_result.client_id
 						&& &sid == register_sid
-						&& register_dmap
-							.as_ref()
-							.map(|dmap| &addr == dmap)
-							.unwrap_or(false) && &conn == "local" =>
+						// nvrlink patch: on our own network it calls from its own address.
+						// (It was compared with the one the servers see it at only, as
+						// upstream still does.)
+						&& [register_dev, register_dmap]
+							.into_iter()
+							.any(|known| known.as_ref() == Some(&addr))
+						&& &conn == "local" =>
 					{
 						Some((addr, tid, did))
 					}
@@ -3084,5 +3092,118 @@ mod internal_tests {
 			buffered <= 32,
 			"rx_flood buffered {buffered} packets — bounded-channel cap regression?",
 		);
+	}
+
+	/// nvrlink patch: a junk datagram, or a goodbye from someone else, doesn't end the search.
+	#[tokio::test]
+	async fn discovery_goes_on_after_junk_and_a_strangers_goodbye() {
+		let (peer, _) = scripted_peer().await;
+		let (stranger, _) = scripted_peer().await;
+		let d = Discoverer::new().await.unwrap();
+		let to = SocketAddr::from(([127, 0, 0, 1], d.local_addr().port()));
+		let mut rx = d.subscribe(0x77).await.expect("subscribe");
+		stranger.send_to(b"not a Reolink packet", to).await.unwrap();
+		let bye = UdpXml::D2cDisc(crate::bcudp::xml::D2cDisc { cid: 1, did: 2 });
+		peer_send(
+			&stranger,
+			BcUdp::Discovery(UdpDiscovery { tid: 5, payload: bye }),
+			to,
+		)
+		.await;
+		let answer = UdpXml::C2dHb(C2dHb { cid: 0, did: 0 });
+		peer_send(
+			&peer,
+			BcUdp::Discovery(UdpDiscovery { tid: 0x77, payload: answer }),
+			to,
+		)
+		.await;
+		let got = t_timeout(T, rx.recv())
+			.await
+			.expect("the reader is alive")
+			.expect("still subscribed");
+		assert!(got.is_ok(), "{got:?}");
+	}
+
+	/// nvrlink patch: the device we are asking says goodbye: no need to wait for the timeout.
+	#[tokio::test]
+	async fn a_goodbye_from_the_device_asked_ends_that_request() {
+		let (peer, _) = scripted_peer().await;
+		let peer_addr = peer.local_addr().unwrap();
+		let d = Discoverer::new().await.unwrap();
+		let to = SocketAddr::from(([127, 0, 0, 1], d.local_addr().port()));
+		let ask = UdpDiscovery {
+			tid: 0x78,
+			payload: UdpXml::C2dHb(C2dHb { cid: 0, did: 0 }),
+		};
+		let (got, ()) = tokio::join!(
+			t_timeout(T, d.retry_send(ask, peer_addr, |_, _| None::<()>)),
+			async {
+				let _ = peer_recv(&peer).await;
+				let bye = UdpXml::D2cDisc(crate::bcudp::xml::D2cDisc { cid: 1, did: 2 });
+				peer_send(
+					&peer,
+					BcUdp::Discovery(UdpDiscovery { tid: 0x78, payload: bye }),
+					to,
+				)
+				.await;
+			}
+		);
+		let got = got.expect("before the timeout");
+		assert!(matches!(got, Err(Error::CameraTerminate)), "{got:?}");
+	}
+
+	/// nvrlink patch: a camera on our own network calls from its own address, not from the
+	/// one the servers see it at.
+	#[tokio::test]
+	async fn device_initiated_local_accepts_the_cameras_own_address() {
+		let (camera, camera_addr) = scripted_peer().await;
+		let (server, server_addr) = scripted_peer().await;
+		let d = Discoverer::new().await.unwrap();
+		let to = SocketAddr::from(([127, 0, 0, 1], d.local_addr().port()));
+		let reg = RegisterResult {
+			reg: server_addr,
+			dev: Some(camera_addr),
+			dmap: Some(SocketAddr::from(([192, 0, 2, 1], 5000))),
+			relay: None,
+			client_id: 11,
+			sid: 22,
+		};
+		let (got, ()) = tokio::join!(
+			t_timeout(Duration::from_secs(5), d.device_initiated_dev(&reg)),
+			async {
+				// Let it start listening.
+				tokio::time::sleep(Duration::from_millis(50)).await;
+				let hello = UdpXml::D2cT(crate::bcudp::xml::D2cT {
+					sid: 22,
+					conn: "local".into(),
+					cid: 11,
+					did: 33,
+				});
+				peer_send(
+					&camera,
+					BcUdp::Discovery(UdpDiscovery { tid: 9, payload: hello }),
+					to,
+				)
+				.await;
+				let (_, from) = t_timeout(T, peer_recv(&camera)).await.expect("accepted");
+				let ok = UdpXml::D2cCfm(crate::bcudp::xml::D2cCfm {
+					sid: 22,
+					cid: 11,
+					did: 33,
+					conn: "local".into(),
+					rsp: 0,
+					time_r: Some(0),
+				});
+				peer_send(
+					&camera,
+					BcUdp::Discovery(UdpDiscovery { tid: 9, payload: ok }),
+					from,
+				)
+				.await;
+			}
+		);
+		drop(server);
+		let got = got.expect("in time").expect("connected");
+		assert_eq!((got.addr, got.camera_id), (camera_addr, 33));
 	}
 }

@@ -41,6 +41,8 @@
 - Talk: when the camera refuses the sound, nvrlink says so. It looked as if it had been played.
 - On a recorder, what you may do with one camera no longer depends on what you may do with the
   last one it lists.
+- Connections over UDP (not used for a recorder on your network): a stray packet no longer ends
+  them, and a stream no longer gets stuck when many packets arrive out of order.
 
 ## 0.6.2 (unreleased)
 

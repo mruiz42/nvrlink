@@ -385,7 +385,11 @@ impl UdpFlowState {
 			log::debug!("BcUdp Data packet_id == u32::MAX; dropping (would overflow ack range)");
 			return false;
 		}
-		if packet_id >= self.packets_want && self.received.len() < REORDER_CAP {
+		// nvrlink patch: the packet everything waits for is always taken. Turned away when the
+		// buffer was full, it left the stream stuck for good.
+		if packet_id == self.packets_want
+			|| (packet_id > self.packets_want && self.received.len() < REORDER_CAP)
+		{
 			self.received.insert(packet_id, data.payload);
 			true
 		} else if self.received.len() >= REORDER_CAP {
@@ -510,7 +514,7 @@ impl UdpFlowState {
 	}
 
 	/// Current size of the recv reorder buffer. Bounded by
-	/// [`REORDER_CAP`] — `handle_data` rejects further inserts at cap.
+	/// [`REORDER_CAP`], plus the one packet it waits for.
 	pub fn received_len(&self) -> usize {
 		self.received.len()
 	}
@@ -590,6 +594,15 @@ impl UdpPayloadInner {
                             packet = inner.next() => {
                                 log::trace!("Cam->App");
                                 let packet = packet.ok_or(Error::BcUdpDropReceiver(BcUdpDropReceiverKind::NoneReceived))??;
+                                // nvrlink patch: only what the camera sends keeps the connection
+                                // alive, and only the camera can end it.
+                                if packet.1 != thread_camera_addr {
+                                    log::trace!("Ignoring a packet from {}", packet.1);
+                                    continue;
+                                }
+                                if let Some(e) = packet.0.goodbye() {
+                                    break Err(e);
+                                }
                                 recv_timeout.as_mut().reset(Instant::now() + Duration::from_secs(TIME_OUT));
                                 // let packet = socket_rx.next().await.ok_or(Error::BcUdpDropReceiver)??;
                                 socket_out_tx.try_send(packet).map_err(|e| Error::BcUdpDropReceiver(BcUdpDropReceiverKind::SendFailed(format!("{e:?}"))))?;
@@ -1682,5 +1695,70 @@ mod tests {
 		// Confirm consecutive drain calls past consumed IDs are no-ops.
 		assert_eq!(s.drain_contiguous().len(), 0);
 		assert_eq!(s.packets_want(), 2);
+	}
+
+	/// nvrlink patch: the packet everything waits for fits even when the buffer is full.
+	#[test]
+	fn the_missing_packet_is_taken_when_the_buffer_is_full() {
+		let mut flow = UdpFlowState::new(1, 2);
+		let data = |packet_id| UdpData {
+			connection_id: 1,
+			packet_id,
+			payload: vec![packet_id as u8],
+		};
+		for id in 1..=REORDER_CAP as u32 {
+			assert!(flow.handle_data(data(id)));
+		}
+		assert!(!flow.handle_data(data(REORDER_CAP as u32 + 1)), "full");
+		assert!(flow.handle_data(data(0)), "the one that is missing");
+		assert_eq!(flow.drain_contiguous().len(), REORDER_CAP + 1);
+		assert_eq!(flow.received_len(), 0);
+	}
+
+	/// nvrlink patch: only the camera can end the connection, and only what it sends counts.
+	#[tokio::test]
+	async fn junk_and_strangers_do_not_end_the_connection() {
+		use crate::bcudp::xml::{D2cDisc, UdpXml};
+		let camera = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let ours = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+		let to = ours.local_addr().unwrap();
+		let source = BcUdpSource::new_from_socket(ours, camera.local_addr().unwrap())
+			.await
+			.unwrap();
+		let mut payloads = source.into_payload_source(1, 2).await;
+		let wire = |p: BcUdp| p.serialize(Vec::new()).unwrap();
+		let bye = || {
+			wire(BcUdp::Discovery(UdpDiscovery {
+				tid: 3,
+				payload: UdpXml::D2cDisc(D2cDisc { cid: 1, did: 2 }),
+			}))
+		};
+		for s in [&camera, &stranger] {
+			s.send_to(b"not a Reolink packet", to).await.unwrap();
+		}
+		stranger.send_to(&bye(), to).await.unwrap();
+		stranger
+			.send_to(&wire(data_packet(1, 0, vec![6])), to)
+			.await
+			.unwrap();
+		camera
+			.send_to(&wire(data_packet(1, 0, vec![5])), to)
+			.await
+			.unwrap();
+		let got = tokio::time::timeout(T, payloads.next())
+			.await
+			.expect("still receiving")
+			.expect("still open")
+			.expect("no error");
+		assert_eq!(got, vec![5]);
+
+		// The camera itself saying goodbye ends it.
+		camera.send_to(&bye(), to).await.unwrap();
+		let end = tokio::time::timeout(T, async {
+			while let Some(Ok(_)) = payloads.next().await {}
+		})
+		.await;
+		assert!(end.is_ok(), "the connection ends");
 	}
 }

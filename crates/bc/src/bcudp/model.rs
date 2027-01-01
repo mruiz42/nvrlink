@@ -24,6 +24,26 @@ impl BcUdp {
 			Self::Data(data) => data.connection_id,
 		}
 	}
+
+	/// The error this packet stands for when it comes from the device we talk to: the camera
+	/// or the relay ended the connection. nvrlink patch: the codec raised it, whoever sent it.
+	pub(crate) fn goodbye(&self) -> Option<crate::Error> {
+		match self {
+			Self::Discovery(disc) => disc.goodbye(),
+			_ => None,
+		}
+	}
+}
+
+impl UdpDiscovery {
+	/// See [`BcUdp::goodbye`].
+	pub(crate) fn goodbye(&self) -> Option<crate::Error> {
+		match self.payload {
+			UdpXml::R2cDisc(_) => Some(crate::Error::RelayTerminate),
+			UdpXml::D2cDisc(_) => Some(crate::Error::CameraTerminate),
+			_ => None,
+		}
+	}
 }
 
 /// Magic for the UDP Discovery packet
