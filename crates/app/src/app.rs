@@ -591,7 +591,6 @@ struct FakeLabels {
 /// stopped asking for frames (a Wayland compositor does that for a window on another
 /// workspace, and reports nothing). So the passes without a `ui` are counted here
 /// instead of asking the system why.
-#[derive(Default)]
 struct Unseen {
     /// `ui` ran since the last `logic`.
     ui_ran: bool,
@@ -610,6 +609,17 @@ struct UnseenWork {
     /// window is surely not drawn: one pass without a `ui` also happens to a visible
     /// window whose redraw came late, and must not cut a move the user is holding.
     release: bool,
+}
+
+impl Default for Unseen {
+    fn default() -> Self {
+        Self {
+            // The first `logic` has no pass before it that could have missed its `ui`.
+            ui_ran: true,
+            passes: 0,
+            released: false,
+        }
+    }
 }
 
 impl Unseen {
@@ -641,8 +651,8 @@ impl Unseen {
 #[derive(Default)]
 struct Bandwidth {
     since: Option<Instant>,
-    /// Pipeline key → bytes at the last sample.
-    last: HashMap<String, u64>,
+    /// Pipeline key → its tile, and the tile's bytes at the last sample.
+    last: HashMap<String, (std::sync::Weak<Tile>, u64)>,
     /// Pipeline key → bits per second.
     rates: HashMap<String, f64>,
     total: f64,
@@ -668,15 +678,17 @@ impl Bandwidth {
                 continue; // file replays, or nothing received yet
             }
             match self.last.get(key) {
-                Some(prev) => {
-                    let more = b.saturating_sub(*prev);
+                Some((tile, prev)) => {
+                    // One that restarted has a new tile, which counts from 0.
+                    let same = std::ptr::eq(tile.as_ptr(), Arc::as_ptr(&r.tile));
+                    let more = b.saturating_sub(if same { *prev } else { 0 });
                     rates.insert(key.clone(), more as f64 * 8.0 / dt);
                     self.received += more;
                 }
                 // A pipeline seen for the first time: all it has received so far.
                 None => self.received += b,
             }
-            last.insert(key.clone(), b);
+            last.insert(key.clone(), (Arc::downgrade(&r.tile), b));
         }
         self.total = rates.values().sum();
         self.rates = rates;
@@ -4464,7 +4476,15 @@ impl App {
         let form = self.login.as_mut()?;
         form.set_exceptions(&self.known);
         let ev = form.show(ui, &rt, &self.repaint);
-        // Devices forgotten (×) in the form's list.
+        self.take_form_changes(ev.is_some());
+        ev
+    }
+
+    /// Carry over what the form did to the devices and passwords it was given: devices
+    /// forgotten (×), and saved passwords that expired or were rejected. `signed_in`: it
+    /// has just finished.
+    fn take_form_changes(&mut self, signed_in: bool) {
+        let Some(form) = &self.login else { return };
         let still = form.devices().to_vec();
         let offered = std::mem::take(&mut self.login_offered);
         self.known.retain(|k| {
@@ -4477,10 +4497,9 @@ impl App {
         }
         self.login_offered = still;
         // Keep password-state changes (expired / rejected) for the next save.
-        if ev.is_none() && !self.login_window {
+        if !signed_in && !self.login_window {
             self.remembered = Some(form.saved().clone());
         }
-        ev
     }
 
     /// The form signed in: keep (or drop) the password, and add the device.
@@ -4888,6 +4907,8 @@ impl App {
     /// or talk whose control wasn't drawn since the last call (once per drawn frame, see
     /// [`UnseenWork::release`]).
     fn before_drawing(&mut self, ctx: &egui::Context, release: bool) {
+        // Here, so that it also counts while Settings covers the grid.
+        self.bandwidth.sample(&self.running);
         self.take_names();
         self.follow_set_clocks();
         self.sync_alert_service();
@@ -4925,7 +4946,6 @@ impl App {
             self.focus_frame = None;
             self.zoom_for = alone;
         }
-        self.bandwidth.sample(&self.running);
         // The playhead follows the camera last picked on the timeline or in the event list,
         // else the first camera on screen that reports a position.
         if self.playback_on {
@@ -4938,7 +4958,7 @@ impl App {
                 .filter_map(|k| self.channel(k))
                 .filter_map(|c| self.status_of(c))
                 // Not from one that waits for its next footage while others play.
-                .find_map(|s| s.pos.filter(|_| s.gap.is_none()));
+                .find_map(|s| Some((s.pos.filter(|_| s.gap.is_none())?, s.state == "playing")));
             let waiting = keys
                 .iter()
                 .filter_map(|k| self.channel(k))
@@ -4953,8 +4973,9 @@ impl App {
                 .any(|c| self.status_of(c).is_some_and(|s| s.state == "playing"));
             if let Some(pb) = &mut self.playback {
                 // All of them waiting: where the clock is going.
-                let pos = pos.or_else(|| waiting.then(|| pb.clock.reached_ms().div_euclid(1000)));
-                pb.report_position(pos);
+                let clock = || (pb.clock.reached_ms().div_euclid(1000), true);
+                let pos = pos.or_else(|| waiting.then(clock));
+                pb.report_position(pos.map(|p| p.0), pos.is_some_and(|p| p.1));
                 pb.settle(video);
             }
         }
@@ -4968,7 +4989,9 @@ impl App {
             return;
         };
         form.set_exceptions(&self.known);
-        if let Some(ev) = form.poll(&rt, &self.repaint) {
+        let ev = form.poll(&rt, &self.repaint);
+        self.take_form_changes(ev.is_some());
+        if let Some(ev) = ev {
             self.signed_in(ev);
         }
     }
@@ -5010,7 +5033,8 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let reported = ctx.input(|i| i.viewport().visible()) == Some(false);
         let work = self.unseen.logic(reported);
-        match (work.upkeep, self.hidden) {
+        // (One redraw that came late is not worth a line.)
+        match (work.release, self.hidden) {
             (true, None) => {
                 log::debug!("window out of sight: carrying on without drawing");
                 self.hidden = Some((
@@ -5019,7 +5043,7 @@ impl eframe::App for App {
                     self.sound_packets(),
                 ));
             }
-            (false, Some((since, bytes, sound))) => {
+            (_, Some((since, bytes, sound))) if !work.upkeep => {
                 self.hidden = None;
                 let line = format!(
                     "window shown again after {} s out of sight: {:.1} MB of video and sound \
@@ -5450,10 +5474,7 @@ mod tests {
     /// What `logic` is told after each pass: `u` = a pass with a `ui`, `l` = one without.
     /// The first `logic` of the run comes with a `ui`, like any visible window.
     fn unseen_after(passes: &str, reported: bool) -> Vec<UnseenWork> {
-        let mut unseen = Unseen {
-            ui_ran: true,
-            ..Default::default()
-        };
+        let mut unseen = Unseen::default();
         passes
             .chars()
             .map(|pass| {
@@ -5478,6 +5499,33 @@ mod tests {
         upkeep: true,
         release: true,
     };
+
+    #[test]
+    fn a_restarted_pipeline_is_counted_from_its_start() {
+        let key: ChannelKey = "192.0.2.10:9000/ch0#sd".into();
+        let running = |bytes| {
+            let tile = Tile::new(1, "Camera".into());
+            tile.set_bytes(bytes);
+            let r = Running {
+                tile,
+                hidden_since: None,
+            };
+            HashMap::from([(key.clone(), r)])
+        };
+        let mut b = Bandwidth::default();
+        let mut sample = |r: &HashMap<ChannelKey, Running>| {
+            b.since = Some(Instant::now() - Duration::from_secs(2));
+            b.sample(r);
+            b.received
+        };
+        let first = running(1_000);
+        assert_eq!(sample(&first), 1_000);
+        first[&key].tile.set_bytes(1_500);
+        assert_eq!(sample(&first), 1_500);
+        // Restarted: less than before, then more.
+        assert_eq!(sample(&running(400)), 1_900);
+        assert_eq!(sample(&running(900)), 2_800);
+    }
 
     #[test]
     fn a_window_that_is_drawn_leaves_the_upkeep_to_ui() {

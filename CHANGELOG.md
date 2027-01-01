@@ -83,6 +83,13 @@
   connection could close before the device had been told.
 - After days on one connection, when its message numbers start again, an answer is no longer
   misread as video or given to another request.
+- Playback: a day picked in the calendar is no longer undone by an earlier click still waiting
+  or by ±30 s, and a camera whose next footage is a day later no longer moves the timeline
+  there while the others still load.
+- The event list stays where it is when you click a row that is on screen.
+- ↓ and ◀ Event no longer get stuck when a person and a vehicle, say, are seen by one camera in
+  the same second.
+- A saved password the device rejects is no longer listed as saved.
 
 ## 0.6.2 (unreleased)
 
