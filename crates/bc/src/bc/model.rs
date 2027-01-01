@@ -183,6 +183,18 @@ pub const MSG_ID_GET_FLOODLIGHT: u32 = 289;
 pub const MSG_ID_GET_AI_ALARM: u32 = 342;
 /// Object detection per type: write
 pub const MSG_ID_SET_AI_ALARM: u32 = 343;
+/// The patrols of a pan/tilt camera: read only
+pub const MSG_ID_GET_PTZ_PATROL: u32 = 64;
+/// The guard point of a pan/tilt camera: write, and go there
+pub const MSG_ID_SET_PTZ_GUARD: u32 = 331;
+/// The guard point of a pan/tilt camera: read
+pub const MSG_ID_GET_PTZ_GUARD: u32 = 332;
+/// Calibrate the motors of a pan/tilt camera
+pub const MSG_ID_PTZ_CALIBRATE: u32 = 341;
+/// Auto-tracking, and crying detection: read
+pub const MSG_ID_GET_AI_CFG: u32 = 299;
+/// Auto-tracking, and crying detection: write
+pub const MSG_ID_SET_AI_CFG: u32 = 300;
 
 // nvrlink: what a camera does on an event, its sound and its sensors. Numbers from reolink_aio.
 /// Get whether events are uploaded to an FTP server
@@ -246,6 +258,9 @@ pub fn is_setting(msg_id: u32) -> bool {
 			| MSG_ID_GET_AUDIO_NOISE
 			| MSG_ID_GET_GENERAL
 			| MSG_ID_STREAM_INFO_LIST
+			| MSG_ID_GET_PTZ_PATROL
+			| MSG_ID_GET_PTZ_GUARD
+			| MSG_ID_GET_AI_CFG
 			| MSG_ID_GET_SUPPORT
 			| MSG_ID_GET_LED_STATUS
 			| MSG_ID_GET_FLOODLIGHT

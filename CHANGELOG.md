@@ -14,6 +14,17 @@
   sensor (PIR): on or off, sensitivity, fewer false alarms. Read only while that page is open.
 - **Picture**: autofocus on or off.
 
+### What a pan/tilt camera does by itself
+- **Presets ▾** in the toolbar, for a pan/tilt camera shown alone, now also has:
+  - Guard point: whether the camera returns to it, and after how long. **Go there** turns the
+    camera to it; **Save here…** makes where it points now the guard point, after asking.
+  - Patrols: start and stop the ones set up in the camera, and see which one is running.
+  - **Auto-tracking** on or off.
+  - **Calibrate…**, after asking: the camera turns all the way round.
+- Only what the camera reports is shown, and what is switched or set is read back from it.
+  (Where its guard point is it doesn't tell: **Save here…** goes by its answer.) A user who
+  may only look sees it all greyed out.
+
 ## 0.7.0 (unreleased)
 
 ### Camera settings

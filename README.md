@@ -46,6 +46,8 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
   `Pictures/nvrlink`.
 - Pan and tilt: the arrow keys work in the single view; the toolbar has the speed and a
   **Presets** menu. Talk: hold **T** as well as 🎙.
+- What a pan/tilt camera does by itself is in the **Presets** menu too: the guard point it
+  returns to, its patrols, auto-tracking and calibrating. New patrols can't be set up here.
 - Optical zoom and focus: **Lens ▾** in the single view, on cameras with a lens that moves.
 - **Siren…** in the single view sounds the camera's siren once, after asking, on cameras that
   have one.
