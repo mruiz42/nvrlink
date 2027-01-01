@@ -1,9 +1,7 @@
-# nvrlink handoff, updated 2026-12-31 (evening)
+# nvrlink handoff, updated 2027-01-01
 
 Working notes for whoever picks this up next. This file lives only on the `handoff` branch; don't merge it.
 Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events rework + camera settings.
-
-This version replaces the earlier one, which said #55 was failing. It no longer is.
 
 ## Where things stand
 
@@ -21,9 +19,15 @@ This version replaces the earlier one, which said #55 was failing. It no longer 
 | #54 | `feat/events-rework` | `testing` | 0.7.0, #46: playback by events. Draft | green |
 | #55 | `feat/settings-foundation` | #54 | 0.7.0: camera settings. Draft | green |
 | #56 | `feat/lens-zoom` | #55 | 0.7.0: optical zoom and focus. Draft | green |
+| #57 | `fix/protocol-correctness` | #56 | #36. Draft | see the PR |
+| #58 | `fix/udp-robustness` | #57 | #33. Draft | see the PR |
+| #59 | `fix/labels-follow-ups` | #58 | #34. Draft | see the PR |
+| #60 | `feat/siren` | #59 | 0.7.0: siren. Draft | see the PR |
+| #61 | `feat/disks` | #60 | 0.7.0: disk status. Draft | see the PR |
+| #62 | `feat/restart` | #61 | 0.7.0: restart a device. Draft | see the PR |
 
 - "Audit red" means only the dependency audit fails; #52 updates the affected packages. Linux, macOS and Windows pass.
-- The top of the stack, `feat/lens-zoom`, contains everything. Its build is the one to try: [this run](https://github.com/mruiz42/nvrlink/actions/runs/53091303186), artifact `nvrlink-macos` (also `nvrlink-linux`, `nvrlink-windows`).
+- The top of the stack, `feat/restart` (#62), contains everything. Its build is the one to try: artifact `nvrlink-macos` of its latest run (also `nvrlink-linux`, `nvrlink-windows`).
 
 ## Not tested yet
 
@@ -33,10 +37,13 @@ This version replaces the earlier one, which said #55 was failing. It no longer 
 - **#55:** "View only" is known for motion and the lights by name, and for AI detection and picture by group. The ability names for the spotlight and recording aren't known, so the camera's refusal is shown there.
 - **#56:** the change that keeps **Presets ▾** open hasn't been tried in the app, because it needs a pan/tilt camera. A click on a lens slider that lasts no time at all isn't registered; a normal press is.
 
+- **#57 to #62: nothing has been tried on a real device.** No siren has been sounded and no device restarted. The disk values follow reolink_aio; the "disks" section of `nvrlink-probe settings` shows a real answer. In #58, the connection a camera opens on the local network is the least certain.
+- **Playback times in summer:** the correction for daylight saving works only when the device's clock is within 2 minutes of the real time (`read_offset` in `pipeline.rs`). Not changed.
+
 ## Next
 
 1. **The owner tries the Mac build.** Play a clip from the camera that showed 7:00 for a 15:08 clip: the marker must match the clock in the picture, and the log in `~/Library/Logs/nvrlink` should have a line "frame times are ... corrected". Don't publish 0.6.2 before this is confirmed.
-2. **Once the owner confirms and agrees to merge:** squash into `main` in the order #52, #47, #50 (retarget to `main`), #48, #49, #51, resolving CHANGELOG conflicts. Then close #53, move #54 to #56 onto `main`, tick off #31, #32, #35, #37, and triage #33, #34, #36.
+2. **Once the owner confirms and agrees to merge:** squash into `main` in the order #52, #47, #50 (retarget to `main`), #48, #49, #51, resolving CHANGELOG conflicts. Then close #53, move #54 to #62 onto `main`, tick off #31, #32, #35, #37; #33, #34 and #36 are worked through in #58, #59 and #57.
 3. **Try #55 and #56 on a camera:** `nvrlink-probe settings` (read-only, private values masked), then a round trip on the camera the owner names, e.g. `nvrlink-probe settings --host <IP> --channels N --roundtrip 208/209:LedState/lightState=open` (it restores the value), then the same in the app.
 4. **Build the rest of 0.7.0**, see below. Best after step 3, because it all uses the same way of reading and changing settings, and several parts need the dump to settle their format.
 5. Release 0.6.2, then 0.7.0. Rewrite #38 to match the roadmap below.
@@ -54,10 +61,10 @@ Still needed from the owner for device testing: how to reach the recorder (passw
 
 ## Practical
 
-- Start new 0.7.0 work from `feat/lens-zoom`, as a new branch with a draft PR on top of #56.
+- Start new 0.7.0 work from `feat/restart`, as a new branch with a draft PR on top of #62.
 - CI runs the checks in `CONTRIBUTING.md`. Clippy must run with `--all-targets -- -D warnings`.
 - CHANGELOG headings must carry a version (`## 0.7.0 (unreleased)`): a test checks it.
-- Working without a camera (`DEVELOPMENT.md`): `NVRLINK_FAKE_DEVICES=1` fills Settings → Cameras, `NVRLINK_FAKE_VIEWER=1` signs in as a user who may only look, `NVRLINK_FAKE_LENS=1` gives a test clip a zoom lens, `NVRLINK_FAKE_PLAYBACK=events` is a day of event-only cameras. They need `--file` test clips.
+- Working without a camera (`DEVELOPMENT.md`): `NVRLINK_FAKE_DEVICES=1` fills Settings → Cameras, `NVRLINK_FAKE_VIEWER=1` signs in as a user who may only look, `NVRLINK_FAKE_LENS=1` gives a test clip a zoom lens, `NVRLINK_FAKE_SIREN=1` a silent siren, `NVRLINK_FAKE_PLAYBACK=events` is a day of event-only cameras. They need `--file` test clips.
 - `gh pr edit` failed with a projectCards error; `gh api -X PATCH repos/mruiz42/nvrlink/pulls/N -F body=@file` works.
 
 ### Where the settings code is
@@ -70,6 +77,7 @@ Still needed from the owner for device testing: how to reach the recorder (passw
 | `crates/app/src/camera_settings.rs` | background task per camera; `CONTROLS` has one entry per setting, `Part::read_only` decides "View only" |
 | `crates/app/src/camera_settings_ui.rs` | the Settings → Cameras page |
 | `crates/app/src/lens.rs` | the zoom and focus task behind **Lens ▾** |
+| `crates/app/src/siren.rs`, `storage.rs`, `restart.rs` | **Siren…**; the disks and **Restart…** under Settings → Devices |
 | `crates/probe/src/settings.rs` | `nvrlink-probe settings` and `--roundtrip` |
 
 ## Roadmap
@@ -89,9 +97,9 @@ Message ids are from reolink_aio (MIT), used as a protocol reference only. "Get 
 | Area | Done | Left | Messages for what is left |
 |---|---|---|---|
 | Detection | motion and AI sensitivity, AI delay | zones | 46/47, 342/343 |
-| Lights, siren, zoom | infrared, status light, spotlight, zoom, focus | siren | 263 |
+| Lights, siren, zoom | infrared, status light, spotlight, zoom, focus, siren | | |
 | Picture and stream | brightness, contrast, saturation, sharpness, day/night, HDR | name and time overlay; resolution, frame rate, bitrate, codec | 44/45, 56/57; allowed values from 146 |
-| Recording and device | on/off, length after an event, file length | the schedule's hours, disk status, device time, users, reboot | 81/82, 102, 104/105, 58/59, 23 |
+| Recording and device | on/off, length after an event, file length, disk status, restart | the schedule's hours, device time, users | 81/82, 104/105, 58/59 |
 
 Settle from the probe dump before building the screen:
 - **Zones:** the reference only reads sensitivity from 46, so the zone format is unconfirmed. If the recorder doesn't return a usable grid, zones move to 0.8.0 and the rest of Detection ships.
@@ -100,7 +108,7 @@ Settle from the probe dump before building the screen:
 Safety:
 - Siren, reboot, deleting a user and switching recording off ask first. The signed-in user can't delete itself.
 - Changing resolution or codec restarts that camera's tile; check that live view and playback recover.
-- Fix `set_time`'s mixed UTC/local hours (#36) before exposing device time.
+- `set_time` is fixed in #57. Read the time back after setting it, as reolink_aio does.
 
 To release: README (new section, "What's next"), CHANGELOG, screenshots; rewrite #38; open issues for anything deferred and for 0.8.0. 0.7.0 can be cut after any feature PR if one of them stalls.
 
