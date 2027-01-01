@@ -15,6 +15,7 @@ use video::HwMode;
 use bc::bc_protocol::{Direction, Encryption, StreamKind};
 
 use crate::alerts::{self, AlertService, Alerts};
+use crate::camera_settings::{self, CameraSettings};
 use crate::creds;
 use crate::fake;
 use crate::groups;
@@ -224,6 +225,8 @@ struct DragChannel {
 }
 
 enum Action {
+    /// Open Settings on this camera's own settings.
+    CameraSettings(ChannelKey),
     Pin(ChannelKey, Option<Pin>),
     /// Show this camera alone, or back to the grid if one is shown alone.
     ToggleAlone(ChannelKey),
@@ -431,6 +434,9 @@ pub struct App {
     /// The Settings page is shown instead of the cameras.
     settings_open: bool,
     settings_section: settings_ui::Section,
+    /// Settings → Cameras: the camera and tab picked, and that camera's settings.
+    camera_view: crate::camera_settings_ui::View,
+    camera_settings: Option<CameraSettings>,
     stream_override: Option<StreamKind>,
     hw: HwMode,
     repaint: Repaint,
@@ -786,6 +792,8 @@ impl App {
             settings: init.settings,
             settings_open: init.open_settings.is_some(),
             settings_section: init.open_settings.unwrap_or_default(),
+            camera_view: Default::default(),
+            camera_settings: None,
             stream_override: init.stream_override,
             hw: init.hw,
             repaint: init.repaint,
@@ -1432,10 +1440,37 @@ impl App {
                 .filter_map(|c| Some((c.name.clone(), self.watcher.cpu(&c.key)?)))
                 .collect(),
         };
+        // The camera picked under Cameras, read when it is first shown.
+        let wanted = (self.settings_section == settings_ui::Section::Cameras)
+            .then(|| match &self.camera_view.camera {
+                Some(k) if cameras.iter().any(|c| c.key == *k) => Some(k.clone()),
+                _ => cameras.first().map(|c| c.key.clone()),
+            })
+            .flatten();
+        // The recorder flag may still change right after sign-in.
+        let wanted = wanted.map(|k| (self.is_recorder(&k), k));
+        let shown = self.camera_settings.as_ref();
+        if shown.map(|s| (s.recorder, &s.key)) != wanted.as_ref().map(|(r, k)| (*r, k)) {
+            self.camera_settings = wanted.and_then(|(recorder, key)| {
+                let source = match &self.channel(&key)?.source {
+                    Source::Live(o) => camera_settings::Source::Camera(o.clone()),
+                    _ => camera_settings::imaginary(),
+                };
+                let (rt, repaint) = (self.rt.handle(), self.repaint.clone());
+                Some(CameraSettings::open(rt, repaint, key, recorder, source))
+            });
+        }
         let before = self.settings.clone();
         let action = egui::CentralPanel::default()
             .show(ui, |ui| {
-                settings_ui::show(ui, &mut self.settings_section, &mut self.settings, &cx)
+                settings_ui::show(
+                    ui,
+                    &mut self.settings_section,
+                    &mut self.settings,
+                    &cx,
+                    &mut self.camera_view,
+                    self.camera_settings.as_mut(),
+                )
             })
             .inner;
         if self.settings.video.hw_decoding != before.video.hw_decoding {
@@ -3279,6 +3314,10 @@ impl App {
             }
             if let Some(k) = &key {
                 let pin = self.arrangement.pins.get(k).copied();
+                let live = self
+                    .channel(k)
+                    .is_some_and(|c| matches!(c.source, Source::Live(_)));
+                let fake = self.fake.is_some();
                 resp.context_menu(|ui| {
                     ui.label(egui::RichText::new("Stream").weak());
                     for (label, p) in [
@@ -3292,6 +3331,10 @@ impl App {
                         }
                     }
                     ui.separator();
+                    if (live || fake) && ui.button("Camera settings…").clicked() {
+                        actions.push(Action::CameraSettings(k.clone()));
+                        ui.close();
+                    }
                     if ui.button("Remove from layout").clicked() {
                         actions.push(Action::Remove(slot));
                         ui.close();
@@ -4742,6 +4785,8 @@ impl eframe::App for App {
             self.maybe_screenshot(&ctx);
             return;
         }
+        // (A change already asked for is still made.)
+        self.camera_settings = None;
         if self.playback_on {
             let cams = self.cameras();
             let rows = self.visible_rows();
@@ -4830,6 +4875,11 @@ impl eframe::App for App {
 
         for a in actions {
             match a {
+                Action::CameraSettings(k) => {
+                    self.camera_view.camera = Some(k);
+                    self.settings_section = settings_ui::Section::Cameras;
+                    self.settings_open = true;
+                }
                 Action::Swap(a, b) => self.arrangement.swap(a, b),
                 Action::ToggleAlone(k) => {
                     if self.arrangement.is_focused() {

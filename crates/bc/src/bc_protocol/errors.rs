@@ -249,6 +249,21 @@ pub enum Error {
 	#[error("Thread panicked")]
 	JoinError(#[from] std::sync::Arc<tokio::task::JoinError>),
 
+	/// A setting could not be found in, or put into, the camera's XML (nvrlink patch)
+	#[error(transparent)]
+	Setting(#[from] crate::bc::xml_edit::EditError),
+
+	/// The camera took a settings change but still reports another value (nvrlink patch)
+	#[error("the camera did not take the change: {path} is {got}, not {wanted}")]
+	SettingNotApplied {
+		/// Which setting
+		path: String,
+		/// What was asked for
+		wanted: String,
+		/// What the camera reports
+		got: String,
+	},
+
 	/// A generic catch all error
 	#[error("Other error: {0}")]
 	Other(&'static str),

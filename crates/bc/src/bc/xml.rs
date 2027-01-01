@@ -251,6 +251,11 @@ pub struct BcXml {
 	/// Read and write users
 	#[serde(default, rename = "UserList", skip_serializing_if = "Option::is_none")]
 	pub user_list: Option<UserList>,
+	/// nvrlink patch: the whole text as the device sent it. Kept for camera settings only
+	/// (see [`crate::bc::model::is_setting`]); when set, it is what gets sent, so the
+	/// fields the structs above don't know survive.
+	#[serde(skip)]
+	pub raw: Option<String>,
 }
 
 impl BcXml {
@@ -268,6 +273,10 @@ impl BcXml {
 		quick_xml::de::from_reader(s)
 	}
 	pub(crate) fn serialize<W: Write>(&self, mut w: W) -> Result<W, quick_xml::de::DeError> {
+		if let Some(raw) = &self.raw {
+			w.write_all(raw.as_bytes()).map_err(xml_err)?;
+			return Ok(w);
+		}
 		let mut writer = quick_xml::writer::Writer::new(&mut w);
 		// Bubble the (in practice unreachable, since the inputs are
 		// fixed string literals) error rather than `expect`ing —

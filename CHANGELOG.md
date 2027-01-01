@@ -2,6 +2,20 @@
 
 ## 0.7.0 (unreleased)
 
+### Camera settings
+- **⚙ Settings → Cameras** changes what is kept in the camera itself, so it counts for every
+  app. Also in a tile's right-click menu: **Camera settings…**
+  - Detection: the sensitivity for motion, and for people, vehicles, animals, faces and
+    packages, with how long each has to be in view.
+  - Lights: infrared, the status light and the spotlight.
+  - Picture: brightness, contrast, saturation, sharpness, day and night, HDR.
+  - Recording: on or off, how long it goes on after an event, and the length of its files.
+- Only what the camera reports is shown. Every change is read back from the camera, and
+  nothing else in its settings is touched. If it refuses, the control says why and goes back
+  to what the camera has.
+- Settings the camera lists as view only for the user you are signed in as are shown greyed
+  out.
+
 ### Playback by events (#46)
 - **The event list covers the cameras on screen.** One camera: its events. A grid: those of
   the cameras on that page. The marks, the list and ◀ Event / Event ▶ now always agree.

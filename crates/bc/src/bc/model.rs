@@ -150,6 +150,63 @@ pub const MSG_ID_ALARM_SEARCH_END: u32 = 274;
 /// nvrlink: an NVR channel's camera info (`VersionInfo`: name, model, firmware).
 pub const MSG_ID_CHANNEL_INFO: u32 = 318;
 
+// Camera settings (nvrlink patch), read and written as text: see `bc_protocol/settings.rs`.
+/// Picture (brightness, day and night): write
+pub const MSG_ID_SET_PICTURE: u32 = 25;
+/// Picture (brightness, day and night): read
+pub const MSG_ID_GET_PICTURE: u32 = 26;
+/// Name and time shown in the picture: read
+pub const MSG_ID_GET_OSD: u32 = 44;
+/// Name and time shown in the picture: write
+pub const MSG_ID_SET_OSD: u32 = 45;
+/// Motion detection: read
+pub const MSG_ID_GET_MOTION_ALARM: u32 = 46;
+/// Motion detection: write
+pub const MSG_ID_SET_MOTION_ALARM: u32 = 47;
+/// Recording: read
+pub const MSG_ID_GET_RECORD: u32 = 54;
+/// Recording: write
+pub const MSG_ID_SET_RECORD: u32 = 55;
+/// Resolution, frame rate, bitrate: read
+pub const MSG_ID_GET_COMPRESSION: u32 = 56;
+/// Resolution, frame rate, bitrate: write
+pub const MSG_ID_SET_COMPRESSION: u32 = 57;
+/// Recording schedule: read
+pub const MSG_ID_GET_RECORD_SCHEDULE: u32 = 81;
+/// Recording schedule: write
+pub const MSG_ID_SET_RECORD_SCHEDULE: u32 = 82;
+/// Disks: read only
+pub const MSG_ID_GET_DISKS: u32 = 102;
+/// Spotlight, on devices without [`MSG_ID_FLOODLIGHT_TASKS_READ`]: read
+pub const MSG_ID_GET_FLOODLIGHT: u32 = 289;
+/// Object detection per type: read
+pub const MSG_ID_GET_AI_ALARM: u32 = 342;
+/// Object detection per type: write
+pub const MSG_ID_SET_AI_ALARM: u32 = 343;
+
+/// Whether the reply to `msg_id` is a camera setting, whose text is kept as it came. Never
+/// one that carries accounts or passwords (sign-in, users, email, services).
+pub fn is_setting(msg_id: u32) -> bool {
+	matches!(
+		msg_id,
+		MSG_ID_GET_PICTURE
+			| MSG_ID_GET_OSD
+			| MSG_ID_GET_MOTION_ALARM
+			| MSG_ID_GET_RECORD
+			| MSG_ID_GET_COMPRESSION
+			| MSG_ID_GET_RECORD_SCHEDULE
+			| MSG_ID_GET_DISKS
+			| MSG_ID_GET_GENERAL
+			| MSG_ID_STREAM_INFO_LIST
+			| MSG_ID_GET_SUPPORT
+			| MSG_ID_GET_LED_STATUS
+			| MSG_ID_GET_FLOODLIGHT
+			| MSG_ID_FLOODLIGHT_TASKS_READ
+			| MSG_ID_GET_ZOOM_FOCUS
+			| MSG_ID_GET_AI_ALARM
+	)
+}
+
 /// An empty password in legacy format
 pub const EMPTY_LEGACY_PASSWORD: &str =
 	"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";

@@ -11,6 +11,7 @@ mod discover;
 mod dissect;
 mod ptz;
 mod replay;
+mod settings;
 mod shared;
 mod talk;
 
@@ -46,6 +47,12 @@ USAGE:
                                                         PTZ and two-way-audio ability entries,
                                                         preset counts and talk replies per
                                                         channel (nothing moves or plays)
+    nvrlink-probe settings --host <IP> [--channels all|0-6]
+                                                        camera settings, private values masked
+                                                        (reads only)
+    nvrlink-probe settings --host <IP> --channels N --roundtrip <GET>/<SET>:<PATH>=<VALUE>
+                                                        change one setting, check it, restore
+                                                        it, e.g. 208/209:LedState/lightState=open
     nvrlink-probe discover [--seconds 5] [--show-ip]    which devices answer a LAN search
                                                         (no sign-in; addresses masked)
 
@@ -80,6 +87,7 @@ struct Args {
     count: usize,
     nibbles: String,
     via: String,
+    roundtrip: Option<String>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -96,11 +104,19 @@ fn parse_args() -> Result<Args> {
         count: 32,
         nibbles: "both".into(),
         via: "stream".into(),
+        roundtrip: None,
     };
     let mut it = std::env::args().skip(1).filter(|a| {
         !matches!(
             a.as_str(),
-            "replay" | "connections" | "shared" | "clips" | "ptz" | "talk" | "abilities"
+            "replay"
+                | "connections"
+                | "shared"
+                | "clips"
+                | "ptz"
+                | "talk"
+                | "abilities"
+                | "settings"
         )
     });
     while let Some(arg) = it.next() {
@@ -119,6 +135,7 @@ fn parse_args() -> Result<Args> {
             }
             "--seconds" => a.seconds = val()?.parse().context("--seconds must be a number")?,
             "--out" => a.out = PathBuf::from(val()?),
+            "--roundtrip" => a.roundtrip = Some(val()?),
             "--no-snapshot" => a.snapshot = false,
             "--count" => a.count = val()?.parse().context("--count must be a number")?,
             "--nibbles" => {
@@ -368,6 +385,9 @@ async fn main() -> Result<()> {
     }
     if mode.as_deref() == Some("abilities") {
         return abilities::run(&a, &password()?).await;
+    }
+    if mode.as_deref() == Some("settings") {
+        return settings::run(&a, &password()?).await;
     }
     if mode.as_deref() == Some("talk") {
         return talk::run(&a, &password()?).await;

@@ -19,6 +19,7 @@ use crate::settings::{
 pub enum Section {
     #[default]
     Account,
+    Cameras,
     Video,
     Display,
     Alerts,
@@ -32,6 +33,7 @@ impl Section {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "account" | "devices" => Section::Account,
+            "cameras" => Section::Cameras,
             "video" => Section::Video,
             "display" => Section::Display,
             "alerts" => Section::Alerts,
@@ -42,8 +44,9 @@ impl Section {
         })
     }
 
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::Account,
+        Section::Cameras,
         Section::Video,
         Section::Display,
         Section::Alerts,
@@ -54,6 +57,7 @@ impl Section {
     fn label(self) -> &'static str {
         match self {
             Section::Account => "Devices",
+            Section::Cameras => "Cameras",
             Section::Video => "Video",
             Section::Display => "Display",
             Section::Alerts => "Alerts",
@@ -210,6 +214,8 @@ pub fn show(
     section: &mut Section,
     s: &mut Settings,
     cx: &Context,
+    camera_view: &mut crate::camera_settings_ui::View,
+    camera_settings: Option<&mut crate::camera_settings::CameraSettings>,
 ) -> Option<Action> {
     let mut action = None;
     ui.add_space(10.0);
@@ -256,6 +262,12 @@ pub fn show(
                     ui.add_space(4.0);
                     match section {
                         Section::Account => account(ui, &mut s.controls, cx, &mut action),
+                        Section::Cameras => crate::camera_settings_ui::show(
+                            ui,
+                            camera_view,
+                            cx.cameras,
+                            camera_settings,
+                        ),
                         Section::Video => video(ui, s, cx, &mut action),
                         Section::Display => display(ui, s),
                         Section::Alerts => alerts(ui, s, cx),
@@ -269,16 +281,16 @@ pub fn show(
     action
 }
 
-fn title(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn title(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(18.0).strong());
     ui.add_space(6.0);
 }
 
-fn help(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn help(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).weak().size(12.5));
 }
 
-fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style())
         .inner_margin(12.0)
         .corner_radius(6.0)

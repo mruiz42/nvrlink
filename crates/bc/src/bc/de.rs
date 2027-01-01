@@ -255,14 +255,22 @@ fn bc_modern_msg<'a>(
 						.unwrap_or("Not Text".to_string())
 				);
 			}
-			let xml = BcXml::try_parse(processed_payload_buf.as_slice()).map_err(|e| {
-				log_unparsed("Payload", header.msg_id, &processed_payload_buf, &e);
-				Err::Error(make_error(
-					buf,
-					"Unable to parse Payload XML",
-					ErrorKind::MapRes,
-				))
-			})?;
+			let parsed = BcXml::try_parse(processed_payload_buf.as_slice());
+			let xml = if is_setting(header.msg_id) {
+				// nvrlink patch: kept as text, whether or not the structs understand it.
+				let mut xml = parsed.unwrap_or_default();
+				xml.raw = Some(String::from_utf8_lossy(&processed_payload_buf).into_owned());
+				xml
+			} else {
+				parsed.map_err(|e| {
+					log_unparsed("Payload", header.msg_id, &processed_payload_buf, &e);
+					Err::Error(make_error(
+						buf,
+						"Unable to parse Payload XML",
+						ErrorKind::MapRes,
+					))
+				})?
+			};
 			payload = Some(BcPayloads::BcXml(xml));
 		}
 	} else {
@@ -329,6 +337,44 @@ mod tests {
 		let _ = env_logger::Builder::from_env(Env::default().default_filter_or("info"))
 			.is_test(true)
 			.try_init();
+	}
+
+	#[test]
+	fn a_setting_goes_out_as_it_came_in_and_nothing_else_keeps_its_text() {
+		use bytes::BytesMut;
+		let sent = "<?xml version=\"1.0\" ?>\n<body>\n<LedState>\n<state>auto</state>\n\
+			<unknown a='1'> 7 </unknown>\n</LedState>\n</body>\n";
+		for (msg_id, kept) in [(MSG_ID_GET_LED_STATUS, true), (MSG_ID_GET_EMAIL, false)] {
+			let msg = Bc::new_from_xml(
+				BcMeta {
+					msg_id,
+					channel_id: 0,
+					msg_num: 1,
+					stream_type: 0,
+					response_code: 200,
+					class: 0x6414,
+				},
+				BcXml {
+					raw: Some(sent.to_owned()),
+					..Default::default()
+				},
+			);
+			let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
+			let wire = msg
+				.serialize(vec![], context.get_encrypted())
+				.expect("serialize");
+			let back = Bc::deserialize(&context, &mut BytesMut::from(&wire[..])).expect("parse");
+			let BcBody::ModernMsg(ModernMsg {
+				payload: Some(BcPayloads::BcXml(xml)),
+				..
+			}) = back.body
+			else {
+				panic!("expected XML");
+			};
+			assert_eq!(xml.raw.as_deref(), kept.then_some(sent), "{msg_id}");
+			// The structs still work.
+			assert_eq!(xml.led_state.unwrap().state, "auto");
+		}
 	}
 
 	#[test]
