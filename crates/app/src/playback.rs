@@ -19,6 +19,8 @@ use crate::clock::{self, Day, from_xml, hms, to_xml};
 use crate::layout::ChannelKey;
 use crate::pipeline::{self, LiveOpts, Repaint};
 
+mod moments;
+
 /// Tile ids for playback pipelines are the channel id plus this, so their GPU textures
 /// never collide with live ones.
 pub const ID_BASE: u64 = 1 << 32;
@@ -233,6 +235,10 @@ pub struct Playback {
     /// Opening without a time: waiting (since when) for today's recordings to choose a
     /// start every camera has footage for. No pipelines run meanwhile.
     choosing_start: Option<Instant>,
+    /// The Moment being played, if one is.
+    reel: Option<moments::Reel>,
+    /// The Moments whose events are shown in the list (camera and start of one of them).
+    opened: Vec<(ChannelKey, i64)>,
 }
 
 /// One row of the event list and one mark on the timeline: on a camera that records only
@@ -616,6 +622,8 @@ impl Playback {
             fit: true,
             marks: [None, None],
             clip_request: None,
+            reel: None,
+            opened: Vec::new(),
         };
         // Learn the device's clock first: it decides what "today" is.
         if let Some((_, opts)) = cams.first() {
@@ -774,6 +782,19 @@ impl Playback {
             }
         }
 
+        // A burst, to play as a Moment.
+        let burst = playhead - 8 * 60;
+        if burst - 60 > today.start() {
+            for (i, key) in keys.iter().enumerate() {
+                let seen = moments::demo_burst(burst, i);
+                if events_only {
+                    let clips = seen.iter().map(|e| demo_clip(e.start, e.end, "md"));
+                    rec_today.entry(key.clone()).or_default().extend(clips);
+                }
+                ev_today.entry(key.clone()).or_default().extend(seen);
+            }
+        }
+
         let mut dots = BTreeSet::new();
         for back in [0_i64, 1, 2, 4, 7, 11] {
             let d = today.add_days(-back);
@@ -866,6 +887,7 @@ impl Playback {
     /// A day was picked in the calendar: show it now, and play from its first recording
     /// once its list has loaded (see `update`).
     fn pick_day(&mut self, day: Day) {
+        self.leave_reel();
         self.day = Some(day);
         self.pending_day = Some(day);
         self.fit = true;
@@ -878,8 +900,9 @@ impl Playback {
     /// video arrives (see [`Playback::settle`]).
     pub fn seek(&mut self, t: i64) {
         // Moving the playhead by hand leaves the selected event behind (`select` sets it
-        // again after seeking).
+        // again after seeking), and the Moment.
         self.selected = None;
+        self.leave_reel();
         // It also replaces the jump to a just-picked day's first recording. That jump
         // waits for the day's list, which takes a while with several cameras; left in
         // place, it took playback back to the start of the day seconds after this seek.
@@ -1064,7 +1087,10 @@ impl Playback {
         if let Some(m) = self.month {
             self.fetch_month(m, cams, rt, repaint);
         }
-        for d in self.list_days() {
+        let mut days = self.list_days();
+        // A Moment's list stays as it was while playback goes back over midnight.
+        days.extend(self.day.filter(|d| !days.contains(d)));
+        for d in days {
             self.fetch_day(d, cams, rt, repaint);
         }
     }
@@ -1077,6 +1103,9 @@ impl Playback {
     /// The days the event list covers: the selected day, and on today the day before too
     /// (the list shows the last 24 hours, so the evening's events don't vanish at midnight).
     fn list_days(&self) -> Vec<Day> {
+        if let Some(r) = &self.reel {
+            return r.days().to_vec();
+        }
         match self.day {
             Some(d) if Some(d) == self.today() => vec![d, d.add_days(-1)],
             Some(d) => vec![d],
@@ -1390,7 +1419,31 @@ impl Playback {
 
     /// The event list for these cameras on the selected day (see [`list_items`]).
     pub fn items(&self, rows: &[(ChannelKey, String)]) -> Vec<Item> {
-        let days = self.list_days();
+        self.items_within(rows, &self.list_days(), self.list_since())
+    }
+
+    /// From when the list covers events, when that isn't a whole day.
+    fn list_since(&self) -> Option<i64> {
+        if let Some(r) = &self.reel {
+            return r.since();
+        }
+        let now = clock::now_local(self.offset()?);
+        (self.list_days().len() > 1).then_some(now - 86_400)
+    }
+
+    /// Whether these days' lists have arrived.
+    fn are_listed(&self, days: &[Day]) -> bool {
+        let s = self.shared.lock().unwrap();
+        days.iter()
+            .all(|d| s.recordings.contains_key(d) && !s.loading.contains(&format!("day {d:?}")))
+    }
+
+    fn items_within(
+        &self,
+        rows: &[(ChannelKey, String)],
+        days: &[Day],
+        since: Option<i64>,
+    ) -> Vec<Item> {
         let s = self.shared.lock().unwrap();
         let (no_events, no_recordings) = (HashMap::new(), HashMap::new());
         let found: Vec<Found> = days
@@ -1402,16 +1455,12 @@ impl Playback {
                 )
             })
             .collect();
-        // From `s`, not `self.offset()`: that locks `shared` again, and a second lock
-        // on the same thread never returns (this froze the window on today's list).
-        let since = (days.len() > 1)
-            .then(|| s.offset.map(|o| clock::now_local(o) - 86_400))
-            .flatten();
         recent_items(rows, &found, &self.show, since)
     }
 
     /// Restart from the current position with fresh pipelines, keeping the selected event.
     pub fn resume(&mut self) {
+        self.leave_reel();
         let selected = self.selected.take();
         let p = self.position();
         // The pipelines of any seek still loading are gone: restart right away.
@@ -1423,6 +1472,7 @@ impl Playback {
 
     /// Play from device-local time `t` (e.g. an alert), on whatever day it falls.
     pub fn open_at(&mut self, t: i64) {
+        self.leave_reel();
         self.selected = None;
         self.pending_day = None;
         if self.day.is_some() {
@@ -1546,6 +1596,10 @@ impl Playback {
     /// Playback ran on from the selected event into another one: that is the selected one
     /// now. So the highlight and ↑ / ↓ go by what is on screen.
     fn follow_event(&mut self, items: &[Item]) {
+        // A Moment has its own order.
+        if self.in_reel() {
+            return;
+        }
         let pos = self.position();
         let Some(Item {
             key, start, end, ..
@@ -1569,13 +1623,17 @@ impl Playback {
     /// Step to the next event in time (`later`) or the previous one: from the selected
     /// event if there is one, otherwise from the playhead.
     pub fn step_event(&mut self, rows: &[(ChannelKey, String)], later: bool) {
+        if self.step_in_reel(later) {
+            return;
+        }
+        let rows = &self.listed_rows(rows);
         let items = self.items(rows); // newest first
         self.follow_event(&items);
         if items.is_empty() {
             self.notice = Some("No events to show".into());
             return;
         }
-        let target = match self.selected_row(&items) {
+        let target = match self.selected_index(&items) {
             // Newest first: later in time is up the list.
             Some(i) if later => i.checked_sub(1),
             Some(i) => (i + 1 < items.len()).then_some(i + 1),
@@ -1589,10 +1647,7 @@ impl Playback {
             }
         };
         match target {
-            Some(t) => {
-                let item = items[t].clone();
-                self.select(&item);
-            }
+            Some(t) => self.step_to(rows, &items, t),
             None => {
                 self.notice = Some(if later {
                     "No later events".into()
@@ -1648,8 +1703,12 @@ impl Playback {
             }
         });
         ui.add_space(4.0);
+        let rows = &self.listed_rows(rows);
         let items = self.items(rows);
         self.follow_event(&items);
+        // What the list shows: a row for each event, or one for a Moment.
+        let list = self.list_of(&items);
+        let row_of = |n: usize| moments::row_of(&list, n);
         let several = rows.len() > 1;
         ui.weak(match items.len() {
             0 if self.busy() => "Loading events…".to_owned(),
@@ -1662,17 +1721,18 @@ impl Playback {
         let playing = items
             .iter()
             .position(|i| (i.start - 2..=i.end.max(i.start + 3)).contains(&pos));
-        let current = self.selected_row(&items).or(playing);
+        let current = self.selected_index(&items).or(playing).and_then(row_of);
         let scrolled = ui.ui_contains_pointer() && ui.input(|i| i.smooth_scroll_delta.y != 0.0);
         let near = self.take_scroll(scrolled);
         let scroll_to = if std::mem::take(&mut self.scroll_to_selected) {
             current
         } else {
-            near.and_then(|t| nearest(&items, t))
+            near.and_then(|t| nearest(&items, t)).and_then(row_of)
         };
         let row_h = 36.0;
         let mut clicked = None;
         let mut alone = None;
+        let mut moment = None;
         let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
         if let Some(i) = scroll_to {
             // `show_rows` lays out only the rows on screen, so a row further down cannot
@@ -1685,13 +1745,24 @@ impl Playback {
                 area = area.vertical_scroll_offset((top - (view - row_h) / 2.0).max(0.0));
             }
         }
-        let shown = area.show_rows(ui, row_h, items.len(), |ui, range| {
+        let shown = area.show_rows(ui, row_h, list.len(), |ui, range| {
             for i in range {
-                let it = &items[i];
-                let (rect, resp) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
-                let p = ui.painter();
                 let selected = current == Some(i);
+                let (it, inside) = match &list[i] {
+                    moments::Row::Event { item, inside } => (&items[*item], *inside),
+                    moments::Row::Moment(r) => {
+                        let events = &items[r.clone()];
+                        let click = self.moment_row(ui, row_h, events, selected, several);
+                        moment = click.map(|c| (c, r.clone())).or(moment.take());
+                        continue;
+                    }
+                };
+                let (mut rect, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                if inside {
+                    rect.min.x += 14.0;
+                }
+                let p = ui.painter();
                 if selected {
                     p.rect_filled(rect, 4.0, ACCENT.gamma_multiply(0.35));
                 } else if resp.hovered() {
@@ -1749,6 +1820,12 @@ impl Playback {
         self.list_view = (shown.state.clamped_offset().y, shown.inner_rect.height());
         if let Some(it) = clicked {
             self.select(&it);
+        }
+        match moment {
+            Some((moments::Click::Play, r)) => self.play_moment(rows, &items[r]),
+            Some((moments::Click::Alone, r)) => alone = Some(items[r.end - 1].key.clone()),
+            Some((moments::Click::Open, r)) => self.toggle_open(&items[r]),
+            None => {}
         }
         // (Its first click already plays it.)
         if alone.is_some() {
@@ -2504,11 +2581,18 @@ mod tests {
         let items = pb.items(&rows);
         assert_eq!(items[1].start, items[2].start);
         pb.select(&items[0]);
-        for (later, want) in [(false, [1, 2, 3]), (true, [2, 1, 0])] {
-            for i in want {
+        // The two are a Moment: from outside it begins with its first event.
+        for (later, want) in [(false, &[2, 3][..]), (true, &[2, 1, 0])] {
+            for &i in want {
                 pb.step_event(&rows, later);
                 assert_eq!(pb.selected_row(&items), Some(i), "later: {later}");
             }
+        }
+        // Without its reel each of them is stepped to, the other way too.
+        pb.select(&items[1]);
+        for i in [2, 3] {
+            pb.step_event(&rows, false);
+            assert_eq!(pb.selected_row(&items), Some(i));
         }
     }
 

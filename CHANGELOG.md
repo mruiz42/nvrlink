@@ -25,6 +25,18 @@
   (Where its guard point is it doesn't tell: **Save here…** goes by its answer.) A user who
   may only look sees it all greyed out.
 
+### Moments
+- Events that overlap, or follow each other within 45 seconds, are one **Moment**: one row in
+  the event list. Click it to play them one after another, each on its own camera from just
+  before it starts, without the time between. Events at the same time on two cameras play in
+  turn, so you see both.
+- A bar above the timeline has a piece for each event, to jump to it. **◀ Event** / **Event ▶**
+  (**↓** / **↑**) go from event to event, then to the Moment before or after.
+- In a grid the cameras stay, and the one whose event plays is selected. Double-click a
+  Moment to watch each of its cameras alone in turn.
+- **Leave Moment**, Esc, or picking anything else goes on with ordinary playback.
+- The arrow on a Moment's row shows its events, each to be played on its own as before.
+
 ## 0.7.0 (unreleased)
 
 ### Camera settings

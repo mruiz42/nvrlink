@@ -86,6 +86,10 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
 - **🔔** lists the events of the cameras on screen. Click one to play it, **↑** / **↓** to
   step through them. In a grid, double-click one to watch that camera alone, and
   **‹ Back to grid** (or Esc) to return.
+- Events close together (at most 45 seconds apart, on any camera on screen) are one row, a
+  **Moment**. Click it to play them one after another without the time between, each on its
+  own camera; double-click to watch each camera alone. The bar above the timeline jumps
+  between them, the row's arrow lists them, and **Leave Moment** (or Esc) plays on as usual.
 - On a camera that records only events, each clip is one row and one mark, with everything
   seen in it. When it ends, the next one starts at once.
 - In a grid, a camera with nothing recorded at that time says when its footage goes on.
