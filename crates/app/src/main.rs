@@ -409,8 +409,17 @@ fn main() -> Result<()> {
             let settings: settings::Settings = if shot {
                 settings::Settings::default()
             } else {
-                cc.storage
-                    .and_then(|s| eframe::get_value(s, settings::STORAGE_KEY))
+                let saved = cc
+                    .storage
+                    .filter(|s| s.get_string(settings::STORAGE_KEY).is_some());
+                saved
+                    .and_then(|s| {
+                        let read = eframe::get_value(s, settings::STORAGE_KEY);
+                        if read.is_none() {
+                            log::warn!("the saved settings could not be read: using defaults");
+                        }
+                        read
+                    })
                     .unwrap_or_default()
             };
 

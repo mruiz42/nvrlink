@@ -37,6 +37,12 @@
 - A recording the recorder refuses to start is closed again, instead of using up one of its
   few playback slots. The last moments of a recording are no longer lost.
 
+### Logs and settings
+- **Logs no longer contain what a message said when it can't be read**, which could include
+  user names and passwords: only its number, its size and the error.
+- One damaged AI labels tuning value no longer resets every setting, and a missing value
+  takes the camera's own preset.
+
 ## 0.6.1 (2026-12-25)
 
 ### What's new
