@@ -37,6 +37,7 @@ mod replay;
 mod resolution;
 mod services;
 mod set_helpers;
+mod settings;
 mod siren;
 mod snap;
 mod stream;

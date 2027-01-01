@@ -37,6 +37,7 @@ pub mod de;
 pub mod ser;
 /// Contains the structs for the know xmls of payloads and extension
 pub mod xml;
+pub mod xml_edit;
 
 /// Contains the encryption protocols
 pub mod crypto;
