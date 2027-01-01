@@ -43,6 +43,10 @@
 - One damaged AI labels tuning value no longer resets every setting, and a missing value
   takes the camera's own preset.
 
+### Fewer "too many open files" errors (#26)
+- macOS allows an app started from the Dock only 256 open files and connections. nvrlink
+  now raises its own limit when it starts, and logs how many are open if it still runs out.
+
 ## 0.6.1 (2026-12-25)
 
 ### What's new

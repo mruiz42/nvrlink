@@ -1095,7 +1095,9 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
         return Ok(cam.for_channel(o.channel).await);
     }
     *conn = None;
-    let cam = sign_in(o).await?;
+    let cam = sign_in(o)
+        .await
+        .inspect_err(crate::open_files::note_if_exhausted)?;
     // A new sign-in reads the clock again (it may have changed, e.g. for DST), keeping
     // the last known one if that fails.
     if let Ok(Some(off)) = read_offset(&cam).await {
@@ -1943,6 +1945,35 @@ mod tests {
         assert!(!b.push(au(1, false)), "still waiting for a key frame");
         assert!(b.push(au(1, true)));
         assert!(b.push(au(1, false)));
+    }
+
+    /// Every retry opens a socket: one left behind each time ends in "too many open
+    /// files" (#26).
+    #[tokio::test]
+    async fn a_failed_sign_in_closes_its_socket() {
+        use tokio::io::AsyncReadExt;
+        let device = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = device.local_addr().unwrap();
+        for hangs_up in [false, true] {
+            let mut o = opts(LoginGuard::new(false));
+            (o.host, o.port) = (addr.ip(), addr.port());
+            let attempt = tokio::spawn(async move {
+                // A device that says nothing: give up, as the app does.
+                let _ = tokio::time::timeout(Duration::from_millis(300), connect(&o)).await;
+            });
+            let (mut socket, _) = device.accept().await.unwrap();
+            if hangs_up {
+                use tokio::io::AsyncWriteExt;
+                socket.shutdown().await.unwrap();
+            }
+            // Reads the sign-in, then the end: the app closed its side.
+            let mut sent = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut sent))
+                .await
+                .expect("the socket was left open")
+                .ok();
+            attempt.await.unwrap();
+        }
     }
 
     #[tokio::test]
