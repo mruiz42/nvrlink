@@ -212,6 +212,30 @@ impl Confirm {
     }
 }
 
+/// A yes or no question over the whole window; `verb` is on the button that says yes. None
+/// while it is open.
+fn ask(ctx: &egui::Context, question: &str, detail: &str, verb: &str) -> Option<bool> {
+    let mut answer = None;
+    let resp = egui::Modal::new(Id::unique("confirm-device")).show(ctx, |ui| {
+        ui.set_max_width(360.0);
+        ui.label(egui::RichText::new(question).size(16.0).strong());
+        ui.add_space(6.0);
+        ui.label(detail);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let danger = egui::Button::new(egui::RichText::new(verb).color(Color32::WHITE))
+                .fill(Color32::from_rgb(190, 60, 50));
+            if ui.add(danger).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer.or_else(|| resp.should_close().then_some(false))
+}
+
 /// How a device's cameras' keys start.
 pub fn device_prefix(host: &str, port: u16) -> String {
     format!("{host}:{port}/")
@@ -411,6 +435,7 @@ pub struct App {
     ptz_speed: f32,
     /// Optical zoom and focus of the selected camera.
     lens: Option<crate::lens::Lens>,
+    siren: Option<crate::siren::Siren>,
     /// What each camera last reported about PTZ and talk, for Settings → Devices (the
     /// live objects exist for the selected camera only).
     detected: HashMap<ChannelKey, settings_ui::Detected>,
@@ -779,6 +804,7 @@ impl App {
             clips: Default::default(),
             ptz: None,
             lens: None,
+            siren: None,
             ptz_speed: crate::ptz::DEFAULT_SPEED,
             detected: HashMap::new(),
             talk: None,
@@ -2393,6 +2419,7 @@ impl App {
                     }
                     self.ptz_toolbar(ui);
                     self.lens_toolbar(ui);
+                    self.siren_toolbar(ui);
                     if let Some(t) = &self.talk {
                         t.notice(ui);
                     }
@@ -2655,6 +2682,87 @@ impl App {
         }
     }
 
+    /// The siren follows the selected live camera, like PTZ. Another camera, or leaving the
+    /// single view, also withdraws the question.
+    fn sync_siren(&mut self) {
+        let want = self
+            .control_target()
+            .map(|(k, o)| (k, crate::siren::Source::Camera(o)))
+            .or_else(|| {
+                let k = self.arrangement.selected().filter(|_| !self.playback_on)?;
+                let clip = self.channel(k).is_some_and(Channel::is_file);
+                Some((k.to_owned(), clip.then(crate::siren::fake).flatten()?))
+            });
+        match (want, &self.siren) {
+            (Some((k, _)), Some(s)) if s.key == k => {}
+            (Some((k, source)), _) => {
+                let (rt, repaint) = (self.rt.handle(), self.repaint.clone());
+                self.siren = Some(crate::siren::Siren::start(rt, repaint, k, source));
+            }
+            (None, _) => self.siren = None,
+        }
+        if (self.settings_open || !self.arrangement.is_focused())
+            && let Some(s) = &mut self.siren
+        {
+            s.answer(false);
+        }
+    }
+
+    fn siren_asked(&self) -> bool {
+        self.siren.as_ref().is_some_and(|s| s.asking())
+    }
+
+    /// Toolbar button for the siren, where the camera has one.
+    fn siren_toolbar(&mut self, ui: &mut egui::Ui) {
+        use crate::siren::Outcome;
+        /// How long the toolbar says that it was sounded.
+        const SAID_FOR: Duration = Duration::from_secs(6);
+        let Some(s) = self.siren.as_mut().filter(|s| s.available()) else {
+            return;
+        };
+        ui.separator();
+        let outcome = s.outcome();
+        let sending = matches!(outcome, Some(Outcome::Sending));
+        if ui
+            .add_enabled(!sending, egui::Button::new("Siren…"))
+            .on_hover_text("Sound the camera's siren (asks first)")
+            .clicked()
+        {
+            s.ask();
+        }
+        match outcome {
+            Some(Outcome::Sending) => {
+                ui.spinner();
+            }
+            Some(Outcome::Sounded(at)) if at.elapsed() < SAID_FOR => {
+                ui.label("Siren sounded");
+                ui.ctx()
+                    .request_repaint_after(SAID_FOR.saturating_sub(at.elapsed()));
+            }
+            Some(Outcome::Failed(why)) => {
+                ui.colored_label(ERROR_TEXT, "Siren failed")
+                    .on_hover_text(why);
+            }
+            _ => {}
+        }
+    }
+
+    /// The question before the siren sounds, naming the camera.
+    fn show_siren_question(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.siren.as_ref().filter(|s| s.asking()).map(|s| &s.key) else {
+            return;
+        };
+        let name = self.channel(key).map_or("this camera", |c| &c.name);
+        let question = format!("Sound the siren of {name}?");
+        let detail = "It is loud, and everyone near the camera hears it. It stops by itself \
+                      after a few seconds.";
+        if let Some(yes) = ask(ctx, &question, detail, "Sound siren")
+            && let Some(s) = &mut self.siren
+        {
+            s.answer(yes);
+        }
+    }
+
     /// Talk follows the selected live camera, like PTZ; selecting another stops any talk.
     fn sync_talk(&mut self) {
         if let Some(held) = self.fake_talk {
@@ -2712,6 +2820,7 @@ impl App {
         !ctx.egui_wants_keyboard_input()
             && !self.settings_open
             && self.confirm.is_none()
+            && !self.siren_asked()
             && !(self.login.is_some() && self.login_window)
             && !egui::Popup::is_any_open(ctx)
     }
@@ -3181,29 +3290,15 @@ impl App {
     fn show_confirm(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
         let (question, detail, verb) = c.text();
-        let mut confirmed = false;
-        let mut cancelled = false;
-        let resp = egui::Modal::new(Id::unique("confirm-device")).show(ctx, |ui| {
-            ui.set_max_width(360.0);
-            ui.label(egui::RichText::new(question).size(16.0).strong());
-            ui.add_space(6.0);
-            ui.label(detail);
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let danger = egui::Button::new(egui::RichText::new(verb).color(Color32::WHITE))
-                    .fill(Color32::from_rgb(190, 60, 50));
-                confirmed = ui.add(danger).clicked();
-                cancelled = ui.button("Cancel").clicked();
-            });
-        });
-        if confirmed {
+        let answer = ask(ctx, &question, detail, verb);
+        if answer == Some(true) {
             let Some(c) = self.confirm.take() else { return };
             self.remove_device(&c.prefix, true, c.remove);
             // Removing or signing out of the last device opens the sign-in form.
             if self.login.is_some() {
                 self.settings_open = false;
             }
-        } else if cancelled || resp.should_close() {
+        } else if answer == Some(false) {
             self.confirm = None;
         }
     }
@@ -4595,6 +4690,7 @@ impl App {
             p.release_if_unseen();
         }
         self.sync_lens();
+        self.sync_siren();
         self.sync_talk();
         if release && let Some(t) = &mut self.talk {
             t.release_if_unseen();
@@ -4784,6 +4880,7 @@ impl eframe::App for App {
         if !ctx.egui_wants_keyboard_input()
             && !self.settings_open
             && self.confirm.is_none()
+            && !self.siren_asked()
             && !egui::Popup::is_any_open(&ctx)
         {
             // The arrows turn a pan/tilt camera shown alone instead. In the grid they
@@ -4845,6 +4942,7 @@ impl eframe::App for App {
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         self.show_confirm(&ctx);
+        self.show_siren_question(&ctx);
         if self.settings_open {
             self.settings_page(ui);
             if self.screenshot.is_some() {
