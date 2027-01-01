@@ -28,11 +28,11 @@ Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events re
 | #63 | `feat/stream-settings` | #62 | 0.7.0: resolution, frame rate, bitrate, codec. Draft | green |
 | #64 | `feat/time-settings` | #63 | 0.7.0: the device's clock. Draft | green |
 | #65 | `feat/users-settings` | #64 | 0.7.0: the device's users. Draft | green |
-| #66 | `fix/review-leftovers` | #65 | 0.7.0: the rest of #31, #32, #37. Draft | see the PR |
-| #67 | `feat/event-actions` | #66 | 0.8.0: email, FTP, push and siren on an event; sound; battery; autofocus. Draft | see the PR |
-| #68 | `feat/guard-patrol` | #67 | 0.8.0: guard point, patrols, auto-tracking, calibrating. Draft | see the PR |
-| #69 | `feat/moments` | #68 | 0.8.0: #25, a burst of events as one reel. Draft | see the PR |
-| #70 | `feat/clip-cache` | #69 | 0.8.0: #10, event clips on this computer. Draft | see the PR |
+| #66 | `fix/review-leftovers` | #65 | 0.7.0: the rest of #31, #32, #37. Draft | green |
+| #67 | `feat/event-actions` | #66 | 0.8.0: email, FTP, push and siren on an event; sound; battery; autofocus. Draft | green |
+| #68 | `feat/guard-patrol` | #67 | 0.8.0: guard point, patrols, auto-tracking, calibrating. Draft | green |
+| #69 | `feat/moments` | #68 | 0.8.0: #25, a burst of events as one reel. Draft | green |
+| #70 | `feat/clip-cache` | #69 | 0.8.0: #10, event clips on this computer. Draft | green |
 
 - "Audit red" means only the dependency audit fails; #52 updates the affected packages. Linux, macOS and Windows pass.
 - The top of the stack, `feat/clip-cache` (#70), contains everything. 0.7.0 ends at #66; for a build with only that, take #66's.
