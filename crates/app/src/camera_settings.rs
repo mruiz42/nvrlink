@@ -34,15 +34,21 @@ pub enum Tab {
     Picture,
     Stream,
     Recording,
+    Events,
+    Sound,
+    Battery,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Detection,
         Tab::Lights,
         Tab::Picture,
         Tab::Stream,
         Tab::Recording,
+        Tab::Events,
+        Tab::Sound,
+        Tab::Battery,
     ];
 
     pub fn label(self) -> &'static str {
@@ -52,6 +58,9 @@ impl Tab {
             Tab::Picture => "Picture",
             Tab::Stream => "Stream",
             Tab::Recording => "Recording",
+            Tab::Events => "Events",
+            Tab::Sound => "Sound",
+            Tab::Battery => "Battery",
         }
     }
 }
@@ -69,10 +78,21 @@ pub enum Part {
     Streams,
     Schedule,
     Record,
+    AutoFocus,
+    // What it does on an event. The first three can hold passwords: see
+    // [`msg::is_private_setting`]. Their text is never logged or shown, only one value of it.
+    Email,
+    Ftp,
+    Push,
+    SirenOnEvent,
+    Volume,
+    Noise,
+    Battery,
+    Pir,
 }
 
 impl Part {
-    const ALL: [Part; 12] = [
+    const ALL: [Part; 21] = [
         Part::Motion,
         Part::Ai("people"),
         Part::Ai("vehicle"),
@@ -85,7 +105,29 @@ impl Part {
         Part::Streams,
         Part::Schedule,
         Part::Record,
+        Part::AutoFocus,
+        Part::Email,
+        Part::Ftp,
+        Part::Push,
+        Part::SirenOnEvent,
+        Part::Volume,
+        Part::Noise,
+        Part::Battery,
+        Part::Pir,
     ];
+
+    /// Read only once its tab is open. Asking a battery camera that sleeps can wake it, which
+    /// costs charge, so nothing is asked that nobody looks at.
+    fn on_its_tab_only(self) -> bool {
+        matches!(self, Part::Battery | Part::Pir)
+    }
+
+    /// What is read while `tab` is shown.
+    fn to_read(tab: Tab) -> Vec<Part> {
+        let all = Part::ALL.into_iter();
+        all.filter(|p| tab == Tab::Battery || !p.on_its_tab_only())
+            .collect()
+    }
 
     /// The heading its controls stand under.
     fn title(self) -> &'static str {
@@ -101,6 +143,14 @@ impl Part {
             Part::Picture => "Picture",
             Part::Streams => "Streams",
             Part::Schedule | Part::Record => "Recording",
+            Part::AutoFocus => "Focus",
+            Part::Email | Part::Ftp | Part::Push | Part::SirenOnEvent => {
+                "When something is detected"
+            }
+            Part::Volume => "Speaker",
+            Part::Noise => "Microphone",
+            Part::Battery => "Battery",
+            Part::Pir => "Motion sensor (PIR)",
         }
     }
 
@@ -118,11 +168,21 @@ impl Part {
             Part::Streams => &[msg::MSG_ID_GET_COMPRESSION],
             Part::Schedule => &[msg::MSG_ID_GET_RECORD_SCHEDULE],
             Part::Record => &[msg::MSG_ID_GET_RECORD],
+            Part::AutoFocus => &[msg::MSG_ID_GET_AUTO_FOCUS],
+            Part::Email => &[msg::MSG_ID_GET_EMAIL_TASK],
+            Part::Ftp => &[msg::MSG_ID_GET_FTP_TASK],
+            Part::Push => &[msg::MSG_ID_GET_PUSH_TASK],
+            Part::SirenOnEvent => &[msg::MSG_ID_GET_AUDIO_TASK],
+            Part::Volume => &[msg::MSG_ID_GET_AUDIO_CFG],
+            Part::Noise => &[msg::MSG_ID_GET_AUDIO_NOISE],
+            Part::Battery => &[msg::MSG_ID_BATTERY_INFO],
+            Part::Pir => &[msg::MSG_ID_GET_PIR_ALARM],
         }
     }
 
-    fn set(self) -> u32 {
-        match self {
+    /// None: it can only be looked at.
+    fn set(self) -> Option<u32> {
+        Some(match self {
             Part::Motion => msg::MSG_ID_SET_MOTION_ALARM,
             Part::Ai(_) => msg::MSG_ID_SET_AI_ALARM,
             Part::Led => msg::MSG_ID_SET_LED_STATUS,
@@ -131,7 +191,16 @@ impl Part {
             Part::Streams => msg::MSG_ID_SET_COMPRESSION,
             Part::Schedule => msg::MSG_ID_SET_RECORD_SCHEDULE,
             Part::Record => msg::MSG_ID_SET_RECORD,
-        }
+            Part::AutoFocus => msg::MSG_ID_SET_AUTO_FOCUS,
+            Part::Email => msg::MSG_ID_SET_EMAIL_TASK,
+            Part::Ftp => msg::MSG_ID_SET_FTP_TASK,
+            Part::Push => msg::MSG_ID_SET_PUSH_TASK,
+            Part::SirenOnEvent => msg::MSG_ID_SET_AUDIO_TASK,
+            Part::Volume => msg::MSG_ID_SET_AUDIO_CFG,
+            Part::Noise => msg::MSG_ID_SET_AUDIO_NOISE,
+            Part::Battery => return None,
+            Part::Pir => msg::MSG_ID_START_PIR_ALARM,
+        })
     }
 
     /// What the request to read it says, when it has to say which.
@@ -157,6 +226,7 @@ impl Part {
                 &info.image,
                 &info.video,
                 &info.io,
+                &info.network,
             ];
             let all = abilities(&groups, channel, recorder);
             let has = |kind| all.iter().any(|a| a.strip_suffix(kind) == Some(name));
@@ -167,7 +237,25 @@ impl Part {
             let all = abilities(&[g], channel, recorder);
             !all.is_empty() && all.iter().all(|a| a.ends_with("_ro"))
         };
+        // Not even a group to go by: nothing at all that it lists can be changed.
+        let nothing = || {
+            let groups = [
+                &info.system,
+                &info.network,
+                &info.alarm,
+                &info.image,
+                &info.video,
+                &info.io,
+            ];
+            let all = abilities(&groups, channel, recorder);
+            !all.is_empty() && all.iter().all(|a| a.ends_with("_ro"))
+        };
         match self {
+            Part::Email => named("email"),
+            Part::Pir => named("rfAlarm"),
+            Part::SirenOnEvent => group(&info.alarm),
+            Part::Ftp | Part::Push | Part::Volume | Part::Noise | Part::AutoFocus => nothing(),
+            Part::Battery => false,
             Part::Motion => named("motion"),
             Part::Led => named("ledState"),
             Part::Ai(_) => group(&info.alarm),
@@ -190,14 +278,59 @@ pub enum Kind {
     Choice(&'static [(&'static str, &'static str)]),
     /// One of a stream's settings: the camera lists what can be picked.
     Stream(Value),
+    /// Only shown: the camera's words and what they are called here, and what follows
+    /// another value.
+    Info(&'static [(&'static str, &'static str)], &'static str),
 }
+
+/// What the camera's support list says about its channel: 0 for what it doesn't list.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Supports {
+    linkages: i64,
+    audio: i64,
+    doorbell: i64,
+    battery: i64,
+}
+
+impl Supports {
+    fn new(list: &str, channel: u8) -> Self {
+        let number = Some(channel.to_string());
+        let Some(item) = (0..xml_edit::count(list, "Support/item"))
+            .map(|n| format!("Support/item[{n}]"))
+            .find(|i| xml_edit::get(list, &format!("{i}/chnID")) == number)
+        else {
+            return Self::default();
+        };
+        let get = |name: &str| {
+            let value = xml_edit::get(list, &format!("{item}/{name}"));
+            value.and_then(|v| v.parse().ok()).unwrap_or(0)
+        };
+        Self {
+            linkages: get("linkages"),
+            audio: get("audioVersion"),
+            doorbell: get("doorbellVersion"),
+            battery: get("battery"),
+        }
+    }
+}
+
+/// Cameras report some values whether or not they use them. These are reolink_aio's rules for
+/// when one counts.
+type Rule = fn(&Supports) -> bool;
+
+/// With rules of its own ("linkages") a camera follows those, not these switches. reolink_aio
+/// says so of the siren, and treats email and FTP the same over Reolink's web interface.
+const NO_RULES: Rule = |s| s.linkages <= 0;
+const PRE_SIREN: Rule = |s| s.audio >> 5 & 1 == 1;
+const DOORBELL: Rule = |s| s.doorbell > 0;
+const HAS_BATTERY: Rule = |s| s.battery > 0;
 
 /// One thing to set.
 #[derive(Debug)]
 pub struct Control {
     pub tab: Tab,
     pub part: Part,
-    /// The value it reads (see [`xml_edit::locate`]); for [`Kind::Stream`], of which stream.
+    /// The value it reads (see [`place`]); for [`Kind::Stream`], of which stream.
     value: &'static str,
     /// Another value that always gets the same, where there is one.
     twin: Option<&'static str>,
@@ -206,6 +339,8 @@ pub struct Control {
     pub kind: Kind,
     /// Ask this before setting it to the given value.
     pub confirm: Option<(&'static str, &'static str)>,
+    /// Shown only when the support list agrees.
+    rule: Option<Rule>,
 }
 
 impl Control {
@@ -248,6 +383,19 @@ const fn control(
         help,
         kind,
         confirm: None,
+        rule: None,
+    }
+}
+
+const fn on_event(
+    part: Part,
+    rule: Option<Rule>,
+    label: &'static str,
+    help: &'static str,
+) -> Control {
+    Control {
+        rule,
+        ..control(Tab::Events, part, "*/enable", label, help, ON_OFF)
     }
 }
 
@@ -298,7 +446,7 @@ const CODEC_HELP: &str = "H.265 needs less space for the same picture. Some olde
     players can't show it.";
 
 /// Everything there is to set, in the order it is shown.
-pub static CONTROLS: [Control; 33] = [
+pub static CONTROLS: [Control; 49] = [
     control(
         Tab::Detection,
         Part::Motion,
@@ -424,6 +572,15 @@ pub static CONTROLS: [Control; 33] = [
         "Evens out bright and dark parts of the picture.",
         Kind::Choice(&[("0", "Off"), ("1", "On"), ("2", "Automatic")]),
     ),
+    control(
+        Tab::Picture,
+        Part::AutoFocus,
+        "*/disable",
+        "Autofocus",
+        "Off keeps the focus where it is.",
+        // The camera's value says whether it is switched off.
+        Kind::Switch { on: "0", off: "1" },
+    ),
     stream(
         MAIN,
         Value::Resolution,
@@ -488,6 +645,147 @@ pub static CONTROLS: [Control; 33] = [
             ("60", "1 hour"),
         ]),
     ),
+    on_event(
+        Part::Email,
+        Some(NO_RULES),
+        "Send an email",
+        "To the address set up in Reolink's app.",
+    ),
+    on_event(
+        Part::Ftp,
+        Some(NO_RULES),
+        "Upload to an FTP server",
+        "To the server set up in Reolink's app.",
+    ),
+    on_event(
+        Part::Push,
+        None,
+        "Notify phones",
+        "Through Reolink's app. Has nothing to do with nvrlink's own alerts.",
+    ),
+    Control {
+        confirm: Some((
+            "1",
+            "The siren will sound whenever this camera detects something.",
+        )),
+        ..on_event(
+            Part::SirenOnEvent,
+            Some(NO_RULES),
+            "Sound the siren",
+            "When, and on what, follows the schedule set in Reolink's app.",
+        )
+    },
+    control(Tab::Sound, Part::Volume, "*/volume", "Volume", "", PERCENT),
+    control(
+        Tab::Sound,
+        Part::Volume,
+        "*/talkAndReplyVolume",
+        "Talk volume",
+        "How loud you are when you talk through the camera, and its quick replies.",
+        PERCENT,
+    ),
+    control(
+        Tab::Sound,
+        Part::Volume,
+        "*/visitorVolume",
+        "Doorbell volume",
+        "",
+        PERCENT,
+    ),
+    Control {
+        rule: Some(DOORBELL),
+        ..control(
+            Tab::Sound,
+            Part::Volume,
+            "*/visitorLoudspeaker",
+            "Button sound",
+            "The doorbell itself sounds when its button is pressed.",
+            ON_OFF,
+        )
+    },
+    Control {
+        rule: Some(PRE_SIREN),
+        confirm: Some(("1", "The camera may sound before its siren does.")),
+        ..control(
+            Tab::Sound,
+            Part::Volume,
+            "*/preAlarm",
+            "Pre-alarm",
+            "Reolink's warning before the siren.",
+            ON_OFF,
+        )
+    },
+    control(
+        Tab::Sound,
+        Part::Noise,
+        "*/enable",
+        "Reduce noise",
+        "How strongly stays as set in Reolink's app.",
+        ON_OFF,
+    ),
+    Control {
+        rule: Some(HAS_BATTERY),
+        ..control(
+            Tab::Battery,
+            Part::Battery,
+            "*/batteryPercent",
+            "Charge",
+            "",
+            Kind::Info(&[], " %"),
+        )
+    },
+    Control {
+        rule: Some(HAS_BATTERY),
+        ..control(
+            Tab::Battery,
+            Part::Battery,
+            "*/chargeStatus",
+            "State",
+            "",
+            Kind::Info(
+                &[
+                    ("none", "Not charging"),
+                    ("charging", "Charging"),
+                    ("chargeComplete", "Fully charged"),
+                ],
+                "",
+            ),
+        )
+    },
+    Control {
+        confirm: Some((
+            "0",
+            "The camera may then no longer notice, or record, anything by itself.",
+        )),
+        ..control(
+            Tab::Battery,
+            Part::Pir,
+            "*/enable",
+            "On",
+            "Notices warmth that moves.",
+            ON_OFF,
+        )
+    },
+    control(
+        Tab::Battery,
+        Part::Pir,
+        "*/sensiValue",
+        "Sensitivity",
+        "Higher notices more, and is wrong more often.",
+        Kind::Slider {
+            lo: 1,
+            hi: 100,
+            flip: true,
+        },
+    ),
+    control(
+        Tab::Battery,
+        Part::Pir,
+        "*/reduceFalseAlarm",
+        "Fewer false alarms",
+        "",
+        ON_OFF,
+    ),
 ];
 
 /// A value the camera isn't asked to take unless it is one the control can show.
@@ -498,7 +796,35 @@ fn allowed(kind: Kind, value: &str) -> bool {
         Kind::Choice(all) => all.iter().any(|(v, _)| *v == value),
         // Depends on the camera: see [`Choices::edits`].
         Kind::Stream(_) => true,
+        Kind::Info(..) => false,
     }
+}
+
+/// The path in `xml` of the value of `c` (not of a [`Kind::Stream`]).
+///
+/// Most are the first of their name, as [`xml_edit::locate`] finds them. `*/name` is stricter,
+/// for names like `enable` that a schedule inside the section has as well: reolink_aio takes
+/// the first one anywhere, which in every section seen so far is the section's own, right
+/// below its top. Only there is it known what it means. So None when the first one is
+/// elsewhere, when there are two such, or when it isn't a value this control knows.
+fn place(xml: &str, c: &Control) -> Option<String> {
+    let Some(name) = c.value.strip_prefix("*/") else {
+        return xml_edit::locate(xml, c.value);
+    };
+    let own = |path: &str| path.split('/').count() == 2;
+    let first = xml_edit::locate(xml, name).filter(|p| own(p))?;
+    let value = xml_edit::get(xml, &first)?;
+    if !matches!(c.kind, Kind::Info(..)) && !allowed(c.kind, &value) {
+        return None;
+    }
+    let mut rest = xml_edit::remove(xml, &first).ok()?;
+    while let Some(path) = xml_edit::locate(&rest, name) {
+        if own(&path) {
+            return None;
+        }
+        rest = xml_edit::remove(&rest, &path).ok()?;
+    }
+    Some(first)
 }
 
 /// How the last change of a control went.
@@ -517,6 +843,7 @@ struct State {
     outcomes: HashMap<usize, Outcome>,
     /// What its streams can be set to.
     choices: Choices,
+    supports: Supports,
     /// Parts this login may not change.
     read_only: HashSet<Part>,
     /// Parts not answered yet.
@@ -528,15 +855,21 @@ struct State {
 impl State {
     fn value(&self, c: &Control) -> Option<String> {
         let xml = self.parts.get(&c.part)?.as_ref().ok()?;
+        if c.rule.is_some_and(|ok| !ok(&self.supports)) {
+            return None;
+        }
         if let Kind::Stream(v) = c.kind {
             return stream_settings::get(xml, c.value, v);
         }
-        xml_edit::get(xml, &xml_edit::locate(xml, c.value)?)
+        xml_edit::get(xml, &place(xml, c)?)
     }
 }
 
 enum Cmd {
-    Read,
+    /// Everything that is read while this tab is shown.
+    Read(Tab),
+    /// Only what waited for its tab.
+    ReadRest,
     /// A control (its place in [`CONTROLS`]) and the camera's word for its new value.
     Set(usize, String),
 }
@@ -570,6 +903,28 @@ impl Source {
             log::debug!("camera settings, stream choices: {e:#}");
             Choices::default()
         })
+    }
+
+    /// What the support list says: nothing when it can't be read.
+    async fn supports(&self) -> Supports {
+        let o = match self {
+            Source::Camera(o) => o,
+            Source::Sample(..) => return Supports::new(SAMPLE_SUPPORT, 0),
+        };
+        let list = match pipeline::connect(o).await {
+            Ok(cam) => cam
+                .read_device_setting(msg::MSG_ID_GET_SUPPORT)
+                .await
+                .map_err(anyhow::Error::from),
+            Err(e) => Err(e),
+        };
+        match list {
+            Ok(list) => Supports::new(&list, o.channel),
+            Err(e) => {
+                log::debug!("camera settings, support list: {e:#}");
+                Supports::default()
+            }
+        }
     }
 
     /// The parts this login may not change: none when the camera doesn't say.
@@ -609,12 +964,13 @@ impl Source {
             Source::Camera(o) => {
                 let (get, now) = read(o, c.part).await?;
                 let edits = edits(&now, c, value, choices)?;
+                let set = c.part.set().expect("edits are only for what can be set");
                 let edits: Vec<(&str, String)> =
                     edits.iter().map(|(p, v)| (p.as_str(), v.clone())).collect();
                 let cam = pipeline::connect(o).await?;
                 let ask = c.part.ask(o.channel);
                 Ok(cam
-                    .change_setting_for(get, ask.as_deref(), c.part.set(), &edits)
+                    .change_setting_for(get, ask.as_deref(), set, &edits)
                     .await?)
             }
             Source::Sample(parts, _) => {
@@ -667,7 +1023,7 @@ fn edits(
         return choices.edits(xml, c.value, v, value);
     }
     anyhow::ensure!(allowed(c.kind, value), "{value} can't be set here");
-    let path = xml_edit::locate(xml, c.value)
+    let path = place(xml, c)
         .ok_or_else(|| anyhow::anyhow!("the camera no longer reports this setting"))?;
     let mut edits = vec![(path, value.to_owned())];
     edits.extend(
@@ -689,6 +1045,10 @@ pub struct CameraSettings {
     pub moving: Option<(usize, i64)>,
     /// A change waiting for the user's yes.
     pub asking: Option<(usize, String)>,
+    /// The tab shown.
+    tab: Tab,
+    /// What waits for its tab was asked for.
+    rest_read: bool,
 }
 
 impl CameraSettings {
@@ -702,7 +1062,7 @@ impl CameraSettings {
     ) -> Self {
         let (tx, rx) = unbounded_channel();
         let state = Arc::new(Mutex::new(State {
-            reading: Part::ALL.len(),
+            reading: Part::to_read(Tab::default()).len(),
             ..State::default()
         }));
         rt.spawn(run(source, recorder, rx, state.clone(), repaint));
@@ -713,8 +1073,10 @@ impl CameraSettings {
             state,
             moving: None,
             asking: None,
+            tab: Tab::default(),
+            rest_read: false,
         };
-        let _ = s.tx.send(Cmd::Read);
+        let _ = s.tx.send(Cmd::Read(s.tab));
         s
     }
 
@@ -722,17 +1084,29 @@ impl CameraSettings {
         self.state.lock().unwrap()
     }
 
-    /// Read everything again.
+    /// `tab` is on screen: read what waited for that.
+    pub fn show(&mut self, tab: Tab) {
+        self.tab = tab;
+        if tab == Tab::Battery && !self.rest_read {
+            self.rest_read = true;
+            self.state().reading += Part::ALL.iter().filter(|p| p.on_its_tab_only()).count();
+            let _ = self.tx.send(Cmd::ReadRest);
+        }
+    }
+
+    /// Read everything again; what waits for its tab only if that is shown, or else when it
+    /// is next.
     pub fn reload(&mut self) {
         {
             let mut s = self.state();
             if s.reading > 0 {
                 return;
             }
-            s.reading = Part::ALL.len();
+            s.reading = Part::to_read(self.tab).len();
             s.outcomes.clear();
         }
-        let _ = self.tx.send(Cmd::Read);
+        self.rest_read = self.tab == Tab::Battery;
+        let _ = self.tx.send(Cmd::Read(self.tab));
     }
 
     pub fn reading(&self) -> bool {
@@ -775,7 +1149,7 @@ impl CameraSettings {
                     })
                     .collect()
             }
-            Kind::Switch { .. } | Kind::Slider { .. } => Vec::new(),
+            Kind::Switch { .. } | Kind::Slider { .. } | Kind::Info(..) => Vec::new(),
         }
     }
 
@@ -827,7 +1201,21 @@ async fn run(
     // Ends when the page is closed or shows another camera, after what was asked for.
     while let Some(cmd) = rx.recv().await {
         match cmd {
-            Cmd::Read => read_all(&source, recorder, &state, &repaint).await,
+            Cmd::Read(tab) => {
+                read_all(
+                    &source,
+                    recorder,
+                    Part::to_read(tab),
+                    true,
+                    &state,
+                    &repaint,
+                )
+                .await;
+            }
+            Cmd::ReadRest => {
+                let parts = Part::ALL.into_iter().filter(|p| p.on_its_tab_only());
+                read_all(&source, recorder, parts.collect(), false, &state, &repaint).await;
+            }
             Cmd::Set(n, value) => {
                 let c = &CONTROLS[n];
                 let choices = state.lock().unwrap().choices.clone();
@@ -861,25 +1249,35 @@ async fn run(
     }
 }
 
-async fn read_all(source: &Source, recorder: bool, state: &Mutex<State>, repaint: &Repaint) {
+/// Read `parts`, and first, with `about`, what the camera and its lists say about them.
+async fn read_all(
+    source: &Source,
+    recorder: bool,
+    parts: Vec<Part>,
+    about: bool,
+    state: &Mutex<State>,
+    repaint: &Repaint,
+) {
     if let Source::Camera(o) = source
         && let Err(e) = pipeline::connect(o).await
     {
         let mut s = state.lock().unwrap();
         s.error = Some(format!("{e:#}"));
-        s.reading = 0;
+        s.reading -= parts.len();
         return;
     }
-    let read_only = source.read_only(recorder).await;
-    let choices = source.choices().await;
-    {
+    if about {
+        let read_only = source.read_only(recorder).await;
+        let choices = source.choices().await;
+        let supports = source.supports().await;
         let mut s = state.lock().unwrap();
         s.error = None;
         s.read_only = read_only;
         s.choices = choices;
+        s.supports = supports;
     }
     // One at a time: a recorder passes each on to the camera, next to the video it sends.
-    for part in Part::ALL {
+    for part in parts {
         let got = source.read(part).await;
         if let Err(e) = &got {
             log::debug!("camera settings {part:?}: {e:#}");
@@ -892,8 +1290,14 @@ async fn read_all(source: &Source, recorder: bool, state: &Mutex<State>, repaint
     }
 }
 
+/// The support list of the imaginary camera: a doorbell with a battery and a siren.
+const SAMPLE_SUPPORT: &str = "<body>\n<Support version=\"1.1\">\n<item>\n<chnID>0</chnID>\n\
+    <battery>1</battery>\n<audioVersion>36</audioVersion>\n\
+    <doorbellVersion>1</doorbellVersion>\n</item>\n</Support>\n</body>\n";
+
 /// The settings of an imaginary camera, for screenshots and tests. It has no spotlight, and
-/// detects people and vehicles.
+/// detects people and vehicles. Everything under Events, Sound and Battery is there, like in no
+/// real camera.
 pub fn sample() -> HashMap<Part, String> {
     let body = |inner: &str| {
         format!("<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<body>\n{inner}\n</body>\n")
@@ -904,7 +1308,60 @@ pub fn sample() -> HashMap<Part, String> {
              <sensitivity>{sensitivity}</sensitivity>\n<stayTime>0</stayTime>\n</AiDetectCfg>"
         ))
     };
+    // As in neolink's captures of EmailTask, PushTask and AudioTask. The names of the FTP,
+    // noise and focus sections are made up: nothing goes by them.
+    let task = |name: &str, on: u8| {
+        body(&format!(
+            "<{name} version=\"1.1\">\n<channelId>0</channelId>\n<enable>{on}</enable>\n\
+             <ScheduleList>\n<Schedule>\n<alarmType>MD</alarmType>\n<timeBlockList>\n\
+             <timeBlock>\n<enable>1</enable>\n<weekDay>Sunday</weekDay>\n\
+             <beginHour>0</beginHour>\n<endHour>23</endHour>\n</timeBlock>\n\
+             </timeBlockList>\n</Schedule>\n</ScheduleList>\n</{name}>"
+        ))
+    };
     HashMap::from([
+        (Part::Email, task("EmailTask", 0)),
+        (Part::Ftp, task("FtpTask", 0)),
+        (Part::Push, task("PushTask", 1)),
+        (Part::SirenOnEvent, task("AudioTask", 0)),
+        (
+            Part::AutoFocus,
+            body(
+                "<AutoFocus version=\"1.1\">\n<channelId>0</channelId>\n<disable>0</disable>\n\
+                 </AutoFocus>",
+            ),
+        ),
+        (
+            Part::Volume,
+            body(
+                "<audioCfg version=\"1.1\">\n<channelId>0</channelId>\n<volume>85</volume>\n\
+                 <talkAndReplyVolume>70</talkAndReplyVolume>\n<visitorVolume>60</visitorVolume>\n\
+                 <visitorLoudspeaker>1</visitorLoudspeaker>\n<preAlarm>0</preAlarm>\n\
+                 </audioCfg>",
+            ),
+        ),
+        (
+            Part::Noise,
+            body(
+                "<AudioNoise version=\"1.1\">\n<channelId>0</channelId>\n<enable>1</enable>\n\
+                 <level>2</level>\n</AudioNoise>",
+            ),
+        ),
+        (
+            Part::Battery,
+            body(
+                "<BatteryInfo>\n<channelId>0</channelId>\n<chargeStatus>charging</chargeStatus>\n\
+                 <adapterStatus>solarPanel</adapterStatus>\n<batteryPercent>87</batteryPercent>\n\
+                 </BatteryInfo>",
+            ),
+        ),
+        (
+            Part::Pir,
+            body(
+                "<rfAlarmCfg version=\"1.1\">\n<enable>1</enable>\n<sensiValue>11</sensiValue>\n\
+                 <reduceFalseAlarm>0</reduceFalseAlarm>\n<interval>30</interval>\n</rfAlarmCfg>",
+            ),
+        ),
         (
             Part::Motion,
             body(
@@ -973,7 +1430,8 @@ pub fn viewer() -> AbilityInfo {
         })
     };
     AbilityInfo {
-        alarm: only("motion_ro"),
+        alarm: only("motion_ro, rfAlarm_ro"),
+        network: only("email_ro"),
         image: only("ledState_ro"),
         video: only("osdName_ro"),
         ..Default::default()
@@ -1098,6 +1556,15 @@ mod tests {
         settled(&s).await;
         assert_eq!(s.value(light).as_deref(), Some("open"));
         assert!(s.outcome(light).is_none());
+        for (part, label) in [
+            (Part::Email, "Send an email"),
+            (Part::Ftp, "Upload to an FTP server"),
+            (Part::SirenOnEvent, "Sound the siren"),
+            (Part::Volume, "Volume"),
+            (Part::Pir, "On"),
+        ] {
+            assert!(s.read_only(nth(part, label)), "{label}");
+        }
         // Nothing is said about recording: the camera decides.
         assert!(!s.read_only(nth(Part::Schedule, "Record")));
     }
@@ -1160,9 +1627,13 @@ mod tests {
                 continue;
             }
             if let Some(xml) = parts.get(&c.part)
-                && let Some(path) = xml_edit::locate(xml, c.value)
+                && let Some(path) = place(xml, c)
             {
                 let v = xml_edit::get(xml, &path).unwrap();
+                if let Kind::Info(words, _) = c.kind {
+                    assert!(words.is_empty() || words.iter().any(|(w, _)| *w == v));
+                    continue;
+                }
                 assert!(allowed(c.kind, &v), "{} = {v}", c.label);
             }
         }
@@ -1201,6 +1672,286 @@ mod tests {
         s.set(size, "3840*2160".into());
         settled(&s).await;
         assert_eq!(s.value(size).as_deref(), Some("2560*1440"));
+    }
+
+    #[tokio::test]
+    async fn the_sample_shows_everything_under_events_sound_and_battery() {
+        let mut s = opened(sample()).await;
+        s.show(Tab::Battery);
+        settled(&s).await;
+        for (n, c) in CONTROLS.iter().enumerate() {
+            if matches!(c.tab, Tab::Events | Tab::Sound | Tab::Battery) {
+                assert!(s.value(n).is_some(), "{} ({:?})", c.label, c.part);
+            }
+        }
+        assert!(s.value(nth(Part::AutoFocus, "Autofocus")).is_some());
+        // The charge can't be changed.
+        let charge = nth(Part::Battery, "Charge");
+        s.send(charge, "100".into());
+        settled(&s).await;
+        assert!(matches!(s.outcome(charge), Some(Outcome::Failed(_))));
+        assert_eq!(s.value(charge).as_deref(), Some("87"));
+    }
+
+    #[tokio::test]
+    async fn the_battery_is_asked_about_only_while_its_tab_is_open() {
+        let mut s = opened(sample()).await;
+        let read = |s: &CameraSettings| {
+            let st = s.state();
+            [Part::Battery, Part::Pir].map(|p| st.parts.contains_key(&p))
+        };
+        assert_eq!(read(&s), [false, false]);
+        s.show(Tab::Sound);
+        s.reload();
+        settled(&s).await;
+        assert_eq!(read(&s), [false, false]);
+        s.show(Tab::Battery);
+        settled(&s).await;
+        assert_eq!(read(&s), [true, true]);
+        // Reading everything again from another tab leaves it for when it is next open.
+        s.show(Tab::Sound);
+        s.reload();
+        assert!(!s.rest_read);
+        settled(&s).await;
+        s.show(Tab::Battery);
+        assert!(s.rest_read && s.reading());
+        settled(&s).await;
+    }
+
+    #[tokio::test]
+    async fn the_siren_on_an_event_asks_before_it_is_switched_on() {
+        let mut s = opened(sample()).await;
+        let siren = nth(Part::SirenOnEvent, "Sound the siren");
+        s.set(siren, "1".into());
+        assert!(s.asking.is_some());
+        s.answer(false);
+        settled(&s).await;
+        assert_eq!(s.value(siren).as_deref(), Some("0"));
+        s.set(siren, "1".into());
+        s.answer(true);
+        settled(&s).await;
+        assert_eq!(s.value(siren).as_deref(), Some("1"));
+        s.set(siren, "0".into());
+        assert!(s.asking.is_none());
+        settled(&s).await;
+        // Only the section's own value changed, not those of its schedule.
+        let xml = s.state().parts[&Part::SirenOnEvent].clone().unwrap();
+        assert_eq!(xml, sample()[&Part::SirenOnEvent]);
+    }
+
+    #[test]
+    fn a_switch_is_found_only_where_its_meaning_is_known() {
+        let c = &CONTROLS[nth(Part::Ftp, "Upload to an FTP server")];
+        let at = |inner: &str| place(&format!("<body>{inner}</body>"), c);
+        assert_eq!(
+            at("<F><enable>1</enable><S><enable>0</enable><enable>0</enable></S></F>").as_deref(),
+            Some("F/enable")
+        );
+        for other in [
+            // The first one belongs to something inside, whatever comes later.
+            "<F><S><enable>1</enable></S></F>",
+            "<F><S><enable>1</enable></S><enable>1</enable></F>",
+            // Two to choose from.
+            "<F><enable>1</enable></F><G><enable>1</enable></G>",
+            "<F><enable>1</enable><S><enable>1</enable></S><enable>1</enable></F>",
+            // Not on or off, a group, or not there.
+            "<F><enable>2</enable></F>",
+            "<F><enable><x>1</x></enable></F>",
+            "<F><on>1</on></F>",
+            "<enable>1</enable>",
+        ] {
+            assert_eq!(at(other), None, "{other}");
+            let xml = format!("<body>{other}</body>");
+            assert!(edits(&xml, c, "0", &Choices::default()).is_err(), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_support_list_decides_what_counts() {
+        let list = "<body><Support><linkages>9</linkages><item><chnID>0</chnID>\
+                    <linkages>1</linkages><audioVersion>4</audioVersion></item>\
+                    <item><chnID>3</chnID><audioVersion>32</audioVersion><battery>1</battery>\
+                    </item></Support></body>";
+        let shown = |channel| {
+            let st = State {
+                parts: sample().into_iter().map(|(p, x)| (p, Ok(x))).collect(),
+                supports: Supports::new(list, channel),
+                ..State::default()
+            };
+            move |part, label| st.value(&CONTROLS[nth(part, label)]).is_some()
+        };
+        let a = shown(0);
+        assert!(!a(Part::SirenOnEvent, "Sound the siren"), "it has rules");
+        assert!(!a(Part::Email, "Send an email") && a(Part::Push, "Notify phones"));
+        assert!(!a(Part::Volume, "Pre-alarm") && !a(Part::Battery, "Charge"));
+        let b = shown(3);
+        assert!(b(Part::SirenOnEvent, "Sound the siren") && b(Part::Email, "Send an email"));
+        assert!(b(Part::Volume, "Pre-alarm") && b(Part::Battery, "Charge"));
+        assert!(!b(Part::Volume, "Button sound") && b(Part::Volume, "Volume"));
+        // Not listed: as reolink_aio takes it.
+        let c = shown(7);
+        assert!(c(Part::Email, "Send an email") && !c(Part::Volume, "Pre-alarm"));
+    }
+
+    /// The messages of every change under Events, Sound and Battery, and of the autofocus,
+    /// with a camera that takes them.
+    #[tokio::test]
+    async fn each_section_is_read_and_written_with_its_own_messages() {
+        use bc::bc::xml::{BcXml, PrivateXml};
+        use bc::bc_protocol::BcCamera;
+        use bc::bc_protocol::connection::mock::{MockConnection, reply_200_empty, reply_200_xml};
+
+        for (part, label, value, get, set, old, new) in [
+            (
+                Part::Email,
+                "Send an email",
+                "1",
+                217,
+                216,
+                "<enable>0<",
+                "<enable>1<",
+            ),
+            (
+                Part::Ftp,
+                "Upload to an FTP server",
+                "1",
+                70,
+                71,
+                "<enable>0<",
+                "<enable>1<",
+            ),
+            (
+                Part::Push,
+                "Notify phones",
+                "0",
+                219,
+                218,
+                "<enable>1<",
+                "<enable>0<",
+            ),
+            (
+                Part::SirenOnEvent,
+                "Sound the siren",
+                "1",
+                232,
+                231,
+                "<enable>0<",
+                "<enable>1<",
+            ),
+            (Part::Volume, "Volume", "40", 264, 265, ">85<", ">40<"),
+            (Part::Volume, "Talk volume", "41", 264, 265, ">70<", ">41<"),
+            (
+                Part::Volume,
+                "Doorbell volume",
+                "42",
+                264,
+                265,
+                ">60<",
+                ">42<",
+            ),
+            (
+                Part::Volume,
+                "Button sound",
+                "0",
+                264,
+                265,
+                "Loudspeaker>1<",
+                "Loudspeaker>0<",
+            ),
+            (
+                Part::Volume,
+                "Pre-alarm",
+                "1",
+                264,
+                265,
+                "<preAlarm>0<",
+                "<preAlarm>1<",
+            ),
+            (
+                Part::Noise,
+                "Reduce noise",
+                "0",
+                439,
+                440,
+                "<enable>1<",
+                "<enable>0<",
+            ),
+            (
+                Part::AutoFocus,
+                "Autofocus",
+                "1",
+                224,
+                225,
+                "<disable>0<",
+                "<disable>1<",
+            ),
+            (Part::Pir, "On", "0", 212, 213, "<enable>1<", "<enable>0<"),
+            (Part::Pir, "Sensitivity", "51", 212, 213, ">11<", ">51<"),
+            (
+                Part::Pir,
+                "Fewer false alarms",
+                "1",
+                212,
+                213,
+                "Alarm>0<",
+                "Alarm>1<",
+            ),
+        ] {
+            let now = sample()[&part].clone();
+            let want = now.replacen(old, new, 1);
+            assert_ne!(now, want, "{label}");
+            let section = move |xml: &str| {
+                let private = msg::is_private_setting(get);
+                BcXml {
+                    raw: (!private).then(|| xml.to_owned()),
+                    private: private.then(|| PrivateXml(xml.to_owned())),
+                    ..Default::default()
+                }
+            };
+            let (first, second) = (section(&now), section(&now));
+            let (sent, taken) = (section(&want), section(&want));
+            let script = MockConnection::new()
+                .expect_msg(get)
+                .reply_with(move |req| reply_200_xml(req, first))
+                .expect_msg(get)
+                .reply_with(move |req| reply_200_xml(req, second))
+                .expect_msg(set)
+                .reply_with_xml(move |req, xml| {
+                    assert_eq!(*xml, sent);
+                    reply_200_empty(req)
+                })
+                .expect_msg(get)
+                .reply_with(move |req| reply_200_xml(req, taken));
+            let cam = BcCamera::from_mock_connection(script.build().await).await;
+            let mut source = Source::Camera(pipeline::signed_in_over(cam).await);
+            let c = &CONTROLS[nth(part, label)];
+            let got = source.change(c, value, &Choices::default()).await.unwrap();
+            assert_eq!(got, want, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_battery_and_the_support_list_are_read() {
+        use bc::bc::xml::BcXml;
+        use bc::bc_protocol::BcCamera;
+        use bc::bc_protocol::connection::mock::{MockConnection, reply_200_xml};
+
+        let raw = |xml: &str| BcXml {
+            raw: Some(xml.to_owned()),
+            ..Default::default()
+        };
+        let battery = sample()[&Part::Battery].clone();
+        let (a, b) = (raw(SAMPLE_SUPPORT), raw(&battery));
+        let script = MockConnection::new()
+            .expect_msg(199)
+            .reply_with(move |req| reply_200_xml(req, a))
+            .expect_msg(253)
+            .reply_with(move |req| reply_200_xml(req, b));
+        let cam = BcCamera::from_mock_connection(script.build().await).await;
+        let source = Source::Camera(pipeline::signed_in_over(cam).await);
+        let supports = source.supports().await;
+        assert_eq!((supports.battery, supports.audio), (1, 36));
+        assert_eq!(source.read(Part::Battery).await.unwrap(), battery);
     }
 
     /// Every message of a changed resolution, with a camera that takes it.

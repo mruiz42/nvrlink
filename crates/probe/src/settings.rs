@@ -5,6 +5,9 @@
 //! the like masked, so the output can be shared. With `--roundtrip` it changes one value on
 //! one channel, checks that the camera took it, restores it, and checks that the whole
 //! section is what it was. The original is saved first, unmasked, in `--out`.
+//!
+//! Of the sections that can hold a server's password (email, FTP, push) only the values known
+//! to be harmless are printed, and nothing is saved.
 
 use anyhow::{Context, Result, bail};
 use bc::bc::{model::*, xml_edit};
@@ -12,7 +15,7 @@ use bc::bc_protocol::BcCamera;
 
 use crate::{Args, connect, shared};
 
-const SECTIONS: [(u32, &str); 15] = [
+const SECTIONS: [(u32, &str); 24] = [
     (MSG_ID_GET_SUPPORT, "what is supported"),
     (MSG_ID_GET_MOTION_ALARM, "motion detection"),
     (MSG_ID_GET_AI_ALARM, "object detection"),
@@ -26,6 +29,15 @@ const SECTIONS: [(u32, &str); 15] = [
     (MSG_ID_STREAM_INFO_LIST, "stream choices"),
     (MSG_ID_GET_RECORD_SCHEDULE, "recording schedule"),
     (MSG_ID_GET_RECORD, "recording"),
+    (MSG_ID_GET_EMAIL_TASK, "email on an event"),
+    (MSG_ID_GET_FTP_TASK, "FTP upload on an event"),
+    (MSG_ID_GET_PUSH_TASK, "push on an event"),
+    (MSG_ID_GET_AUDIO_TASK, "siren on an event"),
+    (MSG_ID_GET_AUDIO_CFG, "volume"),
+    (MSG_ID_GET_AUDIO_NOISE, "noise reduction"),
+    (MSG_ID_GET_AUTO_FOCUS, "autofocus"),
+    (MSG_ID_BATTERY_INFO, "battery"),
+    (MSG_ID_GET_PIR_ALARM, "motion sensor (PIR)"),
     (MSG_ID_GET_DISKS, "disks"),
     (MSG_ID_GET_GENERAL, "time and general"),
 ];
@@ -51,7 +63,7 @@ pub async fn run(a: &Args, password: &str) -> Result<()> {
         let cam = main.for_channel(c).await;
         for (id, name) in SECTIONS {
             match cam.read_setting(id).await {
-                Ok(xml) => println!("--- {id} {name}\n{}", mask(&xml).trim()),
+                Ok(xml) => println!("--- {id} {name}\n{}", printable(id, &xml).trim()),
                 Err(e) => println!("--- {id} {name}: {e}"),
             }
         }
@@ -86,16 +98,24 @@ impl Change {
 }
 
 async fn roundtrip(a: &Args, cam: &BcCamera, channel: u8, c: &Change) -> Result<()> {
+    let private = is_private_setting(c.get) || is_private_setting(c.set);
+    if private && !harmless(c.path.rsplit('/').next().unwrap_or_default()) {
+        bail!("{} is not changed: this section can hold passwords", c.path);
+    }
     let before = cam.read_setting(c.get).await.context("reading")?;
     let old = xml_edit::get(&before, &c.path)
         .with_context(|| format!("the camera has no setting {}", c.path))?;
     if old == c.value {
         bail!("{} is already {old}: give another value", c.path);
     }
-    std::fs::create_dir_all(&a.out)?;
-    let file = a.out.join(format!("ch{channel}_{}_original.xml", c.get));
-    std::fs::write(&file, &before).context("saving the original")?;
-    println!("  original saved in {}", file.display());
+    if private {
+        println!("  original not saved: this section can hold passwords");
+    } else {
+        std::fs::create_dir_all(&a.out)?;
+        let file = a.out.join(format!("ch{channel}_{}_original.xml", c.get));
+        std::fs::write(&file, &before).context("saving the original")?;
+        println!("  original saved in {}", file.display());
+    }
 
     let changed = cam
         .change_setting(c.get, c.set, &[(&c.path, c.value.clone())])
@@ -113,11 +133,64 @@ async fn roundtrip(a: &Args, cam: &BcCamera, channel: u8, c: &Change) -> Result<
         println!("✔ restored: the whole section is as it was");
     } else {
         println!("! {} is {old} again, but other values differ:", c.path);
+        if private {
+            println!("    (not shown)");
+            return changed.map(|_| ()).context("the change was not taken");
+        }
         for (b, n) in before.lines().zip(after.lines()).filter(|(b, n)| b != n) {
             println!("    {} → {}", mask(b), mask(n));
         }
     }
     changed.map(|_| ()).context("the change was not taken")
+}
+
+/// The reply to message `id`, without what is private in it.
+fn printable(id: u32, xml: &str) -> String {
+    if is_private_setting(id) {
+        outline(xml)
+    } else {
+        mask(xml)
+    }
+}
+
+/// Values that say nothing about a server or an account.
+fn harmless(name: &str) -> bool {
+    [
+        "channelId",
+        "enable",
+        "alarmType",
+        "weekDay",
+        "beginHour",
+        "endHour",
+    ]
+    .contains(&name)
+}
+
+/// The elements of `xml`, with the text of the [`harmless`] ones only: in a section that can
+/// hold passwords, a name this tool doesn't know may be one. Attributes are left out.
+fn outline(xml: &str) -> String {
+    let mut out = String::new();
+    for piece in xml.split('<').skip(1) {
+        // Cut short, or a `>` that isn't a tag's: nothing of it is known.
+        let Some((tag, text)) = piece.split_once('>') else {
+            break;
+        };
+        if tag.starts_with(['?', '!']) {
+            continue;
+        }
+        let name = tag.split_whitespace().next().unwrap_or_default();
+        out.push_str(&format!("<{name}>"));
+        let value = text.trim();
+        // A value is what follows its own start: after an end or an empty element, anything
+        // but space belongs to something else.
+        if !value.is_empty() {
+            out.push_str(if harmless(name) { value } else { "***" });
+        }
+        if text.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// `xml` with the text of private elements replaced, whatever their case.
@@ -172,6 +245,24 @@ mod tests {
         assert!(m.contains("<enable>1</enable>") && m.contains("<description>x<"));
         // A line on its own, as the differences are printed.
         assert_eq!(mask("<userName>ann</userName>"), "<userName>***</userName>");
+    }
+
+    #[test]
+    fn of_a_section_with_passwords_only_what_is_known_is_printed() {
+        let xml = "<?xml version=\"1.0\" ?>\n<body>\n<Ftp version=\"1.1\" who=\"zoe\">\n\
+                   <channelId>0</channelId>\n<enable>1</enable>\n<host>192.0.2.7</host>\n\
+                   <remoteDir>backdoor</remoteDir>\n<x/>\n<pw><![CDATA[hunter2]]></pw>\n\
+                   </Ftp>\n</body>";
+        for id in [70, 217, 219] {
+            let m = printable(id, xml);
+            for secret in ["192.0.2.7", "backdoor", "hunter2", "zoe"] {
+                assert!(!m.contains(secret), "{m}");
+            }
+            assert!(m.contains("<enable>1</enable>\n<host>***</host>"), "{m}");
+        }
+        // Cut short in the middle of one.
+        assert!(!outline("<Ftp>\n<pw>hunter2").contains("hunter2"));
+        assert!(!outline("<Ftp>\n<pw hunter2").contains("hunter2"));
     }
 
     #[test]

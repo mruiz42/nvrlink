@@ -49,7 +49,7 @@ USAGE:
                                                         channel (nothing moves or plays)
     nvrlink-probe settings --host <IP> [--channels all|0-6]
                                                         camera settings, private values masked
-                                                        (reads only)
+                                                        (reads only; wakes battery cameras)
     nvrlink-probe settings --host <IP> --channels N --roundtrip <GET>/<SET>:<PATH>=<VALUE>
                                                         change one setting, check it, restore
                                                         it, e.g. 208/209:LedState/lightState=open

@@ -114,6 +114,8 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
 - **⚙ Settings → Cameras** (or right-click a camera and choose **Camera settings…**) changes
   the camera itself: detection sensitivity, lights, picture, recording, and the resolution,
   frame rate, bitrate and codec of its streams (which changes its recordings too).
+- Also what the camera does by itself when it detects something (email, FTP, Reolink's app,
+  siren), its volume, and a battery camera's charge and motion sensor.
 - Only what your camera reports is shown, and every change is checked with the camera.
 
 ## AI labels

@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.0 (unreleased)
+
+### More camera settings
+- **⚙ Settings → Cameras → Events**: whether the camera sends an email, uploads to an FTP
+  server, notifies phones through Reolink's app, or sounds its siren when it detects
+  something. Switching the siren on asks first. On and off only: servers, addresses and
+  schedules stay as they are in Reolink's app. What the camera sends about email, FTP and
+  push can hold passwords, so it is never logged.
+- **Sound**: the volume of the speaker, of talking and of a doorbell, a doorbell's button
+  sound, the pre-alarm, and noise reduction on or off.
+- **Battery**: how full a camera's battery is and whether it is charging, and its motion
+  sensor (PIR): on or off, sensitivity, fewer false alarms. Read only while that page is open.
+- **Picture**: autofocus on or off.
+
 ## 0.7.0 (unreleased)
 
 ### Camera settings
