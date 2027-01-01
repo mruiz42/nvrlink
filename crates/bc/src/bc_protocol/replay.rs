@@ -10,7 +10,9 @@
 //!   `REPLAY_START`, whose reply streams BcMedia exactly like live video. Data packets
 //!   carry the sequence tag where other messages have the response code and class.
 //! - stop: `REPLAY_STOP` (file name)
-//! - download: `REPLAY_DOWNLOAD` with a time range → size, then BcMedia
+//! - download: `REPLAY_DOWNLOAD` with a time range → size, then BcMedia;
+//!   `REPLAY_DOWNLOAD_STOP` ends one early (from reolink_aio, which also says that an NVR
+//!   does only one download at a time, whatever the channel)
 //!
 //! `channelId` counts from 0 like everywhere else. `ReplaySeek` carries 0 even when another
 //! channel is played (the official app does the same), so it is not the camera channel.
@@ -509,6 +511,18 @@ impl BcCamera {
 		Ok((size, data))
 	}
 
+	/// Tell the device to stop a download of this channel that isn't finished, and wait a
+	/// moment for its answer (nvrlink patch). Without it the device goes on sending.
+	pub async fn stop_download(&self) {
+		let meta = self.replay_meta(MSG_ID_REPLAY_DOWNLOAD_STOP, self.new_message_num());
+		let channel = Extension {
+			channel_id: Some(self.channel_id),
+			..Default::default()
+		};
+		let stop = Bc::new_from_ext(meta, channel);
+		let _ = self.get_connection().send_stop(stop).await;
+	}
+
 	async fn stream_command(
 		&self,
 		msg_id: u32,
@@ -731,6 +745,30 @@ mod tests {
 			stopped.load(Ordering::SeqCst),
 			"the recording was left open on the device"
 		);
+	}
+
+	#[tokio::test]
+	async fn a_download_is_stopped_by_its_channel_alone() {
+		use crate::bc_protocol::connection::mock::{reply_200_empty, MockConnection};
+		let sent = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let seen = sent.clone();
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_REPLAY_DOWNLOAD_STOP)
+			.reply_with(move |req| {
+				let BcBody::ModernMsg(m) = &req.body else {
+					panic!("a modern message");
+				};
+				let channel = m.extension.as_ref().and_then(|e| e.channel_id);
+				let what = (req.meta.msg_id, req.meta.class, channel);
+				*seen.lock().unwrap() = Some((what, m.payload.is_none()));
+				reply_200_empty(req)
+			})
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.for_channel(3).await.stop_download().await;
+		let sent = sent.lock().unwrap().take();
+		assert_eq!(sent, Some(((144, 0x6414, Some(3)), true)));
 	}
 
 	/// Shapes taken from a capture of the official app (names and channels only).

@@ -141,6 +141,8 @@ pub const MSG_ID_REPLAY_SEEK: u32 = 123;
 pub const MSG_ID_RECORD_DAYS: u32 = 142;
 /// Download a time range cut by the device (reply streams BcMedia)
 pub const MSG_ID_REPLAY_DOWNLOAD: u32 = 143;
+/// Stop a download that isn't finished (nvrlink patch; from reolink_aio)
+pub const MSG_ID_REPLAY_DOWNLOAD_STOP: u32 = 144;
 /// Begin a search for alarm (motion / AI) video intervals (returns a handle)
 pub const MSG_ID_ALARM_SEARCH_START: u32 = 272;
 /// Fetch the next batch of alarm intervals

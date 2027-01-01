@@ -475,6 +475,8 @@ pub struct LoginGuard {
     /// keeps that state per connection, so set-ups interleaved on the shared connection
     /// leave only one playback working.
     replay_turn: tokio::sync::Mutex<()>,
+    /// Held while downloading a recording: an NVR does one at a time, whatever the channel.
+    download_turn: tokio::sync::Mutex<()>,
     /// The device's UTC offset in seconds (read at sign-in; `i64::MIN` until then).
     offset: std::sync::atomic::AtomicI64,
     /// Setting the device's clock changed `offset` (see [`clock_was_set`]).
@@ -499,6 +501,7 @@ impl LoginGuard {
             closed: AtomicBool::new(false),
             suspect: AtomicBool::new(false),
             replay_turn: tokio::sync::Mutex::new(()),
+            download_turn: tokio::sync::Mutex::new(()),
             offset: std::sync::atomic::AtomicI64::new(i64::MIN),
             offset_moved: AtomicBool::new(false),
             allow_weak: AtomicBool::new(allow_weak),
@@ -543,6 +546,10 @@ impl LoginGuard {
     /// out with the old one is wrong now.
     pub fn take_offset_moved(&self) -> bool {
         self.offset_moved.swap(false, Ordering::Relaxed)
+    }
+    /// Take the session's turn to download a recording (see `download_turn`).
+    pub async fn download_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.download_turn.lock().await
     }
     /// Take the session's turn to set up a playback or search recordings (see
     /// `replay_turn`).

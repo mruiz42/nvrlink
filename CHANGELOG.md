@@ -102,6 +102,8 @@
 - Events from the day before show their date.
 
 ### Fixes
+- A clip whose saving is cancelled is no longer sent to its end by the recorder, which kept the
+  next one waiting. Clips are downloaded one at a time from each device.
 - Talk: when the camera refuses the sound, nvrlink says so. It looked as if it had been played.
 - On a recorder, what you may do with one camera no longer depends on what you may do with the
   last one it lists.
