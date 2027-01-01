@@ -16,6 +16,10 @@
 - Settings the camera lists as view only for the user you are signed in as are shown greyed
   out.
 
+### Siren
+- **Siren…** in the toolbar, for a camera shown alone that has one. It asks first, then sounds
+  once and stops by itself.
+
 ### Optical zoom and focus
 - **Lens ▾** in the toolbar, next to the pan/tilt presets, for a camera shown alone that has a
   lens that moves. It moves the camera's own lens; scrolling still enlarges only the picture.

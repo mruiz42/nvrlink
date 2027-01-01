@@ -15,6 +15,13 @@ impl BcCamera {
 		// classifies as a generic protocol error (exit 5); with it the
 		// CLI surfaces the more accurate "feature unsupported" exit 6.
 		self.has_ability_rw("siren").await?;
+		self.sound_siren().await
+	}
+
+	/// Sound the siren once, without asking for an ability: the ability lists seen so far
+	/// don't name the siren, the support list does (nvrlink patch). The values are
+	/// reolink_aio's.
+	pub async fn sound_siren(&self) -> Result<()> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get = connection.subscribe(MSG_ID_PLAY_AUDIO, msg_num).await?;
@@ -36,9 +43,9 @@ impl BcCamera {
 					audio_play_info: Some(AudioPlayInfo {
 						channel_id: self.channel_id,
 						play_mode: 0,
-						play_duration: 0,
+						play_duration: 10,
 						play_times: 1,
-						on_off: 0,
+						on_off: 1,
 					}),
 					..Default::default()
 				})),
@@ -47,7 +54,8 @@ impl BcCamera {
 
 		sub_get.send(get).await?;
 		let msg = sub_get.recv().await?;
-		if msg.meta.response_code != 200 {
+		// (nvrlink patch: 201 and 300 mean yes too, as in reolink_aio.)
+		if !matches!(msg.meta.response_code, 200 | 201 | 300) {
 			return Err(Error::CameraServiceUnavailable {
 				id: msg.meta.msg_id,
 				code: msg.meta.response_code,
@@ -77,8 +85,8 @@ mod tests {
 				// a no-op.
 				assert_eq!(info.play_times, 1);
 				assert_eq!(info.play_mode, 0);
-				assert_eq!(info.play_duration, 0);
-				assert_eq!(info.on_off, 0);
+				assert_eq!(info.play_duration, 10);
+				assert_eq!(info.on_off, 1);
 				assert_eq!(info.channel_id, 0);
 				reply_200_empty(req)
 			})
@@ -103,6 +111,17 @@ mod tests {
 			err,
 			Error::CameraServiceUnavailable { code: 500, .. }
 		));
+	}
+
+	#[tokio::test]
+	async fn sound_siren_asks_for_no_ability() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_PLAY_AUDIO)
+			.reply_with(|req| reply_err_code(req, 201))
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.sound_siren().await.expect("201 means yes");
 	}
 
 	#[tokio::test]

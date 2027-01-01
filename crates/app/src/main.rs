@@ -31,6 +31,7 @@ mod ptz;
 mod render;
 mod settings;
 mod settings_ui;
+mod siren;
 mod snapshot;
 mod streams;
 mod talk;

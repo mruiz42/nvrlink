@@ -47,6 +47,8 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
 - Pan and tilt: the arrow keys work in the single view; the toolbar has the speed and a
   **Presets** menu. Talk: hold **T** as well as 🎙.
 - Optical zoom and focus: **Lens ▾** in the single view, on cameras with a lens that moves.
+- **Siren…** in the single view sounds the camera's siren once, after asking, on cameras that
+  have one.
 - **Save clip ▾** saves the last 30 seconds, 2 minutes or 5 minutes of the selected camera,
   in HD.
 - If pan, tilt or talk shows up on the wrong camera, set it to **Always show** or **Never
