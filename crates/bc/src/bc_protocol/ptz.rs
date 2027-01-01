@@ -21,6 +21,24 @@ pub enum Direction {
 	Stop,
 }
 
+/// The parts of a lens that move (nvrlink patch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LensPart {
+	/// How close the picture is.
+	Zoom,
+	/// The distance it is sharp at.
+	Focus,
+}
+
+impl LensPart {
+	fn command(self) -> &'static str {
+		match self {
+			LensPart::Zoom => "zoomPos",
+			LensPart::Focus => "focusPos",
+		}
+	}
+}
+
 impl BcCamera {
 	/// Send a PTZ message to the camera.
 	///
@@ -263,6 +281,13 @@ impl BcCamera {
 		let zoom_pos = zoom_pos.clamp(current.zoom.min_pos, current.zoom.max_pos);
 
 		self.has_ability_rw("control").await?;
+		self.move_lens(LensPart::Zoom, zoom_pos).await
+	}
+
+	/// Move the zoom or the focus to `pos`, which has to be in the range [`Self::get_lens`]
+	/// reports (nvrlink patch: also for cameras that zoom but don't pan, so no ability is
+	/// asked for).
+	pub async fn move_lens(&self, part: LensPart, pos: u32) -> Result<()> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_set = connection.subscribe(MSG_ID_SET_ZOOM_FOCUS, msg_num).await?;
@@ -285,8 +310,8 @@ impl BcCamera {
 					start_zoom_focus: Some(StartZoomFocus {
 						version: xml_ver(),
 						channel_id: self.channel_id,
-						command: "zoomPos".to_string(),
-						move_pos: zoom_pos,
+						command: part.command().to_string(),
+						move_pos: pos,
 					}),
 					..Default::default()
 				})),
@@ -313,6 +338,12 @@ impl BcCamera {
 	/// Get the zoom xml, that has current min and max zoom values
 	pub async fn get_zoom(&self) -> Result<PtzZoomFocus> {
 		self.has_ability_ro("control").await?;
+		self.get_lens().await
+	}
+
+	/// Where the zoom and the focus are, and how far they go (nvrlink patch: without asking
+	/// for an ability, see [`Self::move_lens`]).
+	pub async fn get_lens(&self) -> Result<PtzZoomFocus> {
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
 		let mut sub_get = connection.subscribe(MSG_ID_GET_ZOOM_FOCUS, msg_num).await?;
@@ -648,6 +679,21 @@ mod tests {
 		cam.test_set_ability("control", false).await;
 		let zf = cam.get_zoom().await.expect("ok");
 		assert_eq!(zf.zoom.cur_pos, 1500);
+	}
+
+	#[tokio::test]
+	async fn the_focus_moves_without_a_pan_tilt_ability() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_SET_ZOOM_FOCUS)
+			.reply_with_xml(|req, xml| {
+				let zf = xml.start_zoom_focus.as_ref().expect("start_zoom_focus");
+				assert_eq!((zf.command.as_str(), zf.move_pos), ("focusPos", 120));
+				reply_200_empty(req)
+			})
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.move_lens(LensPart::Focus, 120).await.expect("ok");
 	}
 
 	#[tokio::test]

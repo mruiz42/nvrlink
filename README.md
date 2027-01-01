@@ -46,6 +46,7 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
   `Pictures/nvrlink`.
 - Pan and tilt: the arrow keys work in the single view; the toolbar has the speed and a
   **Presets** menu. Talk: hold **T** as well as 🎙.
+- Optical zoom and focus: **Lens ▾** in the single view, on cameras with a lens that moves.
 - **Save clip ▾** saves the last 30 seconds, 2 minutes or 5 minutes of the selected camera,
   in HD.
 - If pan, tilt or talk shows up on the wrong camera, set it to **Always show** or **Never
@@ -178,7 +179,7 @@ How it handles passwords, encryption and logs, and how to report a security prob
 
 The aim: for everyday tasks, you shouldn't need the official app. Next up is
 the rest of the camera settings (motion zones, resolution and bitrate, the name in the
-picture, siren and zoom), then device setup.
+picture, and the siren), then device setup.
 
 Questions, ideas and bugs: [open an issue](https://github.com/mruiz42/nvrlink/issues).
 To build it yourself or help out: [DEVELOPMENT.md](DEVELOPMENT.md) and
