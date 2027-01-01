@@ -28,7 +28,7 @@ pub(super) const READ_BACK: [Duration; 4] = [
 pub type Edit<'a> = (&'a str, String);
 
 impl BcCamera {
-	fn setting_message(&self, msg_id: u32, msg_num: u16, xml: Option<String>) -> Bc {
+	pub(super) fn setting_message(&self, msg_id: u32, msg_num: u16, xml: Option<String>) -> Bc {
 		Bc {
 			meta: BcMeta {
 				msg_id,
@@ -152,6 +152,16 @@ impl BcCamera {
 			return Ok(old);
 		}
 		self.write_setting(set_id, new).await?;
+		self.read_back(get_id, ask, edits).await
+	}
+
+	/// The section once it has `edits`, or why it doesn't get them.
+	pub(super) async fn read_back(
+		&self,
+		get_id: u32,
+		ask: Option<&str>,
+		edits: &[Edit<'_>],
+	) -> Result<String> {
 		let mut result = Err(Error::Other("the change was not checked"));
 		for wait in READ_BACK {
 			tokio::time::sleep(wait).await;
@@ -168,7 +178,7 @@ impl BcCamera {
 	}
 
 	/// Send a whole section. No answer is not an error here: see [`SET_TIMEOUT`].
-	async fn write_setting(&self, set_id: u32, xml: String) -> Result<()> {
+	pub(super) async fn write_setting(&self, set_id: u32, xml: String) -> Result<()> {
 		let set = self.setting_message(set_id, self.new_message_num(), Some(xml));
 		self.send_write(set).await
 	}

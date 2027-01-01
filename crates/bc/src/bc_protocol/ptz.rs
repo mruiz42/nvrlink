@@ -1,9 +1,9 @@
 use super::{BcCamera, Error, Result};
-use crate::bc::{model::*, xml::*};
+use crate::bc::{model::*, xml::*, xml_edit};
 
 #[cfg(test)]
 use crate::bc_protocol::connection::mock::{
-	reply_200_empty, reply_200_xml, reply_err_code, MockConnection,
+	reply_200_empty, reply_200_xml, reply_err_code, MockConnection, MockConnectionBuilder,
 };
 
 /// Directions used for Ptz
@@ -35,6 +35,119 @@ impl LensPart {
 		match self {
 			LensPart::Zoom => "zoomPos",
 			LensPart::Focus => "focusPos",
+		}
+	}
+}
+
+/// How long the answer to a command may take (nvrlink patch).
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What a guard point message does (nvrlink patch).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GuardStep {
+	/// Change whether it is on, and its time
+	Set,
+	/// Make the present position the guard point
+	Save,
+	/// Go there
+	Go,
+}
+
+/// A guard point message in reolink_aio's form (nvrlink patch). The camera's own answer has
+/// other elements than this, so it can't be sent back with one value changed.
+fn guard_xml(channel: u8, step: GuardStep, on: bool, timeout: u32) -> String {
+	let command = if step == GuardStep::Go { "toGrd" } else { "setGrd" };
+	let (on, save) = (u8::from(on), u8::from(step == GuardStep::Save));
+	format!(
+		"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<body>\n<PtzGuard version=\"1.1\">\n\
+		 <channelId>{channel}</channelId>\n<benable>{on}</benable>\n\
+		 <command>{command}</command>\n<timeout>{timeout}</timeout>\n\
+		 <needSetPos>{save}</needSetPos>\n<imageName></imageName>\n</PtzGuard>\n</body>\n"
+	)
+}
+
+/// Where `name` is in the camera's guard point section, and its value (nvrlink patch).
+fn guard_value(xml: &str, name: &'static str) -> Result<(String, u32)> {
+	let missing = || Error::from(xml_edit::EditError::Missing(name.to_owned()));
+	let path = xml_edit::locate(xml, name).ok_or_else(missing)?;
+	let value = xml_edit::get(xml, &path).and_then(|v| v.parse().ok());
+	Ok((path, value.ok_or_else(missing)?))
+}
+
+/// What a pan/tilt camera does by itself (nvrlink patch). The messages follow reolink_aio.
+impl BcCamera {
+	/// Switch the guard point on or off, or change the seconds until the camera returns to
+	/// it. Returns the section as the camera reports it afterwards, with the new values.
+	pub async fn change_ptz_guard(&self, on: Option<bool>, timeout: Option<u32>) -> Result<String> {
+		let old = self.read_setting(MSG_ID_GET_PTZ_GUARD).await?;
+		let (on_path, old_on) = guard_value(&old, "benable")?;
+		let (timeout_path, old_timeout) = guard_value(&old, "timeout")?;
+		let on = on.unwrap_or(old_on == 1);
+		let timeout = timeout.unwrap_or(old_timeout);
+		if on == (old_on == 1) && timeout == old_timeout {
+			return Ok(old);
+		}
+		let xml = guard_xml(self.channel_id, GuardStep::Set, on, timeout);
+		self.write_setting(MSG_ID_SET_PTZ_GUARD, xml).await?;
+		let edits = [
+			(on_path.as_str(), u8::from(on).to_string()),
+			(timeout_path.as_str(), timeout.to_string()),
+		];
+		self.read_back(MSG_ID_GET_PTZ_GUARD, None, &edits).await
+	}
+
+	/// Make the present position the guard point, in place of the old one. The camera doesn't
+	/// tell where its guard point is, so only its answer says that it was saved: without one
+	/// this fails.
+	pub async fn save_ptz_guard(&self) -> Result<()> {
+		self.guard_command(GuardStep::Save).await
+	}
+
+	/// Go to the guard point.
+	pub async fn goto_ptz_guard(&self) -> Result<()> {
+		self.guard_command(GuardStep::Go).await
+	}
+
+	/// The message always carries the switch and the time too: they go back as they are.
+	async fn guard_command(&self, step: GuardStep) -> Result<()> {
+		let now = self.read_setting(MSG_ID_GET_PTZ_GUARD).await?;
+		let on = guard_value(&now, "benable")?.1 == 1;
+		let timeout = guard_value(&now, "timeout")?.1;
+		let xml = guard_xml(self.channel_id, step, on, timeout);
+		self.command(MSG_ID_SET_PTZ_GUARD, Some(xml)).await
+	}
+
+	/// Start or stop a patrol set up in the camera, by its number.
+	pub async fn run_ptz_patrol(&self, id: u32, start: bool) -> Result<()> {
+		let command = if start { "StartPatrol" } else { "StopPatrol" };
+		let channel = self.channel_id;
+		let xml = format!(
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<body>\n\
+			 <PtzControl version=\"1.1\">\n<channelId>{channel}</channelId>\n\
+			 <command>{command}</command>\n<patrolId>{id}</patrolId>\n</PtzControl>\n</body>\n"
+		);
+		self.command(MSG_ID_PTZ_CONTROL, Some(xml)).await
+	}
+
+	/// Calibrate the motors: the camera turns all the way round.
+	pub async fn calibrate_ptz(&self) -> Result<()> {
+		self.command(MSG_ID_PTZ_CALIBRATE, None).await
+	}
+
+	/// Send something that can't be read back. No answer is an error: it may have been done.
+	async fn command(&self, msg_id: u32, xml: Option<String>) -> Result<()> {
+		let connection = self.get_connection();
+		let msg_num = self.new_message_num();
+		let mut sub = connection.subscribe(msg_id, msg_num).await?;
+		sub.send(self.setting_message(msg_id, msg_num, xml)).await?;
+		let reply = tokio::time::timeout(COMMAND_TIMEOUT, sub.recv()).await??;
+		if reply.meta.response_code == 200 {
+			Ok(())
+		} else {
+			Err(Error::CameraServiceUnavailable {
+				id: msg_id,
+				code: reply.meta.response_code,
+			})
 		}
 	}
 }
@@ -839,5 +952,156 @@ mod tests {
 			matches!(err, Error::CameraServiceUnavailable { code: 405, .. }),
 			"{err:?}"
 		);
+	}
+
+	// nvrlink patch: what the camera does by itself.
+
+	fn guard(on: u8, timeout: u32) -> String {
+		format!(
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<body>\n<PtzGuard version=\"1.1\">\n\
+			 <channelId>0</channelId>\n<benable>{on}</benable>\n<bexistPos>1</bexistPos>\n\
+			 <timeout>{timeout}</timeout>\n</PtzGuard>\n</body>\n"
+		)
+	}
+
+	fn reads_guard(mock: MockConnectionBuilder, on: u8, timeout: u32) -> MockConnectionBuilder {
+		mock.expect_msg(MSG_ID_GET_PTZ_GUARD)
+			.reply_with(move |req| reply_200_xml(req, raw(guard(on, timeout))))
+	}
+
+	fn raw(xml: String) -> BcXml {
+		BcXml {
+			raw: Some(xml),
+			..Default::default()
+		}
+	}
+
+	/// Expect `msg_id` with exactly `xml`, and say yes.
+	fn takes(mock: MockConnectionBuilder, msg_id: u32, xml: String) -> MockConnectionBuilder {
+		mock.expect_msg(msg_id).reply_with_xml(move |req, got| {
+			assert_eq!(got.raw.as_deref(), Some(xml.as_str()));
+			reply_200_empty(req)
+		})
+	}
+
+	/// reolink_aio's `xmls.PtzGuard`.
+	fn sent(on: u8, command: &str, timeout: u32, save: u8) -> String {
+		format!(
+			"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<body>\n<PtzGuard version=\"1.1\">\n\
+			 <channelId>0</channelId>\n<benable>{on}</benable>\n<command>{command}</command>\n\
+			 <timeout>{timeout}</timeout>\n<needSetPos>{save}</needSetPos>\n\
+			 <imageName></imageName>\n</PtzGuard>\n</body>\n"
+		)
+	}
+
+	async fn cam(mock: MockConnectionBuilder) -> BcCamera {
+		BcCamera::from_mock_connection(mock.build().await).await
+	}
+
+	#[tokio::test]
+	async fn the_guard_point_is_switched_and_keeps_its_time() {
+		let mock = reads_guard(MockConnection::new(), 0, 90);
+		let mock = takes(mock, MSG_ID_SET_PTZ_GUARD, sent(1, "setGrd", 90, 0));
+		let cam = cam(reads_guard(mock, 1, 90)).await;
+		let now = cam.change_ptz_guard(Some(true), None).await.unwrap();
+		assert_eq!(now, guard(1, 90));
+	}
+
+	#[tokio::test]
+	async fn the_guard_time_changes_and_the_switch_stays() {
+		let mock = reads_guard(MockConnection::new(), 1, 90);
+		let mock = takes(mock, MSG_ID_SET_PTZ_GUARD, sent(1, "setGrd", 30, 0));
+		let cam = cam(reads_guard(mock, 1, 30)).await;
+		cam.change_ptz_guard(None, Some(30)).await.unwrap();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_guard_change_the_camera_ignores_is_an_error() {
+		let mock = reads_guard(MockConnection::new(), 0, 90);
+		let mut mock = takes(mock, MSG_ID_SET_PTZ_GUARD, sent(1, "setGrd", 90, 0));
+		for _ in crate::bc_protocol::settings::READ_BACK {
+			mock = reads_guard(mock, 0, 90);
+		}
+		let e = cam(mock).await.change_ptz_guard(Some(true), None).await;
+		assert!(matches!(e, Err(Error::SettingNotApplied { .. })), "{e:?}");
+	}
+
+	#[tokio::test]
+	async fn saving_and_going_to_the_guard_point_leave_its_settings() {
+		let mock = reads_guard(MockConnection::new(), 0, 45);
+		let mock = takes(mock, MSG_ID_SET_PTZ_GUARD, sent(0, "setGrd", 45, 1));
+		cam(mock).await.save_ptz_guard().await.unwrap();
+
+		let mock = reads_guard(MockConnection::new(), 1, 45);
+		let mock = takes(mock, MSG_ID_SET_PTZ_GUARD, sent(1, "toGrd", 45, 0));
+		cam(mock).await.goto_ptz_guard().await.unwrap();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_guard_point_that_may_not_be_saved_is_not_reported_as_saved() {
+		let mock = reads_guard(MockConnection::new(), 1, 45)
+			.expect_msg(MSG_ID_SET_PTZ_GUARD)
+			.reply_none();
+		assert!(cam(mock).await.save_ptz_guard().await.is_err());
+	}
+
+	#[tokio::test]
+	async fn a_patrol_starts_and_stops_by_its_number() {
+		let sent = |command: &str| {
+			format!(
+				"<?xml version=\"1.0\" encoding=\"UTF-8\" ?>\n<body>\n\
+				 <PtzControl version=\"1.1\">\n<channelId>0</channelId>\n\
+				 <command>{command}</command>\n<patrolId>3</patrolId>\n</PtzControl>\n</body>\n"
+			)
+		};
+		let mock = takes(MockConnection::new(), MSG_ID_PTZ_CONTROL, sent("StartPatrol"));
+		let mock = takes(mock, MSG_ID_PTZ_CONTROL, sent("StopPatrol"));
+		let cam = cam(mock).await;
+		cam.run_ptz_patrol(3, true).await.unwrap();
+		cam.run_ptz_patrol(3, false).await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn calibrating_sends_no_body_and_a_refusal_is_reported() {
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_PTZ_CALIBRATE)
+			.reply_with(|req| {
+				let BcBody::ModernMsg(m) = &req.body else {
+					panic!("a modern message")
+				};
+				assert_eq!(m.extension.as_ref().and_then(|e| e.channel_id), Some(0));
+				assert!(m.payload.is_none());
+				reply_200_empty(req)
+			})
+			.expect_msg(MSG_ID_PTZ_CALIBRATE)
+			.reply_with(|req| reply_err_code(req, 400));
+		let cam = cam(mock).await;
+		cam.calibrate_ptz().await.unwrap();
+		assert!(matches!(
+			cam.calibrate_ptz().await,
+			Err(Error::CameraServiceUnavailable { code: 400, .. })
+		));
+	}
+
+	#[tokio::test]
+	async fn auto_tracking_changes_only_its_switch() {
+		// As in neolink's dissector/messages.md.
+		let cfg = |on: u8| {
+			format!(
+				"<body>\n<AiCfg version=\"1.1\">\n<channelId>0</channelId>\n\
+				 <smartTrack>{on}</smartTrack>\n<smartTrackMode>2</smartTrackMode>\n\
+				 <detectType>people,vehicle,dog_cat</detectType>\n</AiCfg>\n</body>\n"
+			)
+		};
+		let reads = |mock: MockConnectionBuilder, on: u8| {
+			mock.expect_msg(MSG_ID_GET_AI_CFG)
+				.reply_with(move |req| reply_200_xml(req, raw(cfg(on))))
+		};
+		let mock = takes(reads(MockConnection::new(), 0), MSG_ID_SET_AI_CFG, cfg(1));
+		let cam = cam(reads(mock, 1)).await;
+		let edit = [("AiCfg/smartTrack", "1".to_owned())];
+		cam.change_setting(MSG_ID_GET_AI_CFG, MSG_ID_SET_AI_CFG, &edit)
+			.await
+			.unwrap();
 	}
 }

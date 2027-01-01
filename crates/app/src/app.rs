@@ -463,6 +463,8 @@ pub struct App {
     /// Pan/tilt of the live camera shown alone (if it has it).
     ptz: Option<crate::ptz::Ptz>,
     ptz_speed: f32,
+    /// The Presets menu was open in the last frame.
+    ptz_menu_open: bool,
     /// Optical zoom and focus of the selected camera.
     lens: Option<crate::lens::Lens>,
     siren: Option<crate::siren::Siren>,
@@ -855,6 +857,7 @@ impl App {
             lens: None,
             siren: None,
             ptz_speed: crate::ptz::DEFAULT_SPEED,
+            ptz_menu_open: false,
             detected: HashMap::new(),
             talk: None,
             fake_talk: None,
@@ -2793,6 +2796,12 @@ impl App {
         // Hide: the camera isn't even asked.
         let want = self
             .control_target()
+            .map(|(k, o)| (k, crate::guard::Source::Camera(o)))
+            .or_else(|| {
+                let k = self.arrangement.selected().filter(|_| !self.playback_on)?;
+                let clip = self.channel(k).is_some_and(Channel::is_file);
+                Some((k.to_owned(), clip.then(crate::guard::fake).flatten()?))
+            })
             .filter(|(k, _)| self.settings.controls.ptz_for(k) != ControlMode::Hide);
         // The recorder flag is in the match too: right after sign-in the channel count may
         // not be known yet, and the camera is asked again once it is.
@@ -2821,6 +2830,12 @@ impl App {
             && let Some(d) = p.detected()
         {
             self.detected.entry(p.key.clone()).or_default().ptz = Some(d);
+        }
+        // Like the siren's, its questions are withdrawn outside the single view.
+        if (self.settings_open || !self.arrangement.is_focused())
+            && let Some(p) = &mut self.ptz
+        {
+            p.answer(false);
         }
     }
 
@@ -2927,8 +2942,10 @@ impl App {
         }
     }
 
-    fn siren_asked(&self) -> bool {
+    /// A question of the siren's or the pan/tilt menu's is open.
+    fn camera_asked(&self) -> bool {
         self.siren.as_ref().is_some_and(|s| s.asking())
+            || self.ptz.as_ref().is_some_and(|p| p.asking().is_some())
     }
 
     /// Toolbar button for the siren, where the camera has one.
@@ -3039,7 +3056,7 @@ impl App {
         !ctx.egui_wants_keyboard_input()
             && !self.settings_open
             && self.confirm.is_none()
-            && !self.siren_asked()
+            && !self.camera_asked()
             && !(self.login.is_some() && self.login_window)
             && !egui::Popup::is_any_open(ctx)
     }
@@ -3052,51 +3069,89 @@ impl App {
             })
     }
 
-    /// Toolbar controls for PTZ: speed and presets.
+    /// Toolbar controls for PTZ: speed, presets, and what the camera does by itself. A login
+    /// that may only look gets the menu without anything to press.
     fn ptz_toolbar(&mut self, ui: &mut egui::Ui) {
-        if !self.ptz_ready() {
+        let ready = self.ptz_ready();
+        let Some(p) = &mut self.ptz else { return };
+        if !ready && !p.auto.to_look_at() {
             return;
         }
         ui.separator();
         ui.label("Pan/tilt");
-        ui.add_sized(
-            vec2(70.0, 18.0),
-            egui::Slider::new(&mut self.ptz_speed, 1.0..=64.0).show_value(false),
-        )
-        .on_hover_text("Speed (hold an arrow on the picture, or an arrow key, to move)");
-        let Some(p) = &mut self.ptz else { return };
+        if ready {
+            ui.add_sized(
+                vec2(70.0, 18.0),
+                egui::Slider::new(&mut self.ptz_speed, 1.0..=64.0).show_value(false),
+            )
+            .on_hover_text("Speed (hold an arrow on the picture, or an arrow key, to move)");
+        }
         let presets = p.presets();
+        let mut open = false;
         menu_that_stays(ui, "Presets ▾", |ui| {
+            open = true;
+            let may = !p.auto.view_only();
+            if !may {
+                ui.weak("The user you are signed in as may only look");
+                ui.separator();
+            }
             if presets.is_empty() {
                 ui.weak("No presets yet");
             }
             for (id, name) in &presets {
-                if ui.button(name).clicked() {
+                if ui.add_enabled(may, egui::Button::new(name)).clicked() {
                     p.goto(*id);
                     ui.close();
                 }
             }
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.preset_name)
-                        .hint_text("Name")
-                        .desired_width(110.0),
-                );
-                let name = self.preset_name.trim().to_owned();
-                if ui
-                    .add_enabled(!name.is_empty(), egui::Button::new("Save here"))
-                    .on_hover_text("Save where the camera points now as a preset")
-                    .clicked()
-                {
-                    p.save(name);
-                    self.preset_name.clear();
-                    ui.close();
-                }
+            ui.add_enabled_ui(may, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.preset_name)
+                            .hint_text("Name")
+                            .desired_width(110.0),
+                    );
+                    let name = self.preset_name.trim().to_owned();
+                    if ui
+                        .add_enabled(!name.is_empty(), egui::Button::new("Save here"))
+                        .on_hover_text("Save where the camera points now as a preset")
+                        .clicked()
+                    {
+                        p.save(name);
+                        self.preset_name.clear();
+                        ui.close();
+                    }
+                });
             });
+            crate::guard_ui::menu(ui, p, may);
         });
-        if let Some(e) = p.error() {
+        if open {
+            let just_opened = !std::mem::replace(&mut self.ptz_menu_open, true);
+            p.auto.keep_looking(just_opened);
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else {
+            self.ptz_menu_open = false;
+            p.wait = None;
+        }
+        if let Some(e) = p.error().or_else(|| p.auto.error()) {
             ui.colored_label(ERROR_TEXT, "PTZ failed").on_hover_text(e);
+        }
+        crate::guard_ui::progress(ui, &p.auto);
+    }
+
+    /// The question before the guard point is saved or the camera calibrates, naming it.
+    fn show_ptz_question(&mut self, ctx: &egui::Context) {
+        let Some((question, key)) = self.ptz.as_ref().and_then(|p| Some((p.asking()?, &p.key)))
+        else {
+            return;
+        };
+        let name = self.channel(key).map_or("this camera", |c| &c.name);
+        let (title, detail, verb) = crate::guard_ui::question(question, name);
+        if let Some(yes) = ask(ctx, &title, detail, verb)
+            && let Some(p) = &mut self.ptz
+        {
+            p.answer(yes);
         }
     }
 
@@ -5151,7 +5206,7 @@ impl eframe::App for App {
         if !ctx.egui_wants_keyboard_input()
             && !self.settings_open
             && self.confirm.is_none()
-            && !self.siren_asked()
+            && !self.camera_asked()
             && !egui::Popup::is_any_open(&ctx)
         {
             // The arrows turn a pan/tilt camera shown alone instead. In the grid they
@@ -5214,6 +5269,7 @@ impl eframe::App for App {
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         self.show_confirm(&ctx);
         self.show_siren_question(&ctx);
+        self.show_ptz_question(&ctx);
         if self.settings_open {
             self.settings_page(ui);
             if self.screenshot.is_some() {

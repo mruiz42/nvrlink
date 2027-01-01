@@ -138,7 +138,7 @@ fn has_zoom(support: &Support, channel: u8) -> bool {
 }
 
 /// The ability info says this login may look at the camera's controls but not use them.
-fn only_looks(info: &AbilityInfo, channel: u8) -> bool {
+pub(crate) fn only_looks(info: &AbilityInfo, channel: u8) -> bool {
     let listed = abilities(&[&info.ptz], channel, true);
     listed.contains(&"control_ro") && !listed.contains(&"control_rw")
 }

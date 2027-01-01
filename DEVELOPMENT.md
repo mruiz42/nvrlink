@@ -118,6 +118,8 @@ Settings → Devices shows imaginary disks; **Restart…** there does nothing, o
 
 `NVRLINK_FAKE_LENS=1` gives the selected test clip an imaginary zoom lens.
 `NVRLINK_FAKE_SIREN=1` gives it a siren that makes no sound, and `refuses` one that fails.
+`NVRLINK_FAKE_PTZ=1` makes it a pan/tilt camera with presets, a guard point and patrols;
+`refuses` takes no command, and `NVRLINK_FAKE_VIEWER=1` is a user who may only look.
 
 Other `NVRLINK_FAKE_*` switches, for shots of the device list and the AI labels, are
 described on `crates/app/src/fake.rs`.
