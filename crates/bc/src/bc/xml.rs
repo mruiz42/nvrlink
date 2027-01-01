@@ -344,6 +344,13 @@ pub struct LoginUser {
 	pub user_ver: u32,
 }
 
+/// nvrlink patch: the password (in plain text at logout) doesn't stay in freed memory.
+impl Drop for LoginUser {
+	fn drop(&mut self) {
+		zeroize::Zeroize::zeroize(&mut self.password);
+	}
+}
+
 impl std::fmt::Debug for LoginUser {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("LoginUser")

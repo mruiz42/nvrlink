@@ -85,11 +85,10 @@ impl TuneUi {
         });
         ui.add_space(6.0);
         preset_row(ui, labels, key);
-        if let Some(t) = labels.custom.get(key).copied() {
-            let mut t = t;
-            if custom_sliders(ui, &mut t) {
-                labels.set_custom(key, Some(t));
-            }
+        if let Some(mut t) = labels.tuning_for(key)
+            && custom_sliders(ui, &mut t)
+        {
+            labels.set_custom(key, Some(t));
         }
         ui.add_space(6.0);
         ui.label(RichText::new("Labels that count").size(13.0));

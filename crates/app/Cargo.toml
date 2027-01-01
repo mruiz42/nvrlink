@@ -46,3 +46,5 @@ winres = "=0.1.12"
 [dev-dependencies]
 # The scripted connection (`MockConnection`) for pipeline tests without a device.
 bc = { package = "bairelay-neolink-core", path = "../bc", features = ["test-util"] }
+# The format eframe keeps the settings in.
+ron = "=0.12.3"
