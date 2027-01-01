@@ -1068,25 +1068,29 @@ mod tests {
 
 	#[tokio::test]
 	async fn connect_try_port_prefers_given_port_if_free() {
-		let sock = tokio::time::timeout(T, connect_try_port(53999))
+		// nvrlink patch: not one that a test running beside this can be given, which are
+		// those of `connect()` and of the system (from 32768, or 49152).
+		const FREE: u16 = 23_999;
+		let sock = tokio::time::timeout(T, connect_try_port(FREE))
 			.await
 			.unwrap()
 			.unwrap();
 		let addr = sock.local_addr().unwrap();
-		// Should get 53999 first since no-one holds it.
-		assert_eq!(addr.port(), 53999);
+		assert_eq!(addr.port(), FREE);
 	}
 
 	#[tokio::test]
 	async fn connect_try_port_falls_back_if_port_taken() {
-		// Hold 53998 so connect_try_port must fall back to the shuffle.
-		let hold = UdpSocket::bind("0.0.0.0:53998").await.unwrap();
-		let sock = tokio::time::timeout(T, connect_try_port(53998))
+		// Hold a port so connect_try_port must fall back to the shuffle. nvrlink patch: one
+		// the system picks. A fixed one of the shuffle's was sometimes another test's.
+		let hold = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+		let held = hold.local_addr().unwrap().port();
+		let sock = tokio::time::timeout(T, connect_try_port(held))
 			.await
 			.unwrap()
 			.unwrap();
 		let addr = sock.local_addr().unwrap();
-		assert_ne!(addr.port(), 53998);
+		assert_ne!(addr.port(), held);
 		assert!((53500..54000).contains(&addr.port()));
 		drop(hold);
 	}
