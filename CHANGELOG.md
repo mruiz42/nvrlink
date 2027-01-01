@@ -20,6 +20,10 @@
 - **⚙ Settings → Devices** shows each device's hard disks or SD card: how big, how much is
   free, and a warning for one it can't record on, or when there is none.
 
+### Restarting a device
+- **⚙ Settings → Devices → Restart…** restarts a recorder or camera, after asking. Its cameras
+  connect again by themselves once it is back.
+
 ### Siren
 - **Siren…** in the toolbar, for a camera shown alone that has one. It asks first, then sounds
   once and stops by itself.

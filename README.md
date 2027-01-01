@@ -55,6 +55,7 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
   show** in **⚙ Settings → Devices → Controls**.
 - To add another NVR or camera, click **+ Add device** in the sidebar.
 - **⚙ Settings → Devices** shows the disks or card in each device, and how full they are.
+  **Restart…** there restarts the device, after asking.
 
 </details>
 

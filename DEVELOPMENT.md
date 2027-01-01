@@ -110,6 +110,8 @@ cameras that record only events.
 
 With `NVRLINK_FAKE_DEVICES=1`, Settings → Cameras shows an imaginary camera.
 `NVRLINK_FAKE_VIEWER=1` signs in there as a user who may only look.
+Settings → Devices shows imaginary disks; **Restart…** there does nothing, or fails with
+`NVRLINK_FAKE_RESTART=refuses`.
 
 `NVRLINK_FAKE_LENS=1` gives the selected test clip an imaginary zoom lens.
 `NVRLINK_FAKE_SIREN=1` gives it a siren that makes no sound, and `refuses` one that fails.

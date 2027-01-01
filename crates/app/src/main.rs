@@ -29,6 +29,7 @@ mod pipeline;
 mod playback;
 mod ptz;
 mod render;
+mod restart;
 mod settings;
 mod settings_ui;
 mod siren;
