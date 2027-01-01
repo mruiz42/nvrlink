@@ -464,6 +464,8 @@ pub struct App {
     /// Settings → Cameras: the camera and tab picked, and that camera's settings.
     camera_view: crate::camera_settings_ui::View,
     camera_settings: Option<CameraSettings>,
+    /// The devices' disks, while Settings → Devices is open.
+    storage: crate::storage::Storage,
     stream_override: Option<StreamKind>,
     hw: HwMode,
     repaint: Repaint,
@@ -823,6 +825,7 @@ impl App {
             settings_section: init.open_settings.unwrap_or_default(),
             camera_view: Default::default(),
             camera_settings: None,
+            storage: Default::default(),
             stream_override: init.stream_override,
             hw: init.hw,
             repaint: init.repaint,
@@ -1389,8 +1392,44 @@ impl App {
         }
     }
 
+    /// Ask the connected devices for their disks when Settings → Devices is first shown.
+    fn sync_storage(&mut self, listed: &[SidebarDevice]) {
+        if self.settings_section != settings_ui::Section::Account {
+            self.storage = Default::default();
+            return;
+        }
+        let connected = |p: &str| {
+            let mut all = listed.iter();
+            all.any(|d| d.prefix == p && matches!(d.state, DeviceState::Connected))
+        };
+        let mut storage = std::mem::take(&mut self.storage);
+        storage.retain(connected);
+        for d in listed.iter().filter(|d| connected(&d.prefix)) {
+            storage.read(self.rt.handle(), &self.repaint, &d.prefix, || {
+                if self.fake.is_some() {
+                    return Some(crate::storage::sample(d.info.channel_count > 1));
+                }
+                self.device_opts(&d.prefix)
+                    .map(crate::storage::Source::Device)
+            });
+        }
+        self.storage = storage;
+    }
+
+    /// The connection to a signed-in device, by way of its first camera.
+    fn device_opts(&self, prefix: &str) -> Option<LiveOpts> {
+        self.channels
+            .iter()
+            .filter(|c| c.key.starts_with(prefix))
+            .find_map(|c| match &c.source {
+                Source::Live(o) => Some(o.clone()),
+                _ => None,
+            })
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let listed = self.sidebar_devices();
+        self.sync_storage(&listed);
         let devices: Vec<settings_ui::DeviceRow> = listed
             .iter()
             .map(|d| settings_ui::DeviceRow {
@@ -1412,6 +1451,7 @@ impl App {
                     .known
                     .iter()
                     .any(|k| k.allow_unencrypted && device_prefix(&k.host, k.port) == d.prefix),
+                storage: self.storage.get(&d.prefix),
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
@@ -1509,6 +1549,7 @@ impl App {
         }
         match action {
             Some(settings_ui::Action::Close) => self.settings_open = false,
+            Some(settings_ui::Action::ReadStorage(prefix)) => self.storage.forget(&prefix),
             Some(settings_ui::Action::ClearPins) => self.arrangement.pins.clear(),
             Some(settings_ui::Action::Pin(k, Some(p))) => {
                 self.arrangement.pins.insert(k, p);
@@ -4954,6 +4995,7 @@ impl eframe::App for App {
         }
         // (A change already asked for is still made.)
         self.camera_settings = None;
+        self.storage = Default::default();
         if self.playback_on {
             let cams = self.cameras();
             let rows = self.visible_rows();

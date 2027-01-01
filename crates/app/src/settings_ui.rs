@@ -136,6 +136,8 @@ pub struct DeviceRow {
     pub encryption: Option<bc::bc_protocol::Encryption>,
     /// The user allowed it to connect without encryption (remembered exception).
     pub unencrypted_allowed: bool,
+    /// Its disks or card (connected devices only).
+    pub storage: Option<crate::storage::Reading>,
 }
 
 /// How a device's encryption is listed, with the tooltip that explains it; `None` when not
@@ -195,6 +197,8 @@ pub enum Action {
     Remove(String),
     /// Open the Add device window.
     AddDevice,
+    /// Read a device's disks again (key prefix).
+    ReadStorage(String),
     /// Drop the device's encryption exception (key prefix).
     ForgetUnencrypted(String),
     /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
@@ -367,6 +371,11 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
                     }
                 });
             });
+            if let Some(reading) = &d.storage
+                && storage(ui, &d.prefix, reading)
+            {
+                *action = Some(Action::ReadStorage(d.prefix.clone()));
+            }
             if d.unencrypted_allowed {
                 ui.indent(("exception", &d.prefix), |ui| {
                     ui.horizontal(|ui| {
@@ -407,6 +416,55 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
     if !cx.cameras.is_empty() {
         control_overrides(ui, controls, cx);
     }
+}
+
+/// A device's disks, under its row. True when they are to be read again.
+fn storage(ui: &mut egui::Ui, prefix: &str, reading: &crate::storage::Reading) -> bool {
+    use crate::storage::Reading;
+    let again = |ui: &mut egui::Ui| {
+        ui.small_button("⟳")
+            .on_hover_text("Read the storage again")
+            .clicked()
+    };
+    ui.indent(("storage", prefix), |ui| match reading {
+        Reading::Waiting => {
+            ui.weak("Storage: reading…");
+            false
+        }
+        Reading::Failed(why) => {
+            ui.horizontal(|ui| {
+                ui.weak("Storage: the device doesn't say")
+                    .on_hover_text(why);
+                again(ui)
+            })
+            .inner
+        }
+        Reading::Is(disks) if disks.is_empty() => {
+            ui.horizontal(|ui| {
+                ui.colored_label(WARNING_TEXT, "⚠ It lists no disk or card to record on");
+                again(ui)
+            })
+            .inner
+        }
+        Reading::Is(disks) => {
+            let mut clicked = false;
+            for (i, (d, name)) in disks.iter().zip(crate::storage::names(disks)).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.weak(format!("{name}: {}", d.space())).on_hover_text(
+                        "A full one is normal when the device records over its oldest footage.",
+                    );
+                    if let Some(p) = d.problem() {
+                        ui.colored_label(WARNING_TEXT, format!("⚠ {p}"));
+                    }
+                    if i == 0 {
+                        clicked = again(ui);
+                    }
+                });
+            }
+            clicked
+        }
+    })
+    .inner
 }
 
 /// Settings → Devices → Controls: per camera, whether the PTZ pad and the mic button show.

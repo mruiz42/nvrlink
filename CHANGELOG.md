@@ -16,6 +16,10 @@
 - Settings the camera lists as view only for the user you are signed in as are shown greyed
   out.
 
+### Storage
+- **⚙ Settings → Devices** shows each device's hard disks or SD card: how big, how much is
+  free, and a warning for one it can't record on, or when there is none.
+
 ### Siren
 - **Siren…** in the toolbar, for a camera shown alone that has one. It asks first, then sounds
   once and stops by itself.

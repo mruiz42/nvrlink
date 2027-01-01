@@ -61,11 +61,27 @@ impl BcCamera {
 	/// The same for a section that the request has to name in `ask`, like the object
 	/// detection of one type.
 	pub async fn read_setting_for(&self, get_id: u32, ask: Option<&str>) -> Result<String> {
-		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
-		let mut sub = connection.subscribe(get_id, msg_num).await?;
-		sub.send(self.setting_message(get_id, msg_num, ask.map(str::to_owned)))
-			.await?;
+		let ask = self.setting_message(get_id, msg_num, ask.map(str::to_owned));
+		self.read_reply(ask).await
+	}
+
+	/// The same for a section about the device as a whole, like its disks: the request names
+	/// no channel. Firmware that wants one anyway is asked again with it.
+	pub async fn read_device_setting(&self, get_id: u32) -> Result<String> {
+		let mut ask = self.setting_message(get_id, self.new_message_num(), None);
+		ask.body = BcBody::ModernMsg(ModernMsg::default());
+		match self.read_reply(ask).await {
+			Err(Error::CameraServiceUnavailable { .. }) => self.read_setting(get_id).await,
+			reply => reply,
+		}
+	}
+
+	async fn read_reply(&self, ask: Bc) -> Result<String> {
+		let get_id = ask.meta.msg_id;
+		let connection = self.get_connection();
+		let mut sub = connection.subscribe(get_id, ask.meta.msg_num).await?;
+		sub.send(ask).await?;
 		let reply = tokio::time::timeout(REPLY_TIMEOUT, sub.recv()).await??;
 		if reply.meta.response_code != 200 {
 			return Err(Error::CameraServiceUnavailable {
@@ -235,6 +251,31 @@ mod tests {
 		let cam = BcCamera::from_mock_connection(mock.build().await).await;
 		let got = cam.read_setting_for(MSG_ID_GET_AI_ALARM, Some(ask)).await;
 		assert_eq!(got.unwrap(), people);
+	}
+
+	#[tokio::test]
+	async fn a_device_section_is_asked_for_without_a_channel_first() {
+		fn channel(req: &Bc) -> Option<u8> {
+			match &req.body {
+				BcBody::ModernMsg(m) => m.extension.as_ref().and_then(|e| e.channel_id),
+				_ => panic!("a modern message"),
+			}
+		}
+		let disks = "<body>\n<HddInfoList version=\"1.1\" />\n</body>";
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_GET_DISKS)
+			.reply_with(|req| {
+				assert_eq!(channel(req), None);
+				reply_err_code(req, 400)
+			})
+			.expect_msg(MSG_ID_GET_DISKS)
+			.reply_with(move |req| {
+				assert_eq!(channel(req), Some(0));
+				reply_200_xml(req, raw(disks.into()))
+			});
+		let cam = BcCamera::from_mock_connection(mock.build().await).await;
+		let got = cam.read_device_setting(MSG_ID_GET_DISKS).await;
+		assert_eq!(got.unwrap(), disks);
 	}
 
 	#[tokio::test]
