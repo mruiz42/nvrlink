@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.2 (unreleased)
+
+### Playback: the right time and the right clip
+- **The time shown is the recording's own.** Some cameras stamp their footage in local
+  time where others use UTC, and the difference was added twice: a clip from 15:08 played
+  with the marker at 7:08. Each recording's first picture is now checked against the
+  recording's own start and end. Saved clips are cut by the corrected time too.
+- **A click plays the clip you meant.** Between recordings, playback always took the next
+  one, however close the click was to the one before. Now the nearest clip on the row you
+  clicked plays, from its start, and the marker goes there at once. Hovering outlines the
+  clip that would play and shows its time.
+- **Any moment inside an event can be picked.** A click on an event's mark always played it
+  from its start. On a mark wide enough to aim within, it now plays the time you clicked;
+  narrow marks and the left edge still play the event from its start.
+- **Zooming the timeline goes where you point.** Scrolling over it used to slide away from
+  the pointer. Pinching works too, and scrolling sideways (or Shift and the wheel) moves
+  along. The zoom buttons no longer jump to the playhead when you are looking elsewhere.
+- The marker follows the camera you clicked, and a camera that has to skip ahead no longer
+  takes the other tiles' clock with it.
+
 ## 0.6.1 (2026-12-25)
 
 ### What's new
