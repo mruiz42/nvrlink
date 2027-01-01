@@ -5069,6 +5069,40 @@ impl App {
                 pb.report_position(pos.map(|p| p.0), pos.is_some_and(|p| p.1));
                 pb.settle(video);
             }
+            self.run_reel();
+        }
+    }
+
+    /// A Moment goes on to its next event when one has ended.
+    fn run_reel(&mut self) {
+        let rows = self.visible_rows();
+        let alone = self.arrangement.focus.as_deref();
+        let alone = alone.filter(|_| self.arrangement.is_focused());
+        if let Some(pb) = &mut self.playback
+            && pb.run_reel(&rows, alone)
+        {
+            self.show_picked();
+            (self.repaint)();
+        }
+    }
+
+    /// An event was picked (list, timeline, ↑/↓), or a Moment went on to its next one: its
+    /// camera is the selected one, for sound and "Save clip". The grid stays; a camera
+    /// shown alone makes way for it.
+    fn show_picked(&mut self) {
+        let Some(pb) = self.playback.as_mut().filter(|_| self.playback_on) else {
+            return;
+        };
+        if let Some(k) = pb.select_request.take() {
+            if self.arrangement.is_focused() {
+                self.arrangement.focus_on(&k);
+            } else {
+                self.arrangement.select(&k);
+            }
+        }
+        // It was double-clicked: show its camera alone.
+        if let Some(k) = pb.focus_request.take() {
+            self.arrangement.focus_on(&k);
         }
     }
 
@@ -5228,8 +5262,13 @@ impl eframe::App for App {
                     i.key_pressed(egui::Key::ArrowDown),
                 )
             });
-            if self.arrangement.is_focused() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.arrangement.unfocus();
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.arrangement.is_focused() {
+                    self.arrangement.unfocus();
+                }
+                if let Some(pb) = &mut self.playback {
+                    pb.leave_reel();
+                }
             }
             // I / O mark a clip in playback.
             if self.playback_on {
@@ -5293,6 +5332,7 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                     pb.controls(ui, &rows);
                     ui.add_space(2.0);
+                    pb.reel_bar(ui);
                     pb.timeline(ui, &rows);
                     ui.add_space(4.0);
                 });
@@ -5340,25 +5380,7 @@ impl eframe::App for App {
         if let Some((key, a, b)) = self.playback.as_mut().and_then(|pb| pb.clip_request.take()) {
             self.save_clip(key.as_deref(), crate::clips::Span::Range(a, b));
         }
-        // An event was picked (list, timeline, ↑/↓): its camera is the selected one, for
-        // sound and "Save clip". The grid stays.
-        if let Some(k) = self
-            .playback
-            .as_mut()
-            .and_then(|pb| pb.select_request.take())
-            && self.playback_on
-        {
-            self.arrangement.select(&k);
-        }
-        // It was double-clicked: show its camera alone.
-        if let Some(k) = self
-            .playback
-            .as_mut()
-            .and_then(|pb| pb.focus_request.take())
-            && self.playback_on
-        {
-            self.arrangement.focus_on(&k);
-        }
+        self.show_picked();
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))
             .show(ui, |ui| self.grid(ui, &mut actions));

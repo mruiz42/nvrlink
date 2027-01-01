@@ -106,7 +106,8 @@ Playback has no recordings when every channel is a file, so the timeline would b
 `NVRLINK_FAKE_PLAYBACK=1` (only with `--file`, and only when `--host` is absent) fills
 the calendar, the timeline and the event list with a scripted day. It opens no connection.
 The script sets it for the playback shot. `NVRLINK_FAKE_PLAYBACK=events` is a day of
-cameras that record only events.
+cameras that record only events. Both have a burst of events 8 minutes before the playhead,
+to play as a Moment (not in the first minutes of a day).
 
 With `NVRLINK_FAKE_DEVICES=1`, Settings → Cameras shows an imaginary camera.
 `NVRLINK_FAKE_VIEWER=1` signs in there as a user who may only look.
