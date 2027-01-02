@@ -120,6 +120,11 @@ nvrlink connects straight to your devices, encrypted. No cloud, no account.
 
 ## Camera settings
 
+> **Experimental.** Changing a camera or device from nvrlink is new and has been tried on few
+> models so far. That includes its lens, guard point, patrols, siren, clock, users and
+> restarting it. If something doesn't work on yours, please
+> [open an issue](https://github.com/mruiz42/nvrlink/issues).
+
 - **⚙ Settings → Cameras** (or right-click a camera and choose **Camera settings…**) changes
   the camera itself: detection sensitivity, lights, picture, recording, and the resolution,
   frame rate, bitrate and codec of its streams (which changes its recordings too).

@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2027-01-02)
+
+**Experimental:** everything here that changes a camera or device is new and has been tried on
+few models so far. That is the camera settings, optical zoom and focus, guard point, patrols,
+auto-tracking and calibrating, the siren, setting the clock, restarting, and users. If
+something doesn't work on yours, please open an issue with its model and firmware.
 
 ### Playback: the right time and the right clip
 - **The time shown is the recording's own.** Some cameras stamp their footage in local

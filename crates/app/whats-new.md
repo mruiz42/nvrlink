@@ -3,7 +3,7 @@
 Shown in the app under ⚙ Settings → What's new. Short and in plain words: one line each.
 The details go in CHANGELOG.md.
 
-## 0.7.0 (unreleased)
+## 0.7.0 (2027-01-02)
 
 ### Playback
 - The time shown now matches the clock in the picture, and a click plays the clip you meant.
@@ -11,17 +11,19 @@ The details go in CHANGELOG.md.
 - **Moments:** events close together play one after another, as one.
 - **Keep event clips** on this computer so they play at once (Settings → Video).
 
-### Cameras
+### Cameras (experimental)
 - **Settings → Cameras:** detection, lights, picture, video quality, recording, sound and battery.
 - **Lens:** optical zoom and focus.
 - **Presets:** also patrols, auto-tracking and a guard point to return to.
 - **Siren:** sound a camera's siren from the toolbar.
 
-### Recorders and devices
+### Recorders and devices (experimental)
 - **Settings → Devices:** see disk space, set the clock, manage users and restart.
-- A device that loses power or its network is noticed and reconnected sooner.
+
+Experimental: new, and tried on few models so far. Please report what doesn't work on yours.
 
 ### Fixes
+- A device that loses power or its network is noticed and reconnected sooner.
 - Fewer "too many open files" errors on Mac.
 - Logs no longer include the contents of unreadable messages, which could hold passwords.
 - Many smaller fixes to live view, playback and alerts.
