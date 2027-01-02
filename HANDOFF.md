@@ -1,9 +1,11 @@
-# nvrlink handoff, updated 2027-01-01
+# nvrlink handoff, updated 2027-01-02
 
 Working notes for whoever picks this up next. This file lives only on the `handoff` branch; don't merge it.
 Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events rework + camera settings.
 
 ## Where things stand
+
+**Changed on 2027-01-02: one release, 0.7.0, instead of 0.6.2, 0.7.0 and 0.8.0.** It is #71, draft, `staging` → `main`. `staging` holds everything from #47 to #70, plus the version, one combined changelog section and a short What's new page (`crates/app/whats-new.md`; details stay in `CHANGELOG.md`). Fixes for 0.7.0 go on `staging`. Where the notes below speak of 0.6.2 or 0.8.0, or of merging the PRs one by one, this replaces them. `testing` isn't moved: #54 is based on it.
 
 `main` is untouched since 0.6.1. All code is committed and pushed, except the AUR change at the end of this file.
 
@@ -59,11 +61,10 @@ Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events re
 
 ## Next
 
-1. **The owner tries the Mac build.** Play a clip from the camera that showed 7:00 for a 15:08 clip: the marker must match the clock in the picture, and the log in `~/Library/Logs/nvrlink` should have a line "frame times are ... corrected". Don't publish 0.6.2 before this is confirmed.
-2. **Once the owner confirms and agrees to merge:** squash into `main` in the order #52, #47, #50 (retarget to `main`), #48, #49, #51, resolving CHANGELOG conflicts. Then close #53, move #54 to #66 onto `main` for 0.7.0 and #67 to #70 for 0.8.0, tick off #31, #32, #35, #37; #33, #34 and #36 are worked through in #58, #59 and #57, and the rest of #31, #32 and #37 in #66. #18 stays open: the app doesn't use that message.
-3. **Try #55 and #56 on a camera:** `nvrlink-probe settings` (read-only, private values masked), then a round trip on the camera the owner names, e.g. `nvrlink-probe settings --host <IP> --channels N --roundtrip 208/209:LedState/lightState=open` (it restores the value), then the same in the app.
-4. **Build the rest of 0.7.0**, see below: zones, the name and time overlay, the schedule's hours. All three need the dump from step 3 to settle their format.
-5. Release 0.6.2, then 0.7.0. Rewrite #38 to match the roadmap below.
+1. **The owner confirms #44:** a clip from the camera that showed 7:00 for a 15:08 clip plays with the marker matching the clock in the picture. On 2027-01-02 they said the app "seems to work everywhere", but not this clip by name.
+2. **Try what changes a device** on a camera the owner names: `nvrlink-probe settings` (read-only, private values masked), then a round trip, e.g. `nvrlink-probe settings --host <IP> --channels N --roundtrip 208/209:LedState/lightState=open` (it restores the value), then the same in the app.
+3. **Once the owner agrees to merge:** put the date in `CHANGELOG.md` and `whats-new.md` (a test keeps them the same), merge #71, close #47 to #70, tick off the issues. Then, with their yes, tag `v0.7.0`: CI makes a draft release, which the owner publishes.
+4. **After 0.7.0:** zones, the name and time overlay, the schedule's hours. All three need the dump from step 2. Rewrite #38 to match the roadmap below.
 
 ## Decisions
 
