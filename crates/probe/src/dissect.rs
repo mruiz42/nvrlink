@@ -248,7 +248,9 @@ pub fn run(a: Args) -> Result<()> {
     let text = String::from_utf8(out.stdout)?;
 
     let mut sessions: BTreeMap<u32, Session> = BTreeMap::new();
-    let mut broken: BTreeMap<u32, String> = BTreeMap::new();
+    // Messages that made no sense, per connection: they are stepped over, up to a point.
+    let mut broken: BTreeMap<u32, u32> = BTreeMap::new();
+    const MAX_BROKEN: u32 = 20;
     let mut bins: BTreeMap<(u32, &'static str, u32, u16), BinStats> = BTreeMap::new();
     let mut report = String::new();
     let mut n_msgs = 0u64;
@@ -265,7 +267,7 @@ pub fn run(a: Args) -> Result<()> {
         };
         let t: f64 = t.parse().unwrap_or(0.0);
         let stream: u32 = stream.parse().unwrap_or(0);
-        if broken.contains_key(&stream) {
+        if broken.get(&stream).is_some_and(|n| *n >= MAX_BROKEN) {
             continue;
         }
         let bytes: Vec<u8> = (0..payload.len() / 2)
@@ -419,9 +421,16 @@ pub fn run(a: Args) -> Result<()> {
         if let Err(e) = res {
             let es = e.to_string();
             let short: String = es.chars().take(300).collect();
+            let n = broken.entry(stream).or_default();
+            *n += 1;
+            let what = if *n < MAX_BROKEN {
+                "skipping the message"
+            } else {
+                "skipping rest"
+            };
             let _ = writeln!(
                 report,
-                "[{t:9.3}] tcp{stream} DECODE ERROR, skipping rest: {short}…"
+                "[{t:9.3}] tcp{stream} DECODE ERROR, {what}: {short}…"
             );
             for tr in std::mem::take(&mut *TRACE.lock().unwrap()) {
                 let s = tr
@@ -432,7 +441,6 @@ pub fn run(a: Args) -> Result<()> {
                     let _ = writeln!(report, "            (failed msg) {l}");
                 }
             }
-            broken.insert(stream, e.to_string());
         }
     }
 

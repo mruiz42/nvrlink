@@ -10,7 +10,9 @@
 //!   `REPLAY_START`, whose reply streams BcMedia exactly like live video. Data packets
 //!   carry the sequence tag where other messages have the response code and class.
 //! - stop: `REPLAY_STOP` (file name)
-//! - download: `REPLAY_DOWNLOAD` with a time range → size, then BcMedia
+//! - download: `REPLAY_DOWNLOAD` with a time range → size, then BcMedia;
+//!   `REPLAY_DOWNLOAD_STOP` ends one early (from reolink_aio, which also says that an NVR
+//!   does only one download at a time, whatever the channel)
 //!
 //! `channelId` counts from 0 like everywhere else. `ReplaySeek` carries 0 even when another
 //! channel is played (the official app does the same), so it is not the camera channel.
@@ -509,6 +511,18 @@ impl BcCamera {
 		Ok((size, data))
 	}
 
+	/// Tell the device to stop a download of this channel that isn't finished, and wait a
+	/// moment for its answer (nvrlink patch). Without it the device goes on sending.
+	pub async fn stop_download(&self) {
+		let meta = self.replay_meta(MSG_ID_REPLAY_DOWNLOAD_STOP, self.new_message_num());
+		let channel = Extension {
+			channel_id: Some(self.channel_id),
+			..Default::default()
+		};
+		let stop = Bc::new_from_ext(meta, channel);
+		let _ = self.get_connection().send_stop(stop).await;
+	}
+
 	async fn stream_command(
 		&self,
 		msg_id: u32,
@@ -558,6 +572,11 @@ impl BcCamera {
 					v
 				}
 				Err(e) => {
+					// The recording was opened for this: without a stop it stays open on
+					// the device, which has room for only a few (nvrlink patch).
+					if let Some(stop) = stop {
+						let _ = connection.send_stop(stop).await;
+					}
 					let _ = ready_tx.send(Err(e));
 					return Ok(());
 				}
@@ -594,14 +613,7 @@ impl BcCamera {
 			}
 			drop(sub);
 			if let Some(stop) = stop {
-				let id = stop.meta.msg_id;
-				let num = stop.meta.msg_num;
-				let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-					let mut s = connection.subscribe(id, num).await?;
-					s.send(stop).await?;
-					s.recv().await.map(|_| ())
-				})
-				.await;
+				let _ = connection.send_stop(stop).await;
 			}
 			Ok(())
 		});
@@ -613,16 +625,16 @@ impl BcCamera {
 	}
 }
 
-/// Parse BcMedia out of a stream of payload chunks. Unlike the live-view codec, which
-/// discards its whole buffer on a parse error, this skips to the next packet magic: downloads
-/// carry a non-media block after the stream info, and the media continues right after it.
+/// Parse BcMedia out of a stream of payload chunks. Like the live-view codec, this skips to
+/// the next packet magic on a parse error: downloads carry a non-media block after the stream
+/// info, and the media continues right after it.
 fn media_stream<'a, S>(
 	chunks: S,
 ) -> impl futures::Stream<Item = Result<crate::bcmedia::model::BcMedia>> + 'a
 where
 	S: futures::Stream<Item = std::io::Result<Vec<u8>>> + Unpin + Send + 'a,
 {
-	use crate::bcmedia::model::BcMedia;
+	use crate::bcmedia::{codex::find_media_start, model::BcMedia};
 	let state = (chunks, bytes::BytesMut::new(), 0usize);
 	futures::stream::unfold(state, |(mut chunks, mut buf, mut skipped)| async move {
 		loop {
@@ -658,14 +670,6 @@ where
 	})
 }
 
-/// Offset of the first BcMedia packet magic in `buf`.
-fn find_media_start(buf: &[u8]) -> Option<usize> {
-	buf.windows(4).position(|w| {
-		matches!(w, b"1001" | b"1002" | b"05wb" | b"01wb")
-			|| (w[0].is_ascii_digit() && matches!(w[1], b'0' | b'1') && &w[2..] == b"dc")
-	})
-}
-
 fn reply_xml(reply: &Bc) -> Option<&BcXml> {
 	match &reply.body {
 		BcBody::ModernMsg(ModernMsg {
@@ -686,6 +690,7 @@ fn reply_files(reply: &Bc) -> Vec<FileInfo> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::bcmedia::codex::find_media_start;
 
 	fn t(y: i32, mo: u8, d: u8, h: u8, mi: u8, s: u8) -> XmlTime {
 		XmlTime {
@@ -696,6 +701,74 @@ mod tests {
 			minute: mi,
 			second: s,
 		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_start_closes_the_recording_again() {
+		use crate::bc_protocol::connection::mock::{reply_200_empty, reply_err_code, MockConnection};
+		use std::sync::{
+			atomic::{AtomicBool, Ordering},
+			Arc,
+		};
+		let stopped = Arc::new(AtomicBool::new(false));
+		let seen = stopped.clone();
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_REPLAY_SEEK)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_REPLAY_OPEN)
+			.reply_with(reply_200_empty)
+			.expect_msg(MSG_ID_REPLAY_START)
+			.reply_with(|req| reply_err_code(req, 503))
+			.expect_msg(MSG_ID_REPLAY_STOP)
+			.reply_with(move |req| {
+				seen.store(true, Ordering::SeqCst);
+				reply_200_empty(req)
+			})
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		let recording = Recording {
+			name: "rec".into(),
+			start: t(2026, 11, 30, 15, 8, 0),
+			end: t(2026, 11, 30, 15, 8, 24),
+			size: 0,
+			record_types: vec![],
+			has_audio: false,
+			stream: StreamKind::Sub,
+		};
+		let refused = cam.start_replay(&recording, recording.start, 1, 0).await;
+		assert!(matches!(
+			refused,
+			Err(Error::CameraServiceUnavailable { code: 503, .. })
+		));
+		assert!(
+			stopped.load(Ordering::SeqCst),
+			"the recording was left open on the device"
+		);
+	}
+
+	#[tokio::test]
+	async fn a_download_is_stopped_by_its_channel_alone() {
+		use crate::bc_protocol::connection::mock::{reply_200_empty, MockConnection};
+		let sent = std::sync::Arc::new(std::sync::Mutex::new(None));
+		let seen = sent.clone();
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_REPLAY_DOWNLOAD_STOP)
+			.reply_with(move |req| {
+				let BcBody::ModernMsg(m) = &req.body else {
+					panic!("a modern message");
+				};
+				let channel = m.extension.as_ref().and_then(|e| e.channel_id);
+				let what = (req.meta.msg_id, req.meta.class, channel);
+				*seen.lock().unwrap() = Some((what, m.payload.is_none()));
+				reply_200_empty(req)
+			})
+			.build()
+			.await;
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.for_channel(3).await.stop_download().await;
+		let sent = sent.lock().unwrap().take();
+		assert_eq!(sent, Some(((144, 0x6414, Some(3)), true)));
 	}
 
 	/// Shapes taken from a capture of the official app (names and channels only).

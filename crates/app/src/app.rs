@@ -12,9 +12,10 @@ use eframe::egui::{
 use eframe::egui_wgpu;
 use video::HwMode;
 
-use bc::bc_protocol::{Direction, Encryption, StreamKind};
+use bc::bc_protocol::{Direction, Encryption, LensPart, StreamKind};
 
 use crate::alerts::{self, AlertService, Alerts};
+use crate::camera_settings::{self, CameraSettings};
 use crate::creds;
 use crate::fake;
 use crate::groups;
@@ -178,37 +179,99 @@ enum SideAction {
     ToggleAlerts(ChannelKey),
 }
 
-/// Sign out or Remove device, asked for from the sidebar or Settings and done only once the
-/// user confirms (one mis-click would otherwise delete a saved password and the device's
-/// place in the layouts).
+/// What [`Confirm`] asks about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ask {
+    SignOut,
+    Remove,
+    Restart,
+    /// Set its clock, which jumps.
+    SetClock(crate::device_clock::Jump),
+    /// Delete this user of the device.
+    DeleteUser(String),
+    /// Delete the event clips on this computer (no device).
+    ClearEventClips,
+}
+
+/// What is asked for from the sidebar or Settings and done only once the user confirms: one
+/// mis-click would otherwise delete a saved password and the device's place in the layouts,
+/// stop or mix up its recording, or lock someone out.
 struct Confirm {
     /// The device's key prefix.
     prefix: String,
     /// Its name as listed.
     title: String,
-    /// Remove device (else Sign out).
-    remove: bool,
+    what: Ask,
 }
 
 impl Confirm {
     /// The question, what it does, and the button that does it.
-    fn text(&self) -> (String, &'static str, &'static str) {
-        if self.remove {
-            (
+    fn text(&self) -> (String, String, &'static str) {
+        let (question, detail, verb) = match &self.what {
+            Ask::SetClock(jump) => {
+                let detail = crate::device_clock::jump_text(*jump, crate::clock::computer_offset());
+                return (
+                    format!("Set the clock of {}?", self.title),
+                    detail,
+                    "Set the clock",
+                );
+            }
+            Ask::Remove => (
                 format!("Remove {}?", self.title),
                 "This signs out, deletes its saved password from the system keychain, and \
                  drops the device and its cameras from nvrlink and its layouts.",
                 "Remove",
-            )
-        } else {
-            (
+            ),
+            Ask::SignOut => (
                 format!("Sign out of {}?", self.title),
                 "Its cameras stop until you sign in again, and its saved password is deleted \
                  from the system keychain. It stays listed.",
                 "Sign out",
-            )
-        }
+            ),
+            Ask::Restart => (
+                format!("Restart {}?", self.title),
+                "It shows and records nothing until it is back, for everyone who uses it. \
+                 That can take a few minutes.",
+                "Restart",
+            ),
+            Ask::ClearEventClips => (
+                "Delete the event clips on this computer?".into(),
+                "The footage stays on the recorder. While this is on, the events you look at are \
+                 downloaded again.",
+                "Delete",
+            ),
+            Ask::DeleteUser(name) => (
+                format!("Delete the user {name} from {}?", self.title),
+                "Whoever signs in with this name can't use the device any more, in any app.",
+                "Delete",
+            ),
+        };
+        (question, detail.to_owned(), verb)
     }
+}
+
+/// A yes or no question over the whole window; `verb` is on the button that says yes. None
+/// while it is open.
+fn ask(ctx: &egui::Context, question: &str, detail: &str, verb: &str) -> Option<bool> {
+    let mut answer = None;
+    let resp = egui::Modal::new(Id::unique("confirm-device")).show(ctx, |ui| {
+        ui.set_max_width(360.0);
+        ui.label(egui::RichText::new(question).size(16.0).strong());
+        ui.add_space(6.0);
+        ui.label(detail);
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let danger = egui::Button::new(egui::RichText::new(verb).color(Color32::WHITE))
+                .fill(Color32::from_rgb(190, 60, 50));
+            if ui.add(danger).clicked() {
+                answer = Some(true);
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer.or_else(|| resp.should_close().then_some(false))
 }
 
 /// How a device's cameras' keys start.
@@ -224,6 +287,8 @@ struct DragChannel {
 }
 
 enum Action {
+    /// Open Settings on this camera's own settings.
+    CameraSettings(ChannelKey),
     Pin(ChannelKey, Option<Pin>),
     /// Show this camera alone, or back to the grid if one is shown alone.
     ToggleAlone(ChannelKey),
@@ -403,9 +468,20 @@ pub struct App {
     snapshot: Option<SnapshotNotice>,
     /// Clips being saved (downloads from the recorder), shown in the toolbar.
     clips: crate::clips::Clips,
+    /// Event clips kept on this computer.
+    event_clips: crate::event_clips::EventClips,
+    /// The picked event of a test clip that plays from disk, and the playback run it is for.
+    sample_pick: Option<(u64, ChannelKey, crate::event_clips::Pick)>,
+    /// The playback run `sample_pick` was last looked for.
+    sample_seen: Option<u64>,
     /// Pan/tilt of the live camera shown alone (if it has it).
     ptz: Option<crate::ptz::Ptz>,
     ptz_speed: f32,
+    /// The Presets menu was open in the last frame.
+    ptz_menu_open: bool,
+    /// Optical zoom and focus of the selected camera.
+    lens: Option<crate::lens::Lens>,
+    siren: Option<crate::siren::Siren>,
     /// What each camera last reported about PTZ and talk, for Settings → Devices (the
     /// live objects exist for the selected camera only).
     detected: HashMap<ChannelKey, settings_ui::Detected>,
@@ -431,6 +507,16 @@ pub struct App {
     /// The Settings page is shown instead of the cameras.
     settings_open: bool,
     settings_section: settings_ui::Section,
+    /// Settings → Cameras: the camera and tab picked, and that camera's settings.
+    camera_view: crate::camera_settings_ui::View,
+    camera_settings: Option<CameraSettings>,
+    /// The devices' disks, while Settings → Devices is open.
+    storage: crate::storage::Storage,
+    restarts: crate::restart::Restarts,
+    /// The devices' clocks, while Settings → Devices is open.
+    clocks: crate::device_clock::Clocks,
+    /// The devices' users, where Settings → Devices shows them.
+    users: crate::users::Users,
     stream_override: Option<StreamKind>,
     hw: HwMode,
     repaint: Repaint,
@@ -521,12 +607,13 @@ struct FakeLabels {
 /// stopped asking for frames (a Wayland compositor does that for a window on another
 /// workspace, and reports nothing). So the passes without a `ui` are counted here
 /// instead of asking the system why.
-#[derive(Default)]
 struct Unseen {
     /// `ui` ran since the last `logic`.
     ui_ran: bool,
     /// Passes in a row that ended without a `ui`.
     passes: u32,
+    /// `logic` already let go of held controls in this pass.
+    released: bool,
 }
 
 /// What a `logic` call should do about a window that isn't being drawn.
@@ -540,10 +627,24 @@ struct UnseenWork {
     release: bool,
 }
 
+impl Default for Unseen {
+    fn default() -> Self {
+        Self {
+            // The first `logic` has no pass before it that could have missed its `ui`.
+            ui_ran: true,
+            passes: 0,
+            released: false,
+        }
+    }
+}
+
 impl Unseen {
-    /// A `ui` pass ran.
-    fn ui(&mut self) {
+    /// A `ui` pass runs. True when it should let go of controls that were not drawn last
+    /// time; not when this pass's `logic` did so already: doing it twice, with nothing
+    /// drawn in between, lets go of one that is still held.
+    fn ui(&mut self) -> bool {
         self.ui_ran = true;
+        !std::mem::replace(&mut self.released, false)
     }
 
     /// A `logic` call began. `reported`: the system says the window is hidden, so no
@@ -554,9 +655,10 @@ impl Unseen {
         } else {
             self.passes = self.passes.saturating_add(1);
         }
+        self.released = reported || self.passes >= 2;
         UnseenWork {
             upkeep: reported || self.passes >= 1,
-            release: reported || self.passes >= 2,
+            release: self.released,
         }
     }
 }
@@ -565,8 +667,8 @@ impl Unseen {
 #[derive(Default)]
 struct Bandwidth {
     since: Option<Instant>,
-    /// Pipeline key → bytes at the last sample.
-    last: HashMap<String, u64>,
+    /// Pipeline key → its tile, and the tile's bytes at the last sample.
+    last: HashMap<String, (std::sync::Weak<Tile>, u64)>,
     /// Pipeline key → bits per second.
     rates: HashMap<String, f64>,
     total: f64,
@@ -592,15 +694,17 @@ impl Bandwidth {
                 continue; // file replays, or nothing received yet
             }
             match self.last.get(key) {
-                Some(prev) => {
-                    let more = b.saturating_sub(*prev);
+                Some((tile, prev)) => {
+                    // One that restarted has a new tile, which counts from 0.
+                    let same = std::ptr::eq(tile.as_ptr(), Arc::as_ptr(&r.tile));
+                    let more = b.saturating_sub(if same { *prev } else { 0 });
                     rates.insert(key.clone(), more as f64 * 8.0 / dt);
                     self.received += more;
                 }
                 // A pipeline seen for the first time: all it has received so far.
                 None => self.received += b,
             }
-            last.insert(key.clone(), b);
+            last.insert(key.clone(), (Arc::downgrade(&r.tile), b));
         }
         self.total = rates.values().sum();
         self.rates = rates;
@@ -716,6 +820,13 @@ fn control_shown(mode: ControlMode, detected: bool) -> bool {
 impl App {
     pub fn new(init: Init) -> Self {
         let next_id = init.channels.len() as u64;
+        // (A screenshot shows nothing of whoever uses the app, and changes nothing.)
+        let sample = !init.channels.is_empty();
+        let event_clips = crate::event_clips::EventClips::new(
+            init.rt.handle(),
+            init.repaint.clone(),
+            crate::event_clips::folder(sample).filter(|_| init.screenshot.is_none()),
+        );
         let streams = crate::streams::Streams::default();
         let labeler = Labeler::new(
             init.rt.handle().clone(),
@@ -763,8 +874,14 @@ impl App {
             focus_frame: None,
             snapshot: None,
             clips: Default::default(),
+            event_clips,
+            sample_pick: None,
+            sample_seen: None,
             ptz: None,
+            lens: None,
+            siren: None,
             ptz_speed: crate::ptz::DEFAULT_SPEED,
+            ptz_menu_open: false,
             detected: HashMap::new(),
             talk: None,
             fake_talk: None,
@@ -780,6 +897,12 @@ impl App {
             settings: init.settings,
             settings_open: init.open_settings.is_some(),
             settings_section: init.open_settings.unwrap_or_default(),
+            camera_view: Default::default(),
+            camera_settings: None,
+            storage: Default::default(),
+            restarts: Default::default(),
+            clocks: Default::default(),
+            users: Default::default(),
             stream_override: init.stream_override,
             hw: init.hw,
             repaint: init.repaint,
@@ -849,6 +972,16 @@ impl App {
         if let Some(mode) = app.fake {
             app.install_fake_devices(mode);
             app.install_fake_labels();
+        }
+        // Test clips start afresh. Else: what a device left behind that was removed while its
+        // clips couldn't be deleted.
+        let s = &app.settings.event_clips;
+        app.event_clips.configure(s.on, s.size_gb);
+        if sample {
+            app.event_clips.clear();
+        } else {
+            let known = app.known.iter().map(|k| device_prefix(&k.host, k.port));
+            app.event_clips.only_devices(known.collect());
         }
         app.start_model_check();
         if crate::discover::fake_enabled() && app.login.is_none() {
@@ -1006,6 +1139,7 @@ impl App {
         if forget_device {
             login::forget_device(&mut self.known, &mut self.remembered, is, &mut forget);
             self.arrangement.remove_device(prefix);
+            self.event_clips.forget_device(prefix);
             self.offline.remove(prefix);
         }
         self.reset_playback();
@@ -1346,8 +1480,131 @@ impl App {
         }
     }
 
+    /// Ask the connected devices for their disks and clocks when Settings → Devices is first
+    /// shown.
+    fn sync_device_pages(&mut self, listed: &[SidebarDevice]) {
+        if self.settings_section != settings_ui::Section::Account {
+            self.storage = Default::default();
+            self.clocks.leave();
+            return;
+        }
+        let connected = |p: &str| {
+            let mut all = listed.iter();
+            all.any(|d| d.prefix == p && matches!(d.state, DeviceState::Connected))
+        };
+        let mut storage = std::mem::take(&mut self.storage);
+        let mut clocks = std::mem::take(&mut self.clocks);
+        storage.retain(connected);
+        clocks.retain(connected);
+        for d in listed.iter().filter(|d| connected(&d.prefix)) {
+            storage.read(self.rt.handle(), &self.repaint, &d.prefix, || {
+                if self.fake.is_some() {
+                    return Some(crate::storage::sample(d.info.channel_count > 1));
+                }
+                self.device_opts(&d.prefix)
+                    .map(crate::storage::Source::Device)
+            });
+            clocks.read(self.rt.handle(), &self.repaint, &d.prefix, || {
+                self.clock_source(&d.prefix)
+            });
+        }
+        self.storage = storage;
+        self.clocks = clocks;
+    }
+
+    fn clock_source(&self, prefix: &str) -> Option<crate::device_clock::Source> {
+        if self.fake.is_some() {
+            return Some(crate::device_clock::sample(self.is_recorder(prefix)));
+        }
+        self.device_opts(prefix)
+            .map(crate::device_clock::Source::Device)
+    }
+
+    /// Set a signed-in device's clock. `agreed`: the user said yes to a big jump.
+    fn set_clock(&mut self, prefix: &str, agreed: bool) {
+        // Signed out meanwhile: nothing to set.
+        let Some(source) = self.clock_source(prefix) else {
+            return;
+        };
+        self.clocks
+            .set(self.rt.handle(), &self.repaint, prefix, source, agreed);
+    }
+
+    /// A device's times mean something else since its clock was set: what playback has looked
+    /// up is out of date, and what it plays is placed by the old time.
+    fn follow_set_clocks(&mut self) {
+        // All of them, not only the first.
+        let moved = self.devices.iter().filter(|d| d.guard.take_offset_moved());
+        if moved.count() == 0 {
+            return;
+        }
+        log::info!("a device's clock was set: playback starts again");
+        self.running.retain(|key, r| {
+            let keep = !key.contains('@');
+            if !keep {
+                r.tile.stop();
+            }
+            keep
+        });
+        self.reset_playback();
+    }
+
+    /// Show the users of a device only while its page is open (`shown`) and it is signed in.
+    fn sync_users(&mut self, ctx: &egui::Context, shown: bool) {
+        if !shown {
+            self.users.leave(ctx);
+        }
+        if self.users.is_empty() {
+            return;
+        }
+        let listed = self.sidebar_devices();
+        self.users.retain(ctx, |p| {
+            let mut all = listed.iter();
+            all.any(|d| d.prefix == p && matches!(d.state, DeviceState::Connected))
+        });
+    }
+
+    /// Ask a signed-in device for its users.
+    fn open_users(&mut self, prefix: &str) {
+        let source = if self.fake.is_some() {
+            Some(crate::users::sample())
+        } else {
+            self.device_opts(prefix).map(crate::users::Source::Device)
+        };
+        let Some(source) = source else { return };
+        let rt = self.rt.handle();
+        self.users.open(rt, &self.repaint, prefix, source);
+    }
+
+    /// Restart a signed-in device: the user has said yes.
+    fn restart_device(&mut self, prefix: &str) {
+        let target = if self.fake.is_some() {
+            Some(crate::restart::sample())
+        } else {
+            self.device_opts(prefix).map(crate::restart::Target::Device)
+        };
+        // Signed out meanwhile: nothing to restart.
+        let Some(target) = target else { return };
+        self.restarts
+            .start(self.rt.handle(), self.repaint.clone(), prefix, target);
+    }
+
+    /// The connection to a signed-in device, by way of its first camera.
+    fn device_opts(&self, prefix: &str) -> Option<LiveOpts> {
+        self.channels
+            .iter()
+            .filter(|c| c.key.starts_with(prefix))
+            .find_map(|c| match &c.source {
+                Source::Live(o) => Some(o.clone()),
+                _ => None,
+            })
+    }
+
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         let listed = self.sidebar_devices();
+        self.sync_device_pages(&listed);
+        let shown = self.settings_section == settings_ui::Section::Account;
+        self.sync_users(ui.ctx(), shown);
         let devices: Vec<settings_ui::DeviceRow> = listed
             .iter()
             .map(|d| settings_ui::DeviceRow {
@@ -1369,6 +1626,9 @@ impl App {
                     .known
                     .iter()
                     .any(|k| k.allow_unencrypted && device_prefix(&k.host, k.port) == d.prefix),
+                storage: self.storage.get(&d.prefix),
+                restart: self.restarts.get(&d.prefix),
+                clock: self.clocks.get(&d.prefix),
             })
             .collect();
         let files_only = self.devices.is_empty() && !self.channels.is_empty();
@@ -1420,16 +1680,54 @@ impl App {
                 None => self.models_view(),
             },
             detected: &self.detected,
+            event_clips: self.event_clips.usage(),
             watched: self
-                .channels
-                .iter()
-                .filter_map(|c| Some((c.name.clone(), self.watcher.cpu(&c.key)?)))
+                .watch_plan()
+                .into_iter()
+                .map(|(c, plan)| {
+                    // (Its cost is known from the next frame on.)
+                    let cost = plan.map(|_| self.watcher.cpu(&c.key).unwrap_or(0.0));
+                    (c.name.clone(), cost)
+                })
                 .collect(),
+            watched_elsewhere: {
+                let here = |k: &str| self.channels.iter().any(|c| c.key == k);
+                let watch = &self.settings.labels.watch;
+                watch.iter().filter(|(k, on)| **on && !here(k)).count()
+            },
         };
+        // The camera picked under Cameras, read when it is first shown.
+        let wanted = (self.settings_section == settings_ui::Section::Cameras)
+            .then(|| match &self.camera_view.camera {
+                Some(k) if cameras.iter().any(|c| c.key == *k) => Some(k.clone()),
+                _ => cameras.first().map(|c| c.key.clone()),
+            })
+            .flatten();
+        // The recorder flag may still change right after sign-in.
+        let wanted = wanted.map(|k| (self.is_recorder(&k), k));
+        let shown = self.camera_settings.as_ref();
+        if shown.map(|s| (s.recorder, &s.key)) != wanted.as_ref().map(|(r, k)| (*r, k)) {
+            self.camera_settings = wanted.and_then(|(recorder, key)| {
+                let source = match &self.channel(&key)?.source {
+                    Source::Live(o) => camera_settings::Source::Camera(o.clone()),
+                    _ => camera_settings::imaginary(),
+                };
+                let (rt, repaint) = (self.rt.handle(), self.repaint.clone());
+                Some(CameraSettings::open(rt, repaint, key, recorder, source))
+            });
+        }
         let before = self.settings.clone();
         let action = egui::CentralPanel::default()
             .show(ui, |ui| {
-                settings_ui::show(ui, &mut self.settings_section, &mut self.settings, &cx)
+                settings_ui::show(
+                    ui,
+                    &mut self.settings_section,
+                    &mut self.settings,
+                    &cx,
+                    &mut self.camera_view,
+                    self.camera_settings.as_mut(),
+                    &mut self.users,
+                )
             })
             .inner;
         if self.settings.video.hw_decoding != before.video.hw_decoding {
@@ -1439,6 +1737,34 @@ impl App {
         }
         match action {
             Some(settings_ui::Action::Close) => self.settings_open = false,
+            Some(settings_ui::Action::Restart(prefix)) => {
+                self.ask_confirm(prefix, Ask::Restart);
+            }
+            Some(settings_ui::Action::Users(prefix)) => {
+                if self.users.get(&prefix).is_some() {
+                    self.users.close(ui.ctx(), &prefix);
+                } else {
+                    self.open_users(&prefix);
+                }
+            }
+            Some(settings_ui::Action::ReadUsers(prefix)) => self.open_users(&prefix),
+            Some(settings_ui::Action::DeleteUser(prefix, name)) => {
+                self.users.close_form(ui.ctx());
+                self.ask_confirm(prefix, Ask::DeleteUser(name));
+            }
+            Some(settings_ui::Action::SendUserForm) => {
+                self.users
+                    .send_form(ui.ctx(), self.rt.handle(), &self.repaint);
+            }
+            Some(settings_ui::Action::ReadStorage(prefix)) => self.storage.forget(&prefix),
+            Some(settings_ui::Action::ReadClock(prefix)) => self.clocks.forget(&prefix),
+            Some(settings_ui::Action::SetClock(prefix, None)) => self.set_clock(&prefix, false),
+            Some(settings_ui::Action::SetClock(prefix, Some(jump))) => {
+                self.ask_confirm(prefix, Ask::SetClock(jump));
+            }
+            Some(settings_ui::Action::ClearEventClips) => {
+                self.ask_confirm(String::new(), Ask::ClearEventClips);
+            }
             Some(settings_ui::Action::ClearPins) => self.arrangement.pins.clear(),
             Some(settings_ui::Action::Pin(k, Some(p))) => {
                 self.arrangement.pins.insert(k, p);
@@ -1846,6 +2172,11 @@ impl App {
 
     /// `--screenshot`: grab the window once the time is up, then close.
     fn maybe_screenshot(&mut self, ctx: &egui::Context) {
+        // The picture is read back when a later frame is painted, and a hidden window paints
+        // none unless asked.
+        if self.screenshot.as_ref().is_some_and(|s| s.requested) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        }
         // An idle window doesn't redraw by itself: wake it when the time comes.
         if let Some(s) = &self.screenshot
             && !s.requested
@@ -1900,17 +2231,6 @@ impl App {
             .collect()
     }
 
-    /// Every camera in the layout, in slot order: the event list and event stepping cover
-    /// them all, so an event can be picked on a camera that isn't on screen.
-    fn event_rows(&self) -> Vec<(ChannelKey, String)> {
-        self.arrangement
-            .slots
-            .iter()
-            .flatten()
-            .filter_map(|k| self.channel(k).map(|c| (k.clone(), c.name.clone())))
-            .collect()
-    }
-
     fn status(&self, key: &str) -> Option<TileStatus> {
         self.running.get(key).map(|r| r.tile.status())
     }
@@ -1945,7 +2265,7 @@ impl App {
             if files_only {
                 let keys: Vec<_> = self.channels.iter().map(|c| c.key.clone()).collect();
                 if let Some(pb) = &mut self.playback {
-                    pb.seed_demo(&keys);
+                    pb.seed_demo(&keys, fake::playback_events_only());
                 }
             } else {
                 log::warn!("NVRLINK_FAKE_PLAYBACK works with --file test clips only; ignored");
@@ -2004,6 +2324,9 @@ impl App {
             },
             _ => "",
         };
+        if let Some(generation) = self.sample_pick_of(ch).map(|p| p.0) {
+            return (ch.id, format!("{}@{generation}", ch.key));
+        }
         match (&self.playback, self.playback_on, &ch.source) {
             (Some(pb), true, Source::Live(_)) => (
                 ch.id + playback::ID_BASE,
@@ -2011,6 +2334,33 @@ impl App {
             ),
             _ => (ch.id, format!("{}{tag}", ch.key)),
         }
+    }
+
+    /// The picked event to play from disk on a test clip's tile.
+    fn sample_pick_of(&self, ch: &Channel) -> Option<&(u64, ChannelKey, crate::event_clips::Pick)> {
+        let now = self.playback.as_ref().filter(|_| self.playback_on)?;
+        let p = self.sample_pick.as_ref()?;
+        (p.0 == now.generation && p.1 == ch.key).then_some(p)
+    }
+
+    /// Test clips: look once for each playback run whether the picked event is on disk. (Their
+    /// tiles have no run of their own otherwise.)
+    fn sync_sample_pick(&mut self) {
+        let Some(pb) = self.playback.as_ref().filter(|_| self.playback_on) else {
+            (self.sample_pick, self.sample_seen) = (None, None);
+            return;
+        };
+        if self.sample_seen.replace(pb.generation) == Some(pb.generation) {
+            return;
+        }
+        let id = pb.picked().filter(|id| {
+            self.channel(&id.0)
+                .is_some_and(|c| matches!(c.source, Source::File { .. }))
+        });
+        self.sample_pick = id.and_then(|id| {
+            let pick = self.event_clips.pick(&id, StreamKind::Main, pb.speed)?;
+            Some((pb.generation, id.0, pick))
+        });
     }
 
     /// The running pipeline of the camera to be heard: the selected one, while sound is
@@ -2090,6 +2440,7 @@ impl App {
             }
             return;
         };
+        self.event_clips.step_aside();
         self.clips
             .start(self.rt.handle(), self.repaint.clone(), opts, name, span);
     }
@@ -2182,6 +2533,91 @@ impl App {
         }
     }
 
+    /// Keep the clips of the events listed in playback on this computer, when that is on and
+    /// the recorder has nothing else to do. Runs in every pass, drawn or not.
+    fn sync_event_clips(&mut self) {
+        for d in &self.devices {
+            // Its recordings since then can have times that older footage has too.
+            if d.guard.take_clock_set() {
+                self.event_clips.forget_device(&d.prefix);
+            }
+        }
+        // Removed, here or in the sign-in form, or pushed off the end of the list.
+        let listed = self.known.iter().map(|k| device_prefix(&k.host, k.port));
+        self.event_clips.follow_devices(listed.collect());
+        let s = &self.settings.event_clips;
+        self.event_clips.configure(s.on, s.size_gb);
+        if self.event_clips.plan_due() && self.playback_on {
+            let wants = self.wanted_clips();
+            let here = self.event_clips.plan(wants);
+            if let Some(pb) = &mut self.playback {
+                pb.on_disk = here;
+            }
+        }
+        if !s.on
+            && let Some(pb) = &mut self.playback
+        {
+            pb.on_disk.clear();
+        }
+        let pb = self.playback.as_ref().filter(|_| self.playback_on);
+        let mut busy = crate::event_clips::Busy {
+            away: pb.is_none_or(|pb| !pb.ready() || pb.busy()),
+            starting: pb.is_some_and(Playback::is_seeking),
+            saving: self.clips.busy(),
+            playing: 0,
+            fast: pb.is_some_and(|pb| pb.speed > 1),
+        };
+        for (_, r) in self.running.iter().filter(|(k, _)| k.contains('@')) {
+            let st = r.tile.status();
+            match st.state.as_str() {
+                _ if st.error.is_some() => busy.starting = true,
+                "playing" if st.from_disk => {}
+                "playing" => busy.playing += 1,
+                "no footage at this time" | "no more recordings" | "no camera on this channel" => {}
+                _ => busy.starting = true,
+            }
+        }
+        self.event_clips.allow(busy);
+    }
+
+    /// The events listed now whose clips to keep, those nearest the playhead first.
+    fn wanted_clips(&self) -> Vec<crate::event_clips::Want> {
+        use crate::event_clips::{Source as From, Want};
+        let Some(pb) = &self.playback else {
+            return Vec::new();
+        };
+        // (A Moment's cameras too, when one of them is shown alone.)
+        let rows = pb.listed_rows(&self.visible_rows());
+        let (now, pos) = (crate::clock::now_display(), pb.position());
+        let mut items = pb.items(&rows);
+        items.sort_by_key(|i| (i.start - pos).abs());
+        let recordings: HashMap<&str, Vec<(i64, i64)>> = rows
+            .iter()
+            .map(|(k, _)| (k.as_str(), pb.listed_recordings(k)))
+            .collect();
+        let want = |i: playback::Item| {
+            let source = match &self.channel(&i.key)?.source {
+                Source::File { es, index, codec } => From::Sample {
+                    es: es.clone(),
+                    index: index.clone(),
+                    codec: *codec,
+                },
+                Source::Live(o) | Source::Replay(ReplayOpts { live: o, .. }) => {
+                    From::Recorder(o.clone())
+                }
+            };
+            // As the camera plays when it is shown alone.
+            let stream = self.stream_override.unwrap_or_else(|| {
+                let pin = self.arrangement.pins.get(&i.key).copied();
+                pick_stream(self.settings.video.resolution, pin, true)
+            });
+            let recordings = recordings.get(i.key.as_str())?;
+            let id = (i.key, i.start, i.end);
+            Want::new(id, recordings, source, stream, now)
+        };
+        items.into_iter().filter_map(want).collect()
+    }
+
     fn status_of(&self, ch: &Channel) -> Option<TileStatus> {
         self.status(&self.run_ref(ch).1)
     }
@@ -2190,6 +2626,7 @@ impl App {
     /// period (playback pipelines stop at once: a new one replaces them on every seek).
     fn sync_pipelines(&mut self, visible: &HashSet<ChannelKey>) {
         let now = Instant::now();
+        self.sync_sample_pick();
         let paused = self.playback_on && self.playback.as_ref().is_some_and(|p| p.paused);
         // Pipeline key → (texture id, name, source) for what should be running.
         let mut wanted: HashMap<String, (u64, String, Source)> = HashMap::new();
@@ -2216,6 +2653,22 @@ impl App {
                         from: pb.position(),
                         speed: pb.speed,
                         clock: pb.clock.clone(),
+                        disk: pb
+                            .picked()
+                            .filter(|id| id.0 == ch.key)
+                            .and_then(|id| self.event_clips.pick(&id, stream, pb.speed)),
+                    })
+                }
+                (Source::File { .. }, Some(pb), true) if self.sample_pick_of(ch).is_some() => {
+                    if paused {
+                        continue;
+                    }
+                    Source::Replay(ReplayOpts {
+                        live: pipeline::no_recorder(),
+                        from: pb.position(),
+                        speed: pb.speed,
+                        clock: pb.clock.clone(),
+                        disk: self.sample_pick_of(ch).map(|p| p.2.clone()),
                     })
                 }
                 (Source::Live(o), _, _) => Source::Live(LiveOpts {
@@ -2231,6 +2684,7 @@ impl App {
                 r.hidden_since = None;
             } else {
                 log::debug!("starting pipeline {key}");
+                self.event_clips.step_aside();
                 let tile = Tile::new(*id, name.clone());
                 pipeline::spawn(
                     tile.clone(),
@@ -2359,6 +2813,8 @@ impl App {
                         ui.weak("Scroll to zoom");
                     }
                     self.ptz_toolbar(ui);
+                    self.lens_toolbar(ui);
+                    self.siren_toolbar(ui);
                     if let Some(t) = &self.talk {
                         t.notice(ui);
                     }
@@ -2513,6 +2969,12 @@ impl App {
         // Hide: the camera isn't even asked.
         let want = self
             .control_target()
+            .map(|(k, o)| (k, crate::guard::Source::Camera(o)))
+            .or_else(|| {
+                let k = self.arrangement.selected().filter(|_| !self.playback_on)?;
+                let clip = self.channel(k).is_some_and(Channel::is_file);
+                Some((k.to_owned(), clip.then(crate::guard::fake).flatten()?))
+            })
             .filter(|(k, _)| self.settings.controls.ptz_for(k) != ControlMode::Hide);
         // The recorder flag is in the match too: right after sign-in the channel count may
         // not be known yet, and the camera is asked again once it is.
@@ -2542,6 +3004,12 @@ impl App {
         {
             self.detected.entry(p.key.clone()).or_default().ptz = Some(d);
         }
+        // Like the siren's, its questions are withdrawn outside the single view.
+        if (self.settings_open || !self.arrangement.is_focused())
+            && let Some(p) = &mut self.ptz
+        {
+            p.answer(false);
+        }
     }
 
     /// The camera belongs to a recorder (an NVR with several channels), where the ability
@@ -2563,6 +3031,144 @@ impl App {
         match &self.channel(&k)?.source {
             Source::Live(o) => Some((k, o.clone())),
             _ => None,
+        }
+    }
+
+    /// Zoom and focus follow the selected live camera, like PTZ.
+    fn sync_lens(&mut self) {
+        let want = self.control_target();
+        let want = want
+            .map(|(k, o)| (k, crate::lens::Source::Camera(o)))
+            .or_else(|| {
+                let k = self.arrangement.selected().filter(|_| !self.playback_on)?;
+                let clip = self.channel(k).is_some_and(Channel::is_file);
+                Some((k.to_owned(), clip.then(crate::lens::fake).flatten()?))
+            });
+        match (want, &self.lens) {
+            (Some((k, _)), Some(l)) if l.key == k => {}
+            (Some((k, source)), _) => {
+                let (rt, repaint) = (self.rt.handle(), self.repaint.clone());
+                self.lens = Some(crate::lens::Lens::start(rt, repaint, k, source));
+            }
+            (None, _) => self.lens = None,
+        }
+    }
+
+    /// Toolbar controls for the lens, where the camera has one that moves.
+    fn lens_toolbar(&mut self, ui: &mut egui::Ui) {
+        let Some(l) = &mut self.lens else { return };
+        if l.place(LensPart::Zoom).is_none() && l.place(LensPart::Focus).is_none() {
+            return;
+        }
+        ui.separator();
+        menu_that_stays(ui, "Lens ▾", |ui| {
+            for (part, label, hint) in [
+                (
+                    LensPart::Zoom,
+                    "Zoom",
+                    "Moves the camera's own lens, so recordings change too",
+                ),
+                (
+                    LensPart::Focus,
+                    "Focus",
+                    "Many cameras focus by themselves after a zoom",
+                ),
+            ] {
+                let Some(p) = l.place(part) else { continue };
+                ui.label(label);
+                ui.spacing_mut().slider_width = 180.0;
+                let mut at = p.now;
+                let slider = egui::Slider::new(&mut at, p.min..=p.max).show_value(false);
+                let resp = ui.add(slider).on_hover_text(hint);
+                let held = resp.is_pointer_button_down_on() || resp.dragged();
+                l.slide(part, at, held);
+            }
+        });
+        if let Some(e) = l.error() {
+            ui.colored_label(ERROR_TEXT, "Lens failed").on_hover_text(e);
+        }
+    }
+
+    /// The siren follows the selected live camera, like PTZ. Another camera, or leaving the
+    /// single view, also withdraws the question.
+    fn sync_siren(&mut self) {
+        let want = self
+            .control_target()
+            .map(|(k, o)| (k, crate::siren::Source::Camera(o)))
+            .or_else(|| {
+                let k = self.arrangement.selected().filter(|_| !self.playback_on)?;
+                let clip = self.channel(k).is_some_and(Channel::is_file);
+                Some((k.to_owned(), clip.then(crate::siren::fake).flatten()?))
+            });
+        match (want, &self.siren) {
+            (Some((k, _)), Some(s)) if s.key == k => {}
+            (Some((k, source)), _) => {
+                let (rt, repaint) = (self.rt.handle(), self.repaint.clone());
+                self.siren = Some(crate::siren::Siren::start(rt, repaint, k, source));
+            }
+            (None, _) => self.siren = None,
+        }
+        if (self.settings_open || !self.arrangement.is_focused())
+            && let Some(s) = &mut self.siren
+        {
+            s.answer(false);
+        }
+    }
+
+    /// A question of the siren's or the pan/tilt menu's is open.
+    fn camera_asked(&self) -> bool {
+        self.siren.as_ref().is_some_and(|s| s.asking())
+            || self.ptz.as_ref().is_some_and(|p| p.asking().is_some())
+    }
+
+    /// Toolbar button for the siren, where the camera has one.
+    fn siren_toolbar(&mut self, ui: &mut egui::Ui) {
+        use crate::siren::Outcome;
+        /// How long the toolbar says that it was sounded.
+        const SAID_FOR: Duration = Duration::from_secs(6);
+        let Some(s) = self.siren.as_mut().filter(|s| s.available()) else {
+            return;
+        };
+        ui.separator();
+        let outcome = s.outcome();
+        let sending = matches!(outcome, Some(Outcome::Sending));
+        if ui
+            .add_enabled(!sending, egui::Button::new("Siren…"))
+            .on_hover_text("Sound the camera's siren (asks first)")
+            .clicked()
+        {
+            s.ask();
+        }
+        match outcome {
+            Some(Outcome::Sending) => {
+                ui.spinner();
+            }
+            Some(Outcome::Sounded(at)) if at.elapsed() < SAID_FOR => {
+                ui.label("Siren sounded");
+                ui.ctx()
+                    .request_repaint_after(SAID_FOR.saturating_sub(at.elapsed()));
+            }
+            Some(Outcome::Failed(why)) => {
+                ui.colored_label(ERROR_TEXT, "Siren failed")
+                    .on_hover_text(why);
+            }
+            _ => {}
+        }
+    }
+
+    /// The question before the siren sounds, naming the camera.
+    fn show_siren_question(&mut self, ctx: &egui::Context) {
+        let Some(key) = self.siren.as_ref().filter(|s| s.asking()).map(|s| &s.key) else {
+            return;
+        };
+        let name = self.channel(key).map_or("this camera", |c| &c.name);
+        let question = format!("Sound the siren of {name}?");
+        let detail = "It is loud, and everyone near the camera hears it. It stops by itself \
+                      after a few seconds.";
+        if let Some(yes) = ask(ctx, &question, detail, "Sound siren")
+            && let Some(s) = &mut self.siren
+        {
+            s.answer(yes);
         }
     }
 
@@ -2623,6 +3229,7 @@ impl App {
         !ctx.egui_wants_keyboard_input()
             && !self.settings_open
             && self.confirm.is_none()
+            && !self.camera_asked()
             && !(self.login.is_some() && self.login_window)
             && !egui::Popup::is_any_open(ctx)
     }
@@ -2635,51 +3242,89 @@ impl App {
             })
     }
 
-    /// Toolbar controls for PTZ: speed and presets.
+    /// Toolbar controls for PTZ: speed, presets, and what the camera does by itself. A login
+    /// that may only look gets the menu without anything to press.
     fn ptz_toolbar(&mut self, ui: &mut egui::Ui) {
-        if !self.ptz_ready() {
+        let ready = self.ptz_ready();
+        let Some(p) = &mut self.ptz else { return };
+        if !ready && !p.auto.to_look_at() {
             return;
         }
         ui.separator();
         ui.label("Pan/tilt");
-        ui.add_sized(
-            vec2(70.0, 18.0),
-            egui::Slider::new(&mut self.ptz_speed, 1.0..=64.0).show_value(false),
-        )
-        .on_hover_text("Speed (hold an arrow on the picture, or an arrow key, to move)");
-        let Some(p) = &mut self.ptz else { return };
+        if ready {
+            ui.add_sized(
+                vec2(70.0, 18.0),
+                egui::Slider::new(&mut self.ptz_speed, 1.0..=64.0).show_value(false),
+            )
+            .on_hover_text("Speed (hold an arrow on the picture, or an arrow key, to move)");
+        }
         let presets = p.presets();
-        ui.menu_button("Presets ▾", |ui| {
+        let mut open = false;
+        menu_that_stays(ui, "Presets ▾", |ui| {
+            open = true;
+            let may = !p.auto.view_only();
+            if !may {
+                ui.weak("The user you are signed in as may only look");
+                ui.separator();
+            }
             if presets.is_empty() {
                 ui.weak("No presets yet");
             }
             for (id, name) in &presets {
-                if ui.button(name).clicked() {
+                if ui.add_enabled(may, egui::Button::new(name)).clicked() {
                     p.goto(*id);
                     ui.close();
                 }
             }
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.preset_name)
-                        .hint_text("Name")
-                        .desired_width(110.0),
-                );
-                let name = self.preset_name.trim().to_owned();
-                if ui
-                    .add_enabled(!name.is_empty(), egui::Button::new("Save here"))
-                    .on_hover_text("Save where the camera points now as a preset")
-                    .clicked()
-                {
-                    p.save(name);
-                    self.preset_name.clear();
-                    ui.close();
-                }
+            ui.add_enabled_ui(may, |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.preset_name)
+                            .hint_text("Name")
+                            .desired_width(110.0),
+                    );
+                    let name = self.preset_name.trim().to_owned();
+                    if ui
+                        .add_enabled(!name.is_empty(), egui::Button::new("Save here"))
+                        .on_hover_text("Save where the camera points now as a preset")
+                        .clicked()
+                    {
+                        p.save(name);
+                        self.preset_name.clear();
+                        ui.close();
+                    }
+                });
             });
+            crate::guard_ui::menu(ui, p, may);
         });
-        if let Some(e) = p.error() {
+        if open {
+            let just_opened = !std::mem::replace(&mut self.ptz_menu_open, true);
+            p.auto.keep_looking(just_opened);
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        } else {
+            self.ptz_menu_open = false;
+            p.wait = None;
+        }
+        if let Some(e) = p.error().or_else(|| p.auto.error()) {
             ui.colored_label(ERROR_TEXT, "PTZ failed").on_hover_text(e);
+        }
+        crate::guard_ui::progress(ui, &p.auto);
+    }
+
+    /// The question before the guard point is saved or the camera calibrates, naming it.
+    fn show_ptz_question(&mut self, ctx: &egui::Context) {
+        let Some((question, key)) = self.ptz.as_ref().and_then(|p| Some((p.asking()?, &p.key)))
+        else {
+            return;
+        };
+        let name = self.channel(key).map_or("this camera", |c| &c.name);
+        let (title, detail, verb) = crate::guard_ui::question(question, name);
+        if let Some(yes) = ask(ctx, &title, detail, verb)
+            && let Some(p) = &mut self.ptz
+        {
+            p.answer(yes);
         }
     }
 
@@ -3052,8 +3697,8 @@ impl App {
     fn side_action(&mut self, a: SideAction) {
         match a {
             SideAction::SignIn(info) => self.reconnect(info),
-            SideAction::SignOut(prefix) => self.ask_confirm(prefix, false),
-            SideAction::Remove(prefix) => self.ask_confirm(prefix, true),
+            SideAction::SignOut(prefix) => self.ask_confirm(prefix, Ask::SignOut),
+            SideAction::Remove(prefix) => self.ask_confirm(prefix, Ask::Remove),
             SideAction::Add => self.open_add_device(None, None),
             SideAction::Fold(id) => self.settings.groups.toggle_collapsed(&id),
             SideAction::Pick(key) => {
@@ -3073,8 +3718,8 @@ impl App {
         }
     }
 
-    /// Ask to confirm Sign out (`remove` false) or Remove device before doing it.
-    fn ask_confirm(&mut self, prefix: String, remove: bool) {
+    /// Ask to confirm `what` before doing it.
+    fn ask_confirm(&mut self, prefix: String, what: Ask) {
         let title = self
             .known
             .iter()
@@ -3083,38 +3728,42 @@ impl App {
         self.confirm = Some(Confirm {
             prefix,
             title,
-            remove,
+            what,
         });
     }
 
-    /// The Sign out / Remove device question, while one is pending: a modal over the
-    /// window. Escape or a click outside cancels it.
+    /// The question of [`Confirm`], while one is pending: a modal over the window. Escape or
+    /// a click outside cancels it.
     fn show_confirm(&mut self, ctx: &egui::Context) {
         let Some(c) = &self.confirm else { return };
         let (question, detail, verb) = c.text();
-        let mut confirmed = false;
-        let mut cancelled = false;
-        let resp = egui::Modal::new(Id::unique("confirm-device")).show(ctx, |ui| {
-            ui.set_max_width(360.0);
-            ui.label(egui::RichText::new(question).size(16.0).strong());
-            ui.add_space(6.0);
-            ui.label(detail);
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                let danger = egui::Button::new(egui::RichText::new(verb).color(Color32::WHITE))
-                    .fill(Color32::from_rgb(190, 60, 50));
-                confirmed = ui.add(danger).clicked();
-                cancelled = ui.button("Cancel").clicked();
-            });
-        });
-        if confirmed {
+        let answer = ask(ctx, &question, &detail, verb);
+        if answer == Some(true) {
             let Some(c) = self.confirm.take() else { return };
-            self.remove_device(&c.prefix, true, c.remove);
+            if let Ask::SetClock(_) = c.what {
+                self.set_clock(&c.prefix, true);
+                return;
+            }
+            if c.what == Ask::ClearEventClips {
+                self.event_clips.clear();
+                return;
+            }
+            if c.what == Ask::Restart {
+                self.restart_device(&c.prefix);
+                return;
+            }
+            if let Ask::DeleteUser(name) = c.what {
+                let change = bc::bc_protocol::UserChange::delete(name);
+                self.users
+                    .change(self.rt.handle(), &self.repaint, &c.prefix, change);
+                return;
+            }
+            self.remove_device(&c.prefix, true, c.what == Ask::Remove);
             // Removing or signing out of the last device opens the sign-in form.
             if self.login.is_some() {
                 self.settings_open = false;
             }
-        } else if cancelled || resp.should_close() {
+        } else if answer == Some(false) {
             self.confirm = None;
         }
     }
@@ -3284,6 +3933,10 @@ impl App {
             }
             if let Some(k) = &key {
                 let pin = self.arrangement.pins.get(k).copied();
+                let live = self
+                    .channel(k)
+                    .is_some_and(|c| matches!(c.source, Source::Live(_)));
+                let fake = self.fake.is_some();
                 resp.context_menu(|ui| {
                     ui.label(egui::RichText::new("Stream").weak());
                     for (label, p) in [
@@ -3297,6 +3950,10 @@ impl App {
                         }
                     }
                     ui.separator();
+                    if (live || fake) && ui.button("Camera settings…").clicked() {
+                        actions.push(Action::CameraSettings(k.clone()));
+                        ui.close();
+                    }
                     if ui.button("Remove from layout").clicked() {
                         actions.push(Action::Remove(slot));
                         ui.close();
@@ -3440,7 +4097,17 @@ impl App {
         }
         let error = st.as_ref().and_then(|s| s.error.clone());
         let has_video = self.has_video.contains(&id);
-        if !has_video || error.is_some() {
+        // Nothing recorded at the time the other cameras play: say so, over its last
+        // picture, which isn't of this time.
+        if let (None, Some(gap)) = (&error, st.as_ref().and_then(|s| s.gap)) {
+            if has_video {
+                painter.rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+            }
+            let now = self.playback.as_ref().map_or(0, Playback::position);
+            let title = gap_text(gap, now);
+            let color = Color32::from_gray(200);
+            status_block(ui, rect, &title, None, color, false, has_video);
+        } else if !has_video || error.is_some() {
             let state = st.as_ref().map_or("starting…", |s| s.state.as_str());
             // Settled states with nothing to wait for get no spinner.
             let settled = state.contains("no camera") || state.contains("no more recordings");
@@ -3752,6 +4419,15 @@ fn speaker(painter: &egui::Painter, c: egui::Pos2, scale: f32, on: bool, stroke:
     }
 }
 
+/// A menu with more in it than buttons: a click inside doesn't close it.
+fn menu_that_stays(ui: &mut egui::Ui, label: &str, add: impl FnOnce(&mut egui::Ui)) {
+    use egui::containers::menu::{MenuButton, MenuConfig};
+    let stays = egui::PopupCloseBehavior::CloseOnClickOutside;
+    MenuButton::new(label)
+        .config(MenuConfig::new().close_behavior(stays))
+        .ui(ui, add);
+}
+
 /// Smallest tile that gets the PTZ pad and the mic button drawn on it (the pad is 90 px
 /// square, 40 px above the bottom edge; the mic sits at the lower left).
 const CONTROLS_MIN: egui::Vec2 = vec2(220.0, 160.0);
@@ -3841,6 +4517,23 @@ fn sentence_case(s: &str) -> String {
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
         .unwrap_or_default()
+}
+
+/// What a playback tile without footage at `now` says.
+fn gap_text(gap: pipeline::Gap, now: i64) -> String {
+    use crate::clock::{Day, hms};
+    match gap {
+        pipeline::Gap::Until(t) => {
+            let (day, today) = (Day::from_local(t), Day::from_local(now));
+            let date = if day == today {
+                String::new()
+            } else {
+                format!("{:04}-{:02}-{:02} ", day.year, day.month, day.day)
+            };
+            format!("No footage until {date}{}", hms(t))
+        }
+        pipeline::Gap::Over => "No more recordings".into(),
+    }
 }
 
 /// A tile's state, centred: an optional spinner, a title and an optional detail line.
@@ -4029,7 +4722,15 @@ impl App {
         let form = self.login.as_mut()?;
         form.set_exceptions(&self.known);
         let ev = form.show(ui, &rt, &self.repaint);
-        // Devices forgotten (×) in the form's list.
+        self.take_form_changes(ev.is_some());
+        ev
+    }
+
+    /// Carry over what the form did to the devices and passwords it was given: devices
+    /// forgotten (×), and saved passwords that expired or were rejected. `signed_in`: it
+    /// has just finished.
+    fn take_form_changes(&mut self, signed_in: bool) {
+        let Some(form) = &self.login else { return };
         let still = form.devices().to_vec();
         let offered = std::mem::take(&mut self.login_offered);
         self.known.retain(|k| {
@@ -4042,10 +4743,9 @@ impl App {
         }
         self.login_offered = still;
         // Keep password-state changes (expired / rejected) for the next save.
-        if ev.is_none() && !self.login_window {
+        if !signed_in && !self.login_window {
             self.remembered = Some(form.saved().clone());
         }
-        ev
     }
 
     /// The form signed in: keep (or drop) the password, and add the device.
@@ -4242,43 +4942,65 @@ impl App {
         }
     }
 
-    /// Makes the watched cameras match the settings: labels and alerts on, the camera's
-    /// labels from nvrlink, at most [`watch::MAX_WATCH_PER_DEVICE`] per device.
+    /// Makes the watched cameras match the settings.
     fn sync_watch(&mut self) {
-        let mut wanted = Vec::new();
-        if self.settings.labels.enabled && self.settings.alerts.enabled {
-            let mut per_device: HashMap<String, usize> = HashMap::new();
-            for ch in &self.channels {
-                if !self.settings.labels.watching(&ch.key)
-                    || !self.mode_of_key(&ch.key).is_some_and(|m| {
-                        m != crate::settings::Mode::Camera && m != crate::settings::Mode::Both
-                    })
-                {
-                    continue;
-                }
-                let prefix = ch.key.rsplit_once("ch").map_or("", |(p, _)| p).to_owned();
-                let n = per_device.entry(prefix).or_default();
-                if *n >= crate::watch::MAX_WATCH_PER_DEVICE {
-                    continue;
-                }
-                let tile = self.running_tile(&ch.key);
-                let headless = match &ch.source {
-                    Source::Live(o) => Some(labeler::headless_opts(o, StreamKind::Sub)),
-                    _ => None,
-                };
-                if tile.is_none() && headless.is_none() {
-                    continue;
-                }
-                *n += 1;
-                wanted.push(crate::watch::Want {
-                    key: ch.key.clone(),
-                    tile,
-                    headless,
-                    pre_event: self.settings.labels.pre_event,
-                });
-            }
-        }
+        let plan = self.watch_plan();
+        let wanted = plan.into_iter().filter_map(|(_, w)| w.ok()).collect();
         self.watcher.sync(wanted);
+    }
+
+    /// Every camera set to Always watch, with how to watch it or why it isn't watched now:
+    /// that takes labels and alerts on, the camera's labels from nvrlink, and at most
+    /// [`crate::watch::MAX_WATCH_PER_DEVICE`] per device.
+    fn watch_plan(&self) -> Vec<(&Channel, Result<crate::watch::Want, &'static str>)> {
+        use crate::settings::Mode;
+        let labels = &self.settings.labels;
+        let mut per_device: HashMap<&str, usize> = HashMap::new();
+        let plan = |ch: &Channel| {
+            if !labels.enabled {
+                return Err("nvrlink's labels are off");
+            }
+            if !self.settings.alerts.enabled {
+                return Err("alerts are off");
+            }
+            if !self.labeler.ready() {
+                return Err("the detector isn't running");
+            }
+            if !matches!(
+                self.mode_of_key(&ch.key),
+                Some(Mode::Nvrlink | Mode::Either)
+            ) {
+                return Err("its labels come from the camera");
+            }
+            let tile = self.running_tile(&ch.key);
+            let headless = match &ch.source {
+                Source::Live(o) => Some(labeler::headless_opts(o, StreamKind::Sub)),
+                _ => None,
+            };
+            if tile.is_none() && headless.is_none() {
+                return Err("it has no video now");
+            }
+            Ok(crate::watch::Want {
+                key: ch.key.clone(),
+                tile,
+                headless,
+                pre_event: labels.pre_event,
+            })
+        };
+        let mut out = Vec::new();
+        for ch in self.channels.iter().filter(|c| labels.watching(&c.key)) {
+            let mut want = plan(ch);
+            if want.is_ok() {
+                let prefix = ch.key.rsplit_once("ch").map_or("", |(p, _)| p);
+                let n = per_device.entry(prefix).or_default();
+                *n += 1;
+                if *n > crate::watch::MAX_WATCH_PER_DEVICE {
+                    want = Err("its device has the most cameras watched already");
+                }
+            }
+            out.push((ch, want));
+        }
+        out
     }
 
     /// Keeps the pre-event ring on exactly for the live tiles of cameras that use nvrlink's
@@ -4453,7 +5175,10 @@ impl App {
     /// or talk whose control wasn't drawn since the last call (once per drawn frame, see
     /// [`UnseenWork::release`]).
     fn before_drawing(&mut self, ctx: &egui::Context, release: bool) {
+        // Here, so that it also counts while Settings covers the grid.
+        self.bandwidth.sample(&self.running);
         self.take_names();
+        self.follow_set_clocks();
         self.sync_alert_service();
         self.sync_labels(ctx);
         self.process_alerts();
@@ -4461,6 +5186,8 @@ impl App {
         if release && let Some(p) = &mut self.ptz {
             p.release_if_unseen();
         }
+        self.sync_lens();
+        self.sync_siren();
         self.sync_talk();
         if release && let Some(t) = &mut self.talk {
             t.release_if_unseen();
@@ -4487,16 +5214,23 @@ impl App {
             self.focus_frame = None;
             self.zoom_for = alone;
         }
-        self.bandwidth.sample(&self.running);
-        // The playhead follows the first camera on screen that reports a position.
+        // The playhead follows the camera last picked on the timeline or in the event list,
+        // else the first camera on screen that reports a position.
         if self.playback_on {
-            let pos = self
-                .arrangement
-                .visible()
-                .into_iter()
-                .flatten()
-                .filter_map(|k| self.channel(&k))
-                .find_map(|c| self.status_of(c).and_then(|s| s.pos));
+            let follow = self.playback.as_ref().and_then(|pb| pb.follow.clone());
+            let mut keys: Vec<ChannelKey> =
+                self.arrangement.visible().into_iter().flatten().collect();
+            keys.sort_by_key(|k| Some(k) != follow.as_ref());
+            let pos = keys
+                .iter()
+                .filter_map(|k| self.channel(k))
+                .filter_map(|c| self.status_of(c))
+                // Not from one that waits for its next footage while others play.
+                .find_map(|s| Some((s.pos.filter(|_| s.gap.is_none())?, s.state == "playing")));
+            let waiting = keys
+                .iter()
+                .filter_map(|k| self.channel(k))
+                .any(|c| self.status_of(c).is_some_and(|s| s.gap.is_some()));
             // Video from the current seek is on screen: queued timeline clicks may proceed.
             let video = self
                 .arrangement
@@ -4506,9 +5240,46 @@ impl App {
                 .filter_map(|k| self.channel(&k))
                 .any(|c| self.status_of(c).is_some_and(|s| s.state == "playing"));
             if let Some(pb) = &mut self.playback {
-                pb.report_position(pos);
+                // All of them waiting: where the clock is going.
+                let clock = || (pb.clock.reached_ms().div_euclid(1000), true);
+                let pos = pos.or_else(|| waiting.then(clock));
+                pb.report_position(pos.map(|p| p.0), pos.is_some_and(|p| p.1));
                 pb.settle(video);
             }
+            self.run_reel();
+        }
+    }
+
+    /// A Moment goes on to its next event when one has ended.
+    fn run_reel(&mut self) {
+        let rows = self.visible_rows();
+        let alone = self.arrangement.focus.as_deref();
+        let alone = alone.filter(|_| self.arrangement.is_focused());
+        if let Some(pb) = &mut self.playback
+            && pb.run_reel(&rows, alone)
+        {
+            self.show_picked();
+            (self.repaint)();
+        }
+    }
+
+    /// An event was picked (list, timeline, ↑/↓), or a Moment went on to its next one: its
+    /// camera is the selected one, for sound and "Save clip". The grid stays; a camera
+    /// shown alone makes way for it.
+    fn show_picked(&mut self) {
+        let Some(pb) = self.playback.as_mut().filter(|_| self.playback_on) else {
+            return;
+        };
+        if let Some(k) = pb.select_request.take() {
+            if self.arrangement.is_focused() {
+                self.arrangement.focus_on(&k);
+            } else {
+                self.arrangement.select(&k);
+            }
+        }
+        // It was double-clicked: show its camera alone.
+        if let Some(k) = pb.focus_request.take() {
+            self.arrangement.focus_on(&k);
         }
     }
 
@@ -4520,7 +5291,9 @@ impl App {
             return;
         };
         form.set_exceptions(&self.known);
-        if let Some(ev) = form.poll(&rt, &self.repaint) {
+        let ev = form.poll(&rt, &self.repaint);
+        self.take_form_changes(ev.is_some());
+        if let Some(ev) = ev {
             self.signed_in(ev);
         }
     }
@@ -4560,9 +5333,11 @@ impl eframe::App for App {
     /// covered alerts went unnoticed and a device that finished signing in got no cameras
     /// until the window came back. A pass without a `ui` now does that upkeep here.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_event_clips();
         let reported = ctx.input(|i| i.viewport().visible()) == Some(false);
         let work = self.unseen.logic(reported);
-        match (work.upkeep, self.hidden) {
+        // (One redraw that came late is not worth a line.)
+        match (work.release, self.hidden) {
             (true, None) => {
                 log::debug!("window out of sight: carrying on without drawing");
                 self.hidden = Some((
@@ -4571,7 +5346,7 @@ impl eframe::App for App {
                     self.sound_packets(),
                 ));
             }
-            (false, Some((since, bytes, sound))) => {
+            (_, Some((since, bytes, sound))) if !work.upkeep => {
                 self.hidden = None;
                 let line = format!(
                     "window shown again after {} s out of sight: {:.1} MB of video and sound \
@@ -4592,6 +5367,8 @@ impl eframe::App for App {
         }
         if work.upkeep {
             self.frame_without_ui(ctx, work.release);
+            // (eframe draws a hidden window too when asked for a picture of it.)
+            self.maybe_screenshot(ctx);
         }
         // Come back twice a second whatever else happens: a pass that turns out to have
         // no `ui` must be followed by one that does the upkeep, and what goes by the
@@ -4600,12 +5377,13 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.unseen.ui();
+        let release = self.unseen.ui();
         let ctx = ui.ctx().clone();
         self.poll_devices();
         // The sign-in form: the whole window when nothing is signed in, else a window over
         // the app (Add device).
         if self.login.is_some() && !self.login_window {
+            self.users.retain(&ctx, |_| false);
             self.maybe_screenshot(&ctx);
             let ev = egui::CentralPanel::default()
                 .show(ui, |ui| self.login_form(ui))
@@ -4640,6 +5418,7 @@ impl eframe::App for App {
         if !ctx.egui_wants_keyboard_input()
             && !self.settings_open
             && self.confirm.is_none()
+            && !self.camera_asked()
             && !egui::Popup::is_any_open(&ctx)
         {
             // The arrows turn a pan/tilt camera shown alone instead. In the grid they
@@ -4661,8 +5440,13 @@ impl eframe::App for App {
                     i.key_pressed(egui::Key::ArrowDown),
                 )
             });
-            if self.arrangement.is_focused() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.arrangement.unfocus();
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                if self.arrangement.is_focused() {
+                    self.arrangement.unfocus();
+                }
+                if let Some(pb) = &mut self.playback {
+                    pb.leave_reel();
+                }
             }
             // I / O mark a clip in playback.
             if self.playback_on {
@@ -4679,7 +5463,7 @@ impl eframe::App for App {
             }
             // ↑ / ↓ step through the events in playback (↑ = later, as in the list).
             if self.playback_on && (up || down) {
-                let rows = self.event_rows();
+                let rows = self.visible_rows();
                 if let Some(pb) = &mut self.playback {
                     pb.step_event(&rows, up);
                 }
@@ -4695,12 +5479,14 @@ impl eframe::App for App {
             self.enter_playback();
         }
         let mut actions = Vec::new();
-        self.before_drawing(&ctx, true);
+        self.before_drawing(&ctx, release);
         if !self.flash.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         self.show_confirm(&ctx);
+        self.show_siren_question(&ctx);
+        self.show_ptz_question(&ctx);
         if self.settings_open {
             self.settings_page(ui);
             if self.screenshot.is_some() {
@@ -4710,16 +5496,21 @@ impl eframe::App for App {
             self.maybe_screenshot(&ctx);
             return;
         }
+        // (A change already asked for is still made.)
+        self.camera_settings = None;
+        self.storage = Default::default();
+        self.clocks.leave();
+        self.sync_users(&ctx, false);
         if self.playback_on {
             let cams = self.cameras();
             let rows = self.visible_rows();
-            let event_rows = self.event_rows();
             if let Some(pb) = &mut self.playback {
                 pb.update(&cams, self.rt.handle(), &self.repaint);
                 egui::Panel::bottom("timeline").show(ui, |ui| {
                     ui.add_space(4.0);
-                    pb.controls(ui, &event_rows);
+                    pb.controls(ui, &rows);
                     ui.add_space(2.0);
+                    pb.reel_bar(ui);
                     pb.timeline(ui, &rows);
                     ui.add_space(4.0);
                 });
@@ -4732,8 +5523,13 @@ impl eframe::App for App {
                 .default_size(200.0)
                 .show(ui, |ui| self.sidebar(ui, &mut actions));
         }
+        if !self.panel_open
+            && let Some(pb) = &mut self.playback
+        {
+            pb.event_list_closed();
+        }
         if self.panel_open {
-            let rows = self.event_rows();
+            let rows = self.visible_rows();
             egui::Panel::right("events")
                 .resizable(true)
                 .default_size(260.0)
@@ -4762,15 +5558,7 @@ impl eframe::App for App {
         if let Some((key, a, b)) = self.playback.as_mut().and_then(|pb| pb.clip_request.take()) {
             self.save_clip(key.as_deref(), crate::clips::Span::Range(a, b));
         }
-        // An event was picked (list, timeline, ↑/↓): show its camera alone.
-        if let Some(k) = self
-            .playback
-            .as_mut()
-            .and_then(|pb| pb.focus_request.take())
-            && self.playback_on
-        {
-            self.arrangement.focus_on(&k);
-        }
+        self.show_picked();
         egui::CentralPanel::no_frame()
             .frame(egui::Frame::NONE.fill(Color32::from_gray(12)))
             .show(ui, |ui| self.grid(ui, &mut actions));
@@ -4784,6 +5572,11 @@ impl eframe::App for App {
 
         for a in actions {
             match a {
+                Action::CameraSettings(k) => {
+                    self.camera_view.camera = Some(k);
+                    self.settings_section = settings_ui::Section::Cameras;
+                    self.settings_open = true;
+                }
                 Action::Swap(a, b) => self.arrangement.swap(a, b),
                 Action::ToggleAlone(k) => {
                     if self.arrangement.is_focused() {
@@ -4975,10 +5768,7 @@ mod tests {
     /// What `logic` is told after each pass: `u` = a pass with a `ui`, `l` = one without.
     /// The first `logic` of the run comes with a `ui`, like any visible window.
     fn unseen_after(passes: &str, reported: bool) -> Vec<UnseenWork> {
-        let mut unseen = Unseen {
-            ui_ran: true,
-            passes: 0,
-        };
+        let mut unseen = Unseen::default();
         passes
             .chars()
             .map(|pass| {
@@ -5005,6 +5795,33 @@ mod tests {
     };
 
     #[test]
+    fn a_restarted_pipeline_is_counted_from_its_start() {
+        let key: ChannelKey = "192.0.2.10:9000/ch0#sd".into();
+        let running = |bytes| {
+            let tile = Tile::new(1, "Camera".into());
+            tile.set_bytes(bytes);
+            let r = Running {
+                tile,
+                hidden_since: None,
+            };
+            HashMap::from([(key.clone(), r)])
+        };
+        let mut b = Bandwidth::default();
+        let mut sample = |r: &HashMap<ChannelKey, Running>| {
+            b.since = Some(Instant::now() - Duration::from_secs(2));
+            b.sample(r);
+            b.received
+        };
+        let first = running(1_000);
+        assert_eq!(sample(&first), 1_000);
+        first[&key].tile.set_bytes(1_500);
+        assert_eq!(sample(&first), 1_500);
+        // Restarted: less than before, then more.
+        assert_eq!(sample(&running(400)), 1_900);
+        assert_eq!(sample(&running(900)), 2_800);
+    }
+
+    #[test]
     fn a_window_that_is_drawn_leaves_the_upkeep_to_ui() {
         assert_eq!(unseen_after("uuuu", false), [IDLE; 4]);
     }
@@ -5025,6 +5842,36 @@ mod tests {
         // missed upkeep is made up, but a pan/tilt move being held is not cut.
         assert_eq!(unseen_after("ulu", false), [IDLE, IDLE, UPKEEP]);
         assert_eq!(unseen_after("uluu", false)[3], IDLE);
+    }
+
+    /// Whether a control held since the first pass is still held after `passes`: what
+    /// `release_if_unseen` of the pan/tilt pad and of talk does.
+    fn still_held_after(passes: &str) -> bool {
+        let mut unseen = Unseen::default();
+        let (mut seen, mut held) = (false, true);
+        let mut let_go = |seen: &mut bool| held &= std::mem::replace(seen, false);
+        for (i, pass) in passes.chars().enumerate() {
+            if unseen.logic(false).release {
+                let_go(&mut seen);
+            }
+            if pass == 'u' {
+                // Nothing was held before the first pass drew it.
+                if unseen.ui() && i > 0 {
+                    let_go(&mut seen);
+                }
+                seen = true;
+            }
+        }
+        held
+    }
+
+    #[test]
+    fn two_late_redraws_do_not_let_go_of_a_held_control() {
+        assert!(still_held_after("uuuu"));
+        assert!(still_held_after("ulluu"));
+        assert!(still_held_after("ulluullu"));
+        // Out of sight for good.
+        assert!(!still_held_after("ullll"));
     }
 
     #[test]
@@ -5063,17 +5910,44 @@ mod tests {
         let c = Confirm {
             prefix: "192.0.2.10:9000/".into(),
             title: "Garage (192.0.2.10)".into(),
-            remove: true,
+            what: Ask::Remove,
         };
         let (q, detail, verb) = c.text();
         assert_eq!(q, "Remove Garage (192.0.2.10)?");
         assert!(detail.contains("keychain") && detail.contains("layouts"));
         assert_eq!(verb, "Remove");
-        let c = Confirm { remove: false, ..c };
+        let c = Confirm {
+            what: Ask::SignOut,
+            ..c
+        };
         let (q, detail, verb) = c.text();
         assert_eq!(q, "Sign out of Garage (192.0.2.10)?");
         assert!(detail.contains("keychain") && detail.contains("stays listed"));
         assert_eq!(verb, "Sign out");
+        let c = Confirm {
+            what: Ask::Restart,
+            ..c
+        };
+        let (q, detail, verb) = c.text();
+        assert_eq!(q, "Restart Garage (192.0.2.10)?");
+        assert!(detail.contains("records nothing"));
+        assert_eq!(verb, "Restart");
+        let c = Confirm {
+            what: Ask::SetClock(crate::device_clock::Jump { by: 754, offset: 0 }),
+            ..c
+        };
+        let (q, detail, verb) = c.text();
+        assert_eq!(q, "Set the clock of Garage (192.0.2.10)?");
+        assert!(detail.contains("12 min 34 s forward"));
+        assert_eq!(verb, "Set the clock");
+        let c = Confirm {
+            what: Ask::DeleteUser("anna".into()),
+            ..c
+        };
+        let (q, detail, verb) = c.text();
+        assert_eq!(q, "Delete the user anna from Garage (192.0.2.10)?");
+        assert!(detail.contains("any app"));
+        assert_eq!(verb, "Delete");
     }
 
     #[test]

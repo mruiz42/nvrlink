@@ -1,6 +1,8 @@
 //! The full-screen Settings page: a section list on the left, the section on the right.
 //! Changes apply immediately; the app saves them with the window state.
 
+use std::time::Duration;
+
 use eframe::egui::{self, Color32, RichText, vec2};
 
 use detect::{MODELS, ModelSpec};
@@ -19,6 +21,7 @@ use crate::settings::{
 pub enum Section {
     #[default]
     Account,
+    Cameras,
     Video,
     Display,
     Alerts,
@@ -32,6 +35,7 @@ impl Section {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "account" | "devices" => Section::Account,
+            "cameras" => Section::Cameras,
             "video" => Section::Video,
             "display" => Section::Display,
             "alerts" => Section::Alerts,
@@ -42,8 +46,9 @@ impl Section {
         })
     }
 
-    const ALL: [Section; 7] = [
+    const ALL: [Section; 8] = [
         Section::Account,
+        Section::Cameras,
         Section::Video,
         Section::Display,
         Section::Alerts,
@@ -54,6 +59,7 @@ impl Section {
     fn label(self) -> &'static str {
         match self {
             Section::Account => "Devices",
+            Section::Cameras => "Cameras",
             Section::Video => "Video",
             Section::Display => "Display",
             Section::Alerts => "Alerts",
@@ -80,8 +86,13 @@ pub struct Context<'a> {
     pub models: ModelsView,
     /// What each camera last reported about PTZ and talk, by camera key.
     pub detected: &'a std::collections::HashMap<String, Detected>,
-    /// The cameras "Always watch" looks at, with what each costs in cores (0.05 = 5 %).
-    pub watched: Vec<(String, f32)>,
+    /// The cameras set to "Always watch", with what each costs in cores (0.05 = 5 %), or
+    /// why it isn't watched now.
+    pub watched: Vec<(String, Result<f32, &'static str>)>,
+    /// How many more there are on devices that aren't signed in.
+    pub watched_elsewhere: usize,
+    /// The event clips on this computer.
+    pub event_clips: crate::event_clips::Usage,
 }
 
 /// What a camera last said it can do (None: not asked yet).
@@ -132,6 +143,12 @@ pub struct DeviceRow {
     pub encryption: Option<bc::bc_protocol::Encryption>,
     /// The user allowed it to connect without encryption (remembered exception).
     pub unencrypted_allowed: bool,
+    /// Its disks or card (connected devices only).
+    pub storage: Option<crate::storage::Reading>,
+    /// How restarting it went, if that was asked for.
+    pub restart: Option<crate::restart::Outcome>,
+    /// Its clock (connected devices only).
+    pub clock: Option<crate::device_clock::Reading>,
 }
 
 /// How a device's encryption is listed, with the tooltip that explains it; `None` when not
@@ -191,8 +208,26 @@ pub enum Action {
     Remove(String),
     /// Open the Add device window.
     AddDevice,
+    /// Restart a device (key prefix).
+    Restart(String),
+    /// Show a device's users, or stop showing them (key prefix).
+    Users(String),
+    /// Ask the device for its users again (key prefix).
+    ReadUsers(String),
+    /// Delete the named user of a device (key prefix).
+    DeleteUser(String, String),
+    /// Add the user, or change the password, that the form is filled in for.
+    SendUserForm,
+    /// Read a device's disks again (key prefix).
+    ReadStorage(String),
+    /// Read a device's clock again (key prefix).
+    ReadClock(String),
+    /// Set a device's clock (key prefix), with its jump if that is to be asked about first.
+    SetClock(String, Option<crate::device_clock::Jump>),
     /// Drop the device's encryption exception (key prefix).
     ForgetUnencrypted(String),
+    /// Delete the event clips on this computer.
+    ClearEventClips,
     /// Drop every camera's HD/SD pin, so all follow the Stream quality setting.
     ClearPins,
     /// Pin a camera to HD or SD, or (`None`) let it follow the Stream quality setting.
@@ -203,13 +238,16 @@ pub enum Action {
 
 const ACCENT: Color32 = Color32::from_rgb(64, 156, 255);
 /// The tiles' "not encrypted" orange.
-const WARNING_TEXT: Color32 = Color32::from_rgb(255, 180, 90);
+pub(crate) const WARNING_TEXT: Color32 = Color32::from_rgb(255, 180, 90);
 
 pub fn show(
     ui: &mut egui::Ui,
     section: &mut Section,
     s: &mut Settings,
     cx: &Context,
+    camera_view: &mut crate::camera_settings_ui::View,
+    camera_settings: Option<&mut crate::camera_settings::CameraSettings>,
+    users: &mut crate::users::Users,
 ) -> Option<Action> {
     let mut action = None;
     ui.add_space(10.0);
@@ -255,7 +293,13 @@ pub fn show(
                     ui.set_max_width(640.0);
                     ui.add_space(4.0);
                     match section {
-                        Section::Account => account(ui, &mut s.controls, cx, &mut action),
+                        Section::Account => account(ui, &mut s.controls, cx, users, &mut action),
+                        Section::Cameras => crate::camera_settings_ui::show(
+                            ui,
+                            camera_view,
+                            cx.cameras,
+                            camera_settings,
+                        ),
                         Section::Video => video(ui, s, cx, &mut action),
                         Section::Display => display(ui, s),
                         Section::Alerts => alerts(ui, s, cx),
@@ -269,16 +313,16 @@ pub fn show(
     action
 }
 
-fn title(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn title(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(18.0).strong());
     ui.add_space(6.0);
 }
 
-fn help(ui: &mut egui::Ui, text: &str) {
+pub(crate) fn help(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).weak().size(12.5));
 }
 
-fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn group(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style())
         .inner_margin(12.0)
         .corner_radius(6.0)
@@ -296,7 +340,13 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, description: &str) {
     ui.add_space(4.0);
 }
 
-fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mut Option<Action>) {
+fn account(
+    ui: &mut egui::Ui,
+    controls: &mut Controls,
+    cx: &Context,
+    users: &mut crate::users::Users,
+    action: &mut Option<Action>,
+) {
     title(ui, "Devices");
     group(ui, |ui| {
         if cx.files_only {
@@ -353,8 +403,27 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
                     if clicked.is_some() {
                         *action = clicked;
                     }
+                    if let RowState::Connected = d.state {
+                        restart_button(ui, d, action);
+                        if ui
+                            .button("Users…")
+                            .on_hover_text("Who can sign in to this device")
+                            .clicked()
+                        {
+                            *action = Some(Action::Users(d.prefix.clone()));
+                        }
+                    }
                 });
             });
+            if let Some(reading) = &d.clock {
+                device_clock(ui, &d.prefix, reading, action);
+            }
+            if let Some(reading) = &d.storage
+                && storage(ui, &d.prefix, reading)
+            {
+                *action = Some(Action::ReadStorage(d.prefix.clone()));
+            }
+            crate::users_ui::show(ui, users, &d.prefix, d.encryption, action);
             if d.unencrypted_allowed {
                 ui.indent(("exception", &d.prefix), |ui| {
                     ui.horizontal(|ui| {
@@ -395,6 +464,157 @@ fn account(ui: &mut egui::Ui, controls: &mut Controls, cx: &Context, action: &mu
     if !cx.cameras.is_empty() {
         control_overrides(ui, controls, cx);
     }
+}
+
+/// The Restart button of a connected device, and how the last restart went.
+fn restart_button(ui: &mut egui::Ui, d: &DeviceRow, action: &mut Option<Action>) {
+    use crate::restart::{Outcome, TAKES};
+    match &d.restart {
+        Some(Outcome::Sending) => {
+            ui.spinner();
+            return;
+        }
+        Some(Outcome::Restarting(at)) => {
+            ui.weak("restarting…");
+            ui.ctx()
+                .request_repaint_after(TAKES.saturating_sub(at.elapsed()));
+            return;
+        }
+        Some(Outcome::Failed(_)) | None => {}
+    }
+    if ui
+        .button("Restart…")
+        .on_hover_text("Restart the device itself (asks first)")
+        .clicked()
+    {
+        *action = Some(Action::Restart(d.prefix.clone()));
+    }
+    if let Some(Outcome::Failed(why)) = &d.restart {
+        ui.colored_label(ERROR_TEXT, "Not restarted")
+            .on_hover_text(why);
+    }
+}
+
+/// A device's clock, under its row, running.
+fn device_clock(
+    ui: &mut egui::Ui,
+    prefix: &str,
+    reading: &crate::device_clock::Reading,
+    action: &mut Option<Action>,
+) {
+    let again = |ui: &mut egui::Ui, action: &mut Option<Action>| {
+        if ui
+            .small_button("⟳")
+            .on_hover_text("Read the clock again")
+            .clicked()
+        {
+            *action = Some(Action::ReadClock(prefix.to_owned()));
+        }
+    };
+    ui.indent(("clock", prefix), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let Some(c) = &reading.clock else {
+                match &reading.failed {
+                    Some(why) => {
+                        ui.weak("Clock: the device doesn't say").on_hover_text(why);
+                        again(ui, action);
+                    }
+                    None => {
+                        ui.weak("Clock: reading…");
+                    }
+                }
+                return;
+            };
+            // It shows seconds.
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            let zone = match c.computer_zone() {
+                Some(here) => format!("{}, here {here}", c.zone_text()),
+                None => c.zone_text(),
+            };
+            ui.weak(format!("Clock: {} ({zone})", c.text()))
+                .on_hover_text("The time the device writes into the picture and its recordings");
+            again(ui, action);
+            if let Some(off) = c.off_by() {
+                ui.colored_label(WARNING_TEXT, format!("⚠ {off}"))
+                    .on_hover_text("Compared with this computer's clock, zones taken into account");
+            }
+            if let Some(zone) = c.wrong_zone() {
+                ui.colored_label(WARNING_TEXT, format!("⚠ its zone is set to {zone}"))
+                    .on_hover_text(
+                        "It shows the time here, but not the time of the zone set in it. nvrlink \
+                         goes by what it shows. You can change the zone in Reolink's app.",
+                    );
+            }
+            if reading.busy {
+                ui.spinner();
+                return;
+            }
+            let button = egui::Button::new("Set to this computer's time").small();
+            let clicked = ui
+                .add_enabled(!c.view_only, button)
+                .on_hover_text(
+                    "Sets only the clock. The device keeps its own zone, so it shows the right \
+                     time there.",
+                )
+                .on_disabled_hover_text("The user you are signed in as may not change it")
+                .clicked();
+            if clicked {
+                *action = Some(Action::SetClock(prefix.to_owned(), c.big_jump()));
+            }
+            if let Some(why) = &reading.failed {
+                ui.colored_label(ERROR_TEXT, "Not set").on_hover_text(why);
+            }
+        });
+    });
+}
+
+/// A device's disks, under its row. True when they are to be read again.
+fn storage(ui: &mut egui::Ui, prefix: &str, reading: &crate::storage::Reading) -> bool {
+    use crate::storage::Reading;
+    let again = |ui: &mut egui::Ui| {
+        ui.small_button("⟳")
+            .on_hover_text("Read the storage again")
+            .clicked()
+    };
+    ui.indent(("storage", prefix), |ui| match reading {
+        Reading::Waiting => {
+            ui.weak("Storage: reading…");
+            false
+        }
+        Reading::Failed(why) => {
+            ui.horizontal(|ui| {
+                ui.weak("Storage: the device doesn't say")
+                    .on_hover_text(why);
+                again(ui)
+            })
+            .inner
+        }
+        Reading::Is(disks) if disks.is_empty() => {
+            ui.horizontal(|ui| {
+                ui.colored_label(WARNING_TEXT, "⚠ It lists no disk or card to record on");
+                again(ui)
+            })
+            .inner
+        }
+        Reading::Is(disks) => {
+            let mut clicked = false;
+            for (i, (d, name)) in disks.iter().zip(crate::storage::names(disks)).enumerate() {
+                ui.horizontal(|ui| {
+                    ui.weak(format!("{name}: {}", d.space())).on_hover_text(
+                        "A full one is normal when the device records over its oldest footage.",
+                    );
+                    if let Some(p) = d.problem() {
+                        ui.colored_label(WARNING_TEXT, format!("⚠ {p}"));
+                    }
+                    if i == 0 {
+                        clicked = again(ui);
+                    }
+                });
+            }
+            clicked
+        }
+    })
+    .inner
 }
 
 /// Settings → Devices → Controls: per camera, whether the PTZ pad and the mic button show.
@@ -546,6 +766,79 @@ fn video(ui: &mut egui::Ui, s: &mut Settings, cx: &Context, action: &mut Option<
             help(ui, "Turned off with --hw off for this session.");
         }
     });
+    event_clips(ui, &mut s.event_clips, &cx.event_clips, action);
+}
+
+/// Keeping event clips on this computer: the switch, how much, where, and deleting them.
+fn event_clips(
+    ui: &mut egui::Ui,
+    s: &mut crate::settings::EventClips,
+    usage: &crate::event_clips::Usage,
+    action: &mut Option<Action>,
+) {
+    title(ui, "Event clips on this computer");
+    group(ui, |ui| {
+        toggle(
+            ui,
+            &mut s.on,
+            "Keep event clips on this computer",
+            "While you look at a day in playback, its events are downloaded from the recorder in \
+             the background, with a few seconds before and after. Picking one then plays it at \
+             once.",
+        );
+        help(
+            ui,
+            "The clips are camera footage with sound. They are not encrypted: anyone who can \
+             open your files on this computer can watch them, without the recorder's password.",
+        );
+        if let Some(dir) = &usage.dir {
+            help(ui, &format!("Folder: {}", dir.display()));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Use at most");
+            egui::ComboBox::from_id_salt("event_clips_size")
+                .selected_text(format!("{} GB", s.size_gb))
+                .show_ui(ui, |ui| {
+                    for gb in crate::event_clips::SIZES {
+                        ui.selectable_value(&mut s.size_gb, gb, format!("{gb} GB"));
+                    }
+                });
+        });
+        help(
+            ui,
+            "When it is full, the clips not watched for longest are deleted first. Removing a \
+             device deletes its clips.",
+        );
+        ui.horizontal(|ui| {
+            if usage.failed {
+                ui.label("This folder can't be used, so no clips are kept.");
+                return;
+            }
+            ui.label(event_clips_text(usage));
+            let clear = ui.add_enabled(usage.clips > 0, egui::Button::new("Clear…"));
+            if clear.clicked() {
+                *action = Some(Action::ClearEventClips);
+            }
+        });
+        if !s.on && usage.clips > 0 {
+            help(ui, "These stay until you clear them.");
+        }
+    });
+}
+
+/// How much the event clips take.
+fn event_clips_text(u: &crate::event_clips::Usage) -> String {
+    if u.clips == 0 {
+        return "No clips kept".into();
+    }
+    let size = if u.bytes >= 1_000_000_000 {
+        format!("{:.1} GB", u.bytes as f64 / 1e9)
+    } else {
+        format!("{} MB", u.bytes.div_ceil(1_000_000))
+    };
+    let s = if u.clips == 1 { "" } else { "s" };
+    format!("{} clip{s}, {size}", u.clips)
 }
 
 /// Person, vehicle, animal and any-motion switches, in the kinds' colours.
@@ -722,7 +1015,7 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
     });
 }
 
-/// The changelog built into the app: this version open, the others folded.
+/// The short notes built into the app: this version open, the others folded.
 fn whats_new(ui: &mut egui::Ui) {
     title(ui, "What's new");
     help(ui, "What changed in each version of nvrlink, newest first.");
@@ -757,6 +1050,10 @@ fn whats_new(ui: &mut egui::Ui) {
         ui.add_space(4.0);
     }
     ui.add_space(6.0);
+    ui.hyperlink_to(
+        "Full changelog",
+        "https://github.com/mruiz42/nvrlink/blob/main/CHANGELOG.md",
+    );
     ui.hyperlink_to(
         "All releases and downloads",
         "https://github.com/mruiz42/nvrlink/releases",
@@ -1026,25 +1323,32 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
 
     group(ui, |ui| {
         ui.label(RichText::new("Always watch").size(14.0));
-        if cx.watched.is_empty() {
+        if cx.watched.is_empty() && cx.watched_elsewhere == 0 {
             help(
                 ui,
                 "No camera is watched. Turn it on per camera in the Tune AI tab of the \
                  right panel, for cameras whose own motion detection misses things.",
             );
         } else {
-            let total: f32 = cx.watched.iter().map(|(_, c)| c).sum();
-            ui.label(format!(
-                "{} camera{}, {} of one core",
-                cx.watched.len(),
-                if cx.watched.len() == 1 { "" } else { "s" },
-                crate::tune_ui::percent_of_core(total)
-            ));
-            for (name, cpu) in &cx.watched {
-                help(
-                    ui,
-                    &format!("{name}: {}", crate::tune_ui::percent_of_core(*cpu)),
-                );
+            let costs: Vec<f32> = cx.watched.iter().filter_map(|(_, c)| c.ok()).collect();
+            ui.label(match costs.len() {
+                0 => "No camera is watched now".to_owned(),
+                n => format!(
+                    "{n} camera{} watched now, {} of one core",
+                    if n == 1 { "" } else { "s" },
+                    crate::tune_ui::percent_of_core(costs.iter().sum())
+                ),
+            });
+            for (name, cost) in &cx.watched {
+                let what = match cost {
+                    Ok(cpu) => crate::tune_ui::percent_of_core(*cpu),
+                    Err(why) => format!("not watched, {why}"),
+                };
+                help(ui, &format!("{name}: {what}"));
+            }
+            if cx.watched_elsewhere > 0 {
+                let n = cx.watched_elsewhere;
+                help(ui, &format!("{n} more on devices that aren't signed in"));
             }
             help(
                 ui,
@@ -1058,18 +1362,21 @@ fn labels(ui: &mut egui::Ui, l: &mut Labels, cx: &Context, action: &mut Option<A
         ui.horizontal(|ui| {
             ui.label("CPU threads for the detector");
             let auto = detect::auto_threads();
-            let text = match l.threads {
+            // (A higher number in a hand-edited file is used as the most there is.)
+            let mut threads = l.threads.min(crate::settings::MAX_THREADS);
+            let text = match threads {
                 0 => format!("Auto ({auto})"),
                 n => n.to_string(),
             };
             egui::ComboBox::from_id_salt("detector-threads")
                 .selected_text(text)
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut l.threads, 0, format!("Auto ({auto})"));
+                    ui.selectable_value(&mut threads, 0, format!("Auto ({auto})"));
                     for n in 1..=crate::settings::MAX_THREADS {
-                        ui.selectable_value(&mut l.threads, n, n.to_string());
+                        ui.selectable_value(&mut threads, n, n.to_string());
                     }
                 });
+            l.threads = threads;
         });
         help(
             ui,

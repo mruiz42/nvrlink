@@ -74,10 +74,18 @@ impl MotionData {
 				Err(e) => return Err(Error::from(e)),
 			}
 		}
-		if let Some(last) = results.last() {
-			self.last_update = *last;
+		for status in &results {
+			self.note(*status);
 		}
 		Ok(results)
+	}
+
+	/// Remember the state. nvrlink patch: an alarm about something else says nothing about
+	/// motion, so it leaves the known state alone.
+	fn note(&mut self, status: MotionStatus) {
+		if !matches!(status, MotionStatus::NoChange(_)) {
+			self.last_update = status;
+		}
 	}
 
 	/// Await a new motion event
@@ -89,7 +97,7 @@ impl MotionData {
 			Ok(*last)
 		} else if let Some(motion) = self.rx.recv().await {
 			let motion = motion?;
-			self.last_update = motion;
+			self.note(motion);
 			Ok(motion)
 		} else {
 			Err(Error::Other("Motion dropped"))
@@ -100,8 +108,9 @@ impl MotionData {
 	///
 	/// It must be stopped for at least the given duration
 	pub async fn await_stop(&mut self, duration: Duration) -> Result<()> {
-		let motions = self.consume_motion_events()?;
-		let mut last_motion = motions.last().copied();
+		self.consume_motion_events()?;
+		// nvrlink patch: it may be in that state already.
+		let mut last_motion = Some(self.last_update);
 		loop {
 			if let Some(MotionStatus::Stop(time)) = last_motion {
 				// In stop state
@@ -141,8 +150,9 @@ impl MotionData {
 	///
 	/// The motion must have a minimum duration as given
 	pub async fn await_start(&mut self, duration: Duration) -> Result<()> {
-		let motions = self.consume_motion_events()?;
-		let mut last_motion = motions.last().copied();
+		self.consume_motion_events()?;
+		// nvrlink patch: it may be in that state already.
+		let mut last_motion = Some(self.last_update);
 		loop {
 			if let Some(MotionStatus::Start(time)) = last_motion {
 				// In start state
@@ -174,6 +184,12 @@ impl MotionData {
 			last_motion = Some(self.next_motion().await?);
 		}
 	}
+}
+
+/// Whether an alarm event says something is moving, or that the AI sees something.
+fn is_motion(event: &AlarmEvent) -> bool {
+	let says = |what: &str| !matches!(what, "" | "none");
+	says(&event.status) || event.ai_type.as_deref().is_some_and(says)
 }
 
 impl BcCamera {
@@ -219,13 +235,12 @@ impl BcCamera {
 	/// This returns a data structure which can be used to
 	/// query motion events
 	pub async fn listen_on_motion(&self) -> Result<MotionData> {
-		self.start_motion_query().await?;
-
 		let connection = self.get_connection();
 
 		// After start_motion_query (MSG_ID 31) the camera sends motion messages
 		// when whenever motion is detected.
 		let (tx, rx) = channel(20);
+		let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
 		let mut set = JoinSet::new();
 		let channel_id = self.channel_id;
@@ -236,6 +251,7 @@ impl BcCamera {
 				_ = thread_cancel.cancelled() => Result::Ok(()),
 				v = async {
 					let mut sub = connection.subscribe_to_id(MSG_ID_MOTION).await?;
+					let _ = ready_tx.send(());
 
 					loop {
 						tokio::task::yield_now().await;
@@ -254,13 +270,7 @@ impl BcCamera {
 									let mut result = MotionStatus::NoChange(Instant::now());
 									for alarm_event in &alarm_event_list.alarm_events {
 										if alarm_event.channel_id == channel_id {
-											if alarm_event.status != "none"
-												|| alarm_event
-													.ai_type
-													.as_ref()
-													.map(|ai_type| ai_type != "none")
-													.unwrap_or(false)
-											{
+											if is_motion(alarm_event) {
 												result = MotionStatus::Start(Instant::now());
 												break;
 											} else {
@@ -278,7 +288,10 @@ impl BcCamera {
 							Err(e) => Err(e),
 						};
 
-						if tx.send(status).await.is_err() {
+						// nvrlink patch: an error is the last thing to report. It went on
+						// reporting the same one.
+						let end = status.is_err();
+						if tx.send(status).await.is_err() || end {
 							// Motion receiver has been dropped
 							break;
 						}
@@ -288,13 +301,18 @@ impl BcCamera {
 			}
 		});
 
-		Ok(MotionData {
+		let data = MotionData {
 			handle: set,
 			cancel,
 			rx,
 			last_update: MotionStatus::NoChange(Instant::now()),
 			rt_handle: tokio::runtime::Handle::current(),
-		})
+		};
+		// nvrlink patch: ask only once we listen. The camera may report right behind its
+		// answer, and that report was missed.
+		ready_rx.await.map_err(|_| Error::DroppedConnection)?;
+		self.start_motion_query().await?;
+		Ok(data)
 	}
 }
 
@@ -1064,5 +1082,92 @@ mod tests {
 		.expect("did not hang")
 		.expect_err("should fail");
 		assert!(matches!(err, Error::Other(_)));
+	}
+
+	/// nvrlink patch: an alarm about something else says nothing about motion.
+	#[tokio::test]
+	async fn an_unrelated_alarm_keeps_the_known_state() {
+		let (tx, rx) = channel::<Result<MotionStatus>>(4);
+		let mut md = MotionData::test_new(rx);
+		tx.send(Ok(MotionStatus::Start(Instant::now()))).await.unwrap();
+		tx.send(Ok(MotionStatus::NoChange(Instant::now()))).await.unwrap();
+		assert_eq!(md.motion_detected().expect("ok"), Some(true));
+		tx.send(Ok(MotionStatus::NoChange(Instant::now()))).await.unwrap();
+		md.next_motion().await.expect("ok");
+		assert_eq!(md.motion_detected().expect("ok"), Some(true));
+	}
+
+	/// nvrlink patch: waiting for a state the camera is known to be in already.
+	#[tokio::test]
+	async fn awaiting_the_state_it_is_in_returns_at_once() {
+		let (tx, rx) = channel::<Result<MotionStatus>>(4);
+		let mut md = MotionData::test_new(rx);
+		let soon = Duration::from_millis(300);
+		tx.send(Ok(MotionStatus::Start(Instant::now()))).await.unwrap();
+		assert_eq!(md.motion_detected().expect("ok"), Some(true));
+		tokio::time::timeout(soon, md.await_start(Duration::ZERO))
+			.await
+			.expect("in time")
+			.expect("ok");
+		tx.send(Ok(MotionStatus::Stop(Instant::now()))).await.unwrap();
+		assert_eq!(md.motion_detected().expect("ok"), Some(false));
+		tokio::time::timeout(soon, md.await_stop(Duration::ZERO))
+			.await
+			.expect("in time")
+			.expect("ok");
+	}
+
+	/// nvrlink patch: an alarm event with an empty status is not motion.
+	#[test]
+	fn an_empty_status_is_not_motion() {
+		let event = |status: &str, ai: Option<&str>| AlarmEvent {
+			channel_id: 0,
+			status: status.to_string(),
+			ai_type: ai.map(str::to_string),
+			..Default::default()
+		};
+		assert!(!is_motion(&event("", None)));
+		assert!(!is_motion(&event("none", Some(""))));
+		assert!(!is_motion(&event("none", Some("none"))));
+		assert!(is_motion(&event("MD", None)));
+		assert!(is_motion(&event("none", Some("people"))));
+	}
+
+	/// nvrlink patch: the first push can come right behind the camera's "yes", and the
+	/// listener ends with the connection instead of reporting the same error for ever.
+	#[tokio::test]
+	async fn the_first_push_counts_and_the_listener_ends_with_the_connection() {
+		use crate::bc_protocol::connection::mock::MockInjector;
+		let injector = std::sync::Arc::new(std::sync::OnceLock::<MockInjector>::new());
+		let pusher = injector.clone();
+		let mock = MockConnection::new()
+			.expect_msg(MSG_ID_MOTION_REQUEST)
+			.reply_with(move |req| {
+				push_motion_start(pusher.get().expect("set below"), 0);
+				reply_200_empty(req)
+			})
+			.build()
+			.await;
+		let _ = injector.set(mock.injector());
+		let cam = BcCamera::from_mock_connection(mock).await;
+		cam.test_set_ability("motion", true).await;
+		let mut md = cam.listen_on_motion().await.expect("listening");
+		let first = tokio::time::timeout(Duration::from_millis(500), md.next_motion())
+			.await
+			.expect("not missed")
+			.expect("ok");
+		assert!(matches!(first, MotionStatus::Start(_)), "{first:?}");
+
+		cam.shutdown().await.expect("shutdown");
+		drop(cam);
+		let mut errors = 0;
+		let ended = tokio::time::timeout(Duration::from_secs(2), async {
+			while let Some(r) = md.rx.recv().await {
+				errors += usize::from(r.is_err());
+			}
+		})
+		.await;
+		assert!(ended.is_ok(), "the listener goes on ({errors} errors)");
+		assert!(errors <= 1, "{errors} errors");
 	}
 }

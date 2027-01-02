@@ -66,6 +66,17 @@ fn nearest(t_ms: &[i64], t: i64) -> usize {
         .expect("a scene has frames")
 }
 
+/// The times, in ms, whose frames a check gets today.
+const CHECKED: std::ops::RangeInclusive<i64> = -1500..=2000;
+
+/// The frames 0.6.0 would have taken, each once: compared with itself, nothing in a frame
+/// moves.
+fn checked_before(t_ms: &[i64]) -> Vec<usize> {
+    let mut picks: Vec<usize> = [0, 1000, 2000].iter().map(|&t| nearest(t_ms, t)).collect();
+    picks.dedup();
+    picks
+}
+
 /// Runs one check over the frames `picks` of `scene`.
 fn check(d: &Detector, scene: &Scene, picks: &[usize], cfg: &CheckConfig) -> Outcome {
     let frames: Vec<CheckFrame> = picks
@@ -90,12 +101,9 @@ fn check(d: &Detector, scene: &Scene, picks: &[usize], cfg: &CheckConfig) -> Out
 
 /// Scores `scene` with 0.6.0's settings and with the current defaults.
 fn score_scene(d: &Detector, scene: &Scene) -> Row {
-    let before_picks: Vec<usize> = [0, 1000, 2000]
-        .iter()
-        .map(|&t| nearest(&scene.t_ms, t))
-        .collect();
+    let before_picks = checked_before(&scene.t_ms);
     let after_picks: Vec<usize> = (0..scene.t_ms.len())
-        .filter(|&i| (-1500..=2000).contains(&scene.t_ms[i]))
+        .filter(|&i| CHECKED.contains(&scene.t_ms[i]))
         .collect();
     Row {
         scene: scene.name.clone(),
@@ -148,6 +156,15 @@ fn local_scenes(dir: &Path) -> Result<Vec<Scene>, String> {
             if frames.len() != t_ms.len() || frames.len() < 2 {
                 return Err(format!(
                     "{name}: needs matching frames and t_ms, at least 2"
+                ));
+            }
+            if t_ms.iter().filter(|t| CHECKED.contains(t)).count() < 2
+                || checked_before(&t_ms).len() < 2
+            {
+                return Err(format!(
+                    "{name}: needs frames near 0 and after 500 ms, between {} and {} ms",
+                    CHECKED.start(),
+                    CHECKED.end()
                 ));
             }
             let expect = strings("expect")?
@@ -220,6 +237,13 @@ fn nearest_picks_the_closest_time() {
     assert_eq!(nearest(&t, 0), 3);
     assert_eq!(nearest(&t, 900), 5);
     assert_eq!(nearest(&t, -2000), 0);
+}
+
+#[test]
+fn a_frame_is_picked_once() {
+    assert_eq!(checked_before(&[0, 400]), [0, 1]);
+    assert_eq!(checked_before(&[-1500, -1000, 0]), [2]);
+    assert_eq!(checked_before(&[0, 1000, 2000]), [0, 1, 2]);
 }
 
 #[test]

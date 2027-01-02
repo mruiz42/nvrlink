@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use bc::bc_protocol::{BcCamera, StreamKind};
+use bc::bc_protocol::{BcCamera, StreamData, StreamKind};
 use bc::bcmedia::model::{BcMedia, VideoType};
 use video::{AudioCodec, Codec, Mp4Writer};
 
-use crate::clock::{Day, from_xml, to_xml};
+use crate::clock::{Day, FrameClock, from_xml, to_xml};
 use crate::pipeline::{LoginGuard, device_offset};
 
 /// Longest wait for a recorder reply (search, starting a download, its first data).
@@ -184,14 +184,17 @@ impl Cutter {
 
 /// Turns a download's packets into positioned items (as playback does: key frames carry
 /// Unix seconds, every frame camera microseconds).
-#[derive(Default)]
-struct Positions {
-    base: Option<(i64, u32)>,
+pub struct Positions {
+    times: FrameClock,
     last: Option<i64>,
 }
 
 impl Positions {
-    fn item(&mut self, media: BcMedia, offset: i64) -> Option<Item> {
+    pub fn new(times: FrameClock) -> Self {
+        Self { times, last: None }
+    }
+
+    fn item(&mut self, media: BcMedia) -> Option<Item> {
         let (data, key, vt, us, time) = match media {
             BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
             BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
@@ -199,11 +202,12 @@ impl Positions {
             BcMedia::Adpcm(a) => return self.audio(AudioCodec::Adpcm, a.data),
             _ => return None,
         };
-        if let (true, Some(t)) = (key, time) {
-            self.base = Some((i64::from(t), us));
+        if let (true, Some(t)) = (key, time)
+            && let Some(c) = self.times.key_frame(i64::from(t), us)
+        {
+            log::info!("clip download: frame times are {c:+} s off their recording; corrected");
         }
-        let (t, us0) = self.base?;
-        let pos = (t + offset) * 1000 + i64::from(us.wrapping_sub(us0) / 1_000);
+        let pos = self.times.position_ms(us)?;
         self.last = Some(pos);
         let codec = match vt {
             VideoType::H264 => Codec::H264,
@@ -482,6 +486,50 @@ fn place(tmp: &Path, path: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Ask the recorder for `from..=to` (device seconds, within one recording and one day). The
+/// caller holds the session's turns (`LoginGuard::replay_turn` and `download_turn`).
+pub async fn start(cam: &BcCamera, stream: StreamKind, from: i64, to: i64) -> Result<StreamData> {
+    let begin = cam.download_range(stream, to_xml(from), to_xml(to), 0);
+    let Ok(begun) = tokio::time::timeout(REQUEST, begin).await else {
+        // It may still start, with nobody to read it.
+        cam.stop_download().await;
+        bail!("starting the download timed out");
+    };
+    let (_, data) = begun.context("starting the download")?;
+    Ok(data)
+}
+
+/// The next packet of a download that can be used; `None` once everything has come.
+/// `got_any`: something has come already. Nothing is lost when this is dropped half way.
+pub async fn next(
+    data: &mut StreamData,
+    positions: &mut Positions,
+    got_any: &mut bool,
+) -> Option<Item> {
+    loop {
+        let wait = if *got_any { QUIET } else { REQUEST };
+        let media = match tokio::time::timeout(wait, data.get_data()).await {
+            Err(_) | Ok(Err(_)) => return None,
+            Ok(Ok(Err(e))) => {
+                log::debug!("clip download: bad packet: {e}");
+                continue;
+            }
+            Ok(Ok(Ok(m))) => m,
+        };
+        *got_any = true;
+        if let Some(item) = positions.item(media) {
+            return Some(item);
+        }
+    }
+}
+
+/// End a download before everything has come: the recorder would go on sending it, and it
+/// does only one at a time.
+pub async fn stop_early(cam: &BcCamera, mut data: StreamData) {
+    let _ = data.shutdown().await;
+    cam.stop_download().await;
+}
+
 /// Download `from..=to` (display seconds) into `out`. `Ok(false)`: it stopped early
 /// because the camera changed codec; a cancel returns `Ok(true)` (the caller checks it).
 async fn download_into(
@@ -520,37 +568,22 @@ async fn download_into(
             return Ok(true);
         }
         cutter.resume_after();
+        let _download = guard.download_turn().await;
         let mut data = {
             let _turn = guard.replay_turn().await;
             // Ask a second past the end: the recorder cuts at whole seconds.
-            let (_, data) = tokio::time::timeout(
-                REQUEST,
-                cam.download_range(stream, to_xml(s), to_xml((e + 1).min(to + 1)), 0),
-            )
-            .await
-            .context("starting the download timed out")?
-            .context("starting the download")?;
-            data
+            start(cam, stream, s, (e + 1).min(to + 1)).await?
         };
-        let mut positions = Positions::default();
+        let mut positions =
+            Positions::new(FrameClock::new(offset, recording_around(&recs, (s, e)), s));
         let mut got_any = false;
         loop {
             if progress.cancelled() {
-                let _ = data.shutdown().await;
+                stop_early(cam, data).await;
                 return Ok(true);
             }
-            let wait = if got_any { QUIET } else { REQUEST };
-            let media = match tokio::time::timeout(wait, data.get_data()).await {
-                Err(_) | Ok(Err(_)) => break,
-                Ok(Ok(Err(e))) => {
-                    log::debug!("clip download: bad packet: {e}");
-                    continue;
-                }
-                Ok(Ok(Ok(m))) => m,
-            };
-            got_any = true;
-            let Some(item) = positions.item(media, offset) else {
-                continue;
+            let Some(item) = next(&mut data, &mut positions, &mut got_any).await else {
+                break;
             };
             match cutter.push(item) {
                 Step::Wait => {}
@@ -560,10 +593,15 @@ async fn download_into(
                         if let Item::Video { pos, .. } = &i {
                             progress.set((*pos as f64 / 1000.0 - from as f64) / total);
                         }
-                        if !out.write(i)? {
-                            log::info!("clip ends early: the camera changed codec");
-                            let _ = data.shutdown().await;
-                            return Ok(false);
+                        match out.write(i) {
+                            Ok(true) => {}
+                            ended => {
+                                stop_early(cam, data).await;
+                                if ended.is_ok() {
+                                    log::info!("clip ends early: the camera changed codec");
+                                }
+                                return ended;
+                            }
                         }
                     }
                 }
@@ -572,6 +610,14 @@ async fn download_into(
         let _ = data.shutdown().await;
     }
     Ok(true)
+}
+
+/// The whole recording that piece `s..=e` (see [`pieces`]) was cut from: the device may send
+/// from its start.
+pub fn recording_around(recs: &[(i64, i64)], (s, e): (i64, i64)) -> (i64, i64) {
+    recs.iter()
+        .filter(|(a, b)| (*a..=*b).contains(&s))
+        .fold((s, e), |(s, e), &(a, b)| (s.min(a), e.max(b)))
 }
 
 /// A display-time range in the device's own time (device = display + `shift`), and the
@@ -748,7 +794,8 @@ mod tests {
         // 6 s of video from Unix 1_764_000_000; the device is an hour ahead of UTC.
         let (unix0, offset) = (1_764_000_000i64, 3600);
         let local0 = unix0 + offset;
-        let mut positions = Positions::default();
+        let mut positions =
+            Positions::new(FrameClock::new(offset, (local0, local0 + 6), local0 + 2));
         // Ask for 2.5 s – 4.5 s: written from the key frame at 2.0 s to 4.5 s.
         let mut cutter = Cutter::new(local0 * 1000 + 2500, local0 * 1000 + 4500);
         let out_path = dir.join("out.mp4");
@@ -781,7 +828,7 @@ mod tests {
             let mut block = vec![0, 0, 0, 0];
             block.extend((0..400).map(|j| if j / 40 % 2 == 0 { 0x33 } else { 0xBB }));
             let sound = BcMedia::Adpcm(BcMediaAdpcm { data: block });
-            let items = [media, sound].map(|m| positions.item(m, offset).unwrap());
+            let items = [media, sound].map(|m| positions.item(m).unwrap());
             for item in items {
                 match cutter.push(item) {
                     Step::Write(items) => {

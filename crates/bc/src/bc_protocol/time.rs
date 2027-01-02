@@ -15,6 +15,10 @@ impl BcCamera {
 	///
 	/// Get the time from the camera
 	///
+	/// The date and time are what the camera shows. The offset is its zone without
+	/// daylight saving (see [`BcCamera::set_time`]), so while that is on, the instant is
+	/// late by it.
+	///
 	/// # Returns
 	///
 	/// returns either an error or an option with the offsetted date time
@@ -203,17 +207,11 @@ impl BcCamera {
 	pub async fn set_time(&self, timestamp: OffsetDateTime) -> Result<()> {
 		self.has_ability_rw("general").await?;
 
-		// DST compensation. The camera autonomously adds `<Dst><offset/></Dst>`
-		// hours to displayed local time when the moment falls inside the
-		// schedule's window. To make displayed-local match `timestamp`'s
-		// local time after that addition, write the camera's `<timeZone>`
-		// as the BASE offset (host effective offset minus the DST hours
-		// the camera will add) and the wallclock fields as UTC, so the
-		// camera's reconstruction `displayed = <hour> + (-<timeZone>/3600)
-		// + dst_in_window` lands on `timestamp`. Run before the
-		// SystemGeneral read so a non-supporting camera (older firmware,
-		// missing ability) surfaces fast and we fall through to the
-		// pre-DST behaviour without an extra round-trip on failure.
+		// The fields are the time the camera is to show, and `<timeZone>` is its zone
+		// without daylight saving, which it adds itself inside the `<Dst>` schedule.
+		// nvrlink patch: inside that schedule the hours went out as UTC, so the camera
+		// showed a time off by the whole UTC offset. reolink_aio writes local hours all
+		// year and checks them by reading the clock back.
 		let dst_seconds = match self.get_dst().await {
 			Ok(dst) => {
 				let local = PrimitiveDateTime::new(timestamp.date(), timestamp.time());
@@ -235,30 +233,14 @@ impl BcCamera {
 
 		general.version = xml_ver();
 
-		if dst_seconds != 0 {
-			let utc = timestamp.to_offset(UtcOffset::UTC);
-			let base_offset_seconds = timestamp
-				.offset()
-				.whole_seconds()
-				.saturating_sub(dst_seconds);
-			// Reolink uses positive seconds to indicate a negative UTC offset:
-			general.time_zone = Some(-base_offset_seconds);
-			general.year = Some(utc.year());
-			general.month = Some(utc.month().into());
-			general.day = Some(utc.day());
-			general.hour = Some(utc.hour());
-			general.minute = Some(utc.minute());
-			general.second = Some(utc.second());
-		} else {
-			// Reolink uses positive seconds to indicate a negative UTC offset:
-			general.time_zone = Some(-timestamp.offset().whole_seconds());
-			general.year = Some(timestamp.year());
-			general.month = Some(timestamp.month().into());
-			general.day = Some(timestamp.day());
-			general.hour = Some(timestamp.hour());
-			general.minute = Some(timestamp.minute());
-			general.second = Some(timestamp.second());
-		}
+		// Reolink uses positive seconds to indicate a negative UTC offset:
+		general.time_zone = Some(-(timestamp.offset().whole_seconds() - dst_seconds));
+		general.year = Some(timestamp.year());
+		general.month = Some(timestamp.month().into());
+		general.day = Some(timestamp.day());
+		general.hour = Some(timestamp.hour());
+		general.minute = Some(timestamp.minute());
+		general.second = Some(timestamp.second());
 
 		let connection = self.get_connection();
 		let msg_num = self.new_message_num();
@@ -292,6 +274,47 @@ impl BcCamera {
 		}
 
 		Ok(())
+	}
+}
+
+impl Dst {
+	/// How many seconds this schedule adds at the moment a clock without daylight saving
+	/// shows `standard` (seconds since 1970 as that clock counts them). None when the
+	/// device doesn't say enough to tell (nvrlink patch).
+	pub fn seconds_at(&self, standard: i64) -> Option<i64> {
+		match self.enable? {
+			0 => return Some(0),
+			1 => {}
+			_ => return None,
+		}
+		let added = i64::from(self.offset?) * 3600;
+		let at = |secs| {
+			let t = OffsetDateTime::from_unix_timestamp(secs).ok()?;
+			Some(PrimitiveDateTime::new(t.date(), t.time()))
+		};
+		let (without, with) = (at(standard)?, at(standard + added)?);
+		// An unreadable schedule would count as "off" below.
+		dst_transition_for_year(
+			without.year(),
+			self.start_month,
+			self.start_week_index,
+			self.start_weekday.as_deref(),
+			self.start_hour,
+			self.start_minute,
+			self.start_second,
+		)?;
+		dst_transition_for_year(
+			without.year(),
+			self.end_month,
+			self.end_week_index,
+			self.end_weekday.as_deref(),
+			self.end_hour,
+			self.end_minute,
+			self.end_second,
+		)?;
+		// It starts by the clock without it and ends by the clock with it.
+		let on = dst_offset_seconds(self, without) != 0 && dst_offset_seconds(self, with) != 0;
+		Some(if on { added } else { 0 })
 	}
 }
 
@@ -797,15 +820,14 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn set_time_dst_in_window_writes_utc_wallclock_and_base_offset() {
+	async fn set_time_dst_in_window_writes_local_wallclock_and_base_offset() {
 		// Pins the DST-compensation contract. Operator local =
 		// 2026-05-03 17:30:45 at UTC+2 (a DST-on offset for any zone
 		// that bases on UTC+1 + 1h DST). Camera reports DST enabled
 		// with offset=1h on a Mar-last-Sun → Oct-last-Sun schedule —
 		// exactly the configuration observed against real hardware.
-		// The SET request must carry: <hour> = host UTC (15), and
-		// <timeZone> = -3600 (base UTC+1, DST stripped). The camera
-		// then adds its own +1h DST → display = 17:30:45.
+		// The SET request must carry the time to show (17:30:45) and
+		// <timeZone> = -3600 (base UTC+1, DST stripped).
 		let local = PrimitiveDateTime::new(
 			Date::from_calendar_date(2026, time::Month::May, 3).unwrap(),
 			Time::from_hms(17, 30, 45).unwrap(),
@@ -862,12 +884,11 @@ mod tests {
 			.expect_msg(MSG_ID_SET_GENERAL)
 			.reply_with_xml(|req, xml| {
 				let g = xml.system_general.as_ref().expect("system_general on SET");
-				// UTC components, NOT operator-local. Local was 17:30:45
-				// at UTC+2 → UTC = 15:30:45.
+				// nvrlink patch: the local time, as outside the window.
 				assert_eq!(g.year, Some(2026));
 				assert_eq!(g.month, Some(5));
 				assert_eq!(g.day, Some(3));
-				assert_eq!(g.hour, Some(15));
+				assert_eq!(g.hour, Some(17));
 				assert_eq!(g.minute, Some(30));
 				assert_eq!(g.second, Some(45));
 				// Base offset: effective UTC+2 minus DST 1h = UTC+1 base
@@ -1298,6 +1319,52 @@ mod tests {
 		assert_eq!(dst_offset_seconds(&dst, november), 3600);
 		assert_eq!(dst_offset_seconds(&dst, january), 3600);
 		assert_eq!(dst_offset_seconds(&dst, june), 0);
+	}
+
+	#[test]
+	fn daylight_saving_is_told_from_the_clock_without_it() {
+		let secs = |month, day, hour, minute| {
+			Date::from_calendar_date(2026, month, day)
+				.unwrap()
+				.with_hms(hour, minute, 0)
+				.unwrap()
+				.assume_utc()
+				.unix_timestamp()
+		};
+		use time::Month::*;
+		let eu = eu_dst_one_hour();
+		assert_eq!(eu.seconds_at(secs(July, 1, 12, 0)), Some(3600));
+		assert_eq!(eu.seconds_at(secs(December, 1, 12, 0)), Some(0));
+		// To the minute: on at 2:00 without it, off at 3:00 with it, which is 2:00 without.
+		assert_eq!(eu.seconds_at(secs(March, 29, 1, 59)), Some(0));
+		assert_eq!(eu.seconds_at(secs(March, 29, 2, 0)), Some(3600));
+		assert_eq!(eu.seconds_at(secs(October, 25, 1, 59)), Some(3600));
+		assert_eq!(eu.seconds_at(secs(October, 25, 2, 0)), Some(0));
+		// South: October to April.
+		let south = Dst {
+			start_month: Some(10),
+			start_week_index: Some(1),
+			end_month: Some(4),
+			end_week_index: Some(1),
+			..eu_dst_one_hour()
+		};
+		assert_eq!(south.seconds_at(secs(January, 1, 0, 0)), Some(3600));
+		assert_eq!(south.seconds_at(secs(December, 31, 23, 30)), Some(3600));
+		assert_eq!(south.seconds_at(secs(July, 1, 12, 0)), Some(0));
+		assert_eq!(south.seconds_at(secs(April, 5, 1, 59)), Some(3600));
+		assert_eq!(south.seconds_at(secs(April, 5, 2, 0)), Some(0));
+		assert_eq!(south.seconds_at(secs(October, 4, 1, 59)), Some(0));
+		assert_eq!(south.seconds_at(secs(October, 4, 2, 0)), Some(3600));
+		// Off, and not known.
+		let with = |enable, end_weekday: Option<&str>| Dst {
+			enable,
+			end_weekday: end_weekday.map(str::to_owned),
+			..eu_dst_one_hour()
+		};
+		let july = secs(July, 1, 12, 0);
+		assert_eq!(with(Some(0), None).seconds_at(july), Some(0));
+		assert_eq!(with(Some(1), None).seconds_at(july), None);
+		assert_eq!(with(None, Some("Sunday")).seconds_at(july), None);
 	}
 
 	#[test]

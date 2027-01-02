@@ -479,9 +479,9 @@ pub mod pcap_decode_api {
 						}) = bc.body
 						{
 							if on_off == 0 {
-								self.ctx.binary_off(bc.meta.msg_num);
+								self.ctx.binary_off(bc.meta.msg_id, bc.meta.msg_num);
 							} else {
-								self.ctx.binary_on(bc.meta.msg_num);
+								self.ctx.binary_on(bc.meta.msg_id, bc.meta.msg_num);
 							}
 						}
 
@@ -511,7 +511,16 @@ pub mod pcap_decode_api {
 						});
 					}
 					Err(Error::NomIncomplete(_)) => break,
-					Err(e) => return Err(e),
+					Err(e) => {
+						// nvrlink patch: step over the message, or every later call
+						// would stop at it again.
+						let buf = match direction {
+							Direction::ClientToCamera => &mut self.c2d.bc_buf,
+							Direction::CameraToClient => &mut self.d2c.bc_buf,
+						};
+						bytes::Buf::advance(buf, crate::bc::de::bad_message_len(buf));
+						return Err(e);
+					}
 				}
 			}
 			Ok(())

@@ -21,7 +21,7 @@ impl BcCamera {
 			// the XML. Surprising — most protocols only need a session
 			// token at logout — but firmware reuses the login struct and
 			// some models reject logout without it. Bytes travel over the
-			// same AES-CFB-encrypted channel as login.
+			// same AES-CFB-encrypted channel as login. `LoginUser` wipes it when dropped.
 			let password = credentials.password.as_ref().cloned().unwrap_or_default();
 
 			let modern_logout = Bc::new_from_xml(

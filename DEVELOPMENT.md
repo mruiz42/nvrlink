@@ -105,7 +105,27 @@ window `NVRLINK_FAKE_ENLARGE=1` opens).
 Playback has no recordings when every channel is a file, so the timeline would be empty.
 `NVRLINK_FAKE_PLAYBACK=1` (only with `--file`, and only when `--host` is absent) fills
 the calendar, the timeline and the event list with a scripted day. It opens no connection.
-The script sets it for the playback shot.
+The script sets it for the playback shot. `NVRLINK_FAKE_PLAYBACK=events` is a day of
+cameras that record only events. Both have a burst of events 8 minutes before the playhead,
+to play as a Moment (not in the first minutes of a day).
+
+With it, **Settings → Video → Keep event clips on this computer** makes the clips of the
+scripted events from the test clips, in a folder of its own (`event-clips-sample` beside the
+real one). Picking a marked event plays that file; at its end there is no recorder to go on
+from.
+
+With `NVRLINK_FAKE_DEVICES=1`, Settings → Cameras shows an imaginary camera.
+`NVRLINK_FAKE_VIEWER=1` signs in there as a user who may only look.
+`NVRLINK_FAKE_CAMERA=refuses` makes it refuse every change.
+Settings → Devices shows imaginary disks; **Restart…** there does nothing, or fails with
+`NVRLINK_FAKE_RESTART=refuses`. The imaginary clocks there can be set, or refuse with
+`NVRLINK_FAKE_CLOCK=refuses`. **Users…** there changes imaginary users, or none with
+`NVRLINK_FAKE_USERS=refuses`; `NVRLINK_FAKE_VIEWER=1` is a user who may only look there too.
+
+`NVRLINK_FAKE_LENS=1` gives the selected test clip an imaginary zoom lens.
+`NVRLINK_FAKE_SIREN=1` gives it a siren that makes no sound, and `refuses` one that fails.
+`NVRLINK_FAKE_PTZ=1` makes it a pan/tilt camera with presets, a guard point and patrols;
+`refuses` takes no command, and `NVRLINK_FAKE_VIEWER=1` is a user who may only look.
 
 Other `NVRLINK_FAKE_*` switches, for shots of the device list and the AI labels, are
 described on `crates/app/src/fake.rs`.

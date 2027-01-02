@@ -37,6 +37,7 @@ mod replay;
 mod resolution;
 mod services;
 mod set_helpers;
+mod settings;
 mod siren;
 mod snap;
 mod stream;
@@ -58,9 +59,10 @@ pub use ledstate::LightState;
 pub use login::MaxEncryption;
 pub use motion::{MotionData, MotionStatus};
 pub use pirstate::PirState;
-pub use ptz::Direction;
+pub use ptz::{Direction, LensPart};
 pub use pushinfo::PhoneType;
 pub use resolution::*;
+pub use users::{own_entry, UserChange, LEVEL_ADMIN, LEVEL_USER};
 use std::sync::Arc;
 pub use replay::Recording;
 pub use alarms::{alarm_updates, AlarmUpdate};
@@ -110,6 +112,17 @@ enum ReadKind {
 	None,
 }
 
+impl ReadKind {
+	/// The one that allows more (nvrlink patch).
+	fn stronger(self, other: Self) -> Self {
+		match (self, other) {
+			(Self::ReadWrite, _) | (_, Self::ReadWrite) => Self::ReadWrite,
+			(Self::ReadOnly, _) | (_, Self::ReadOnly) => Self::ReadOnly,
+			_ => Self::None,
+		}
+	}
+}
+
 ///
 /// This is the primary struct of this library when interacting with the camera
 ///
@@ -130,7 +143,8 @@ pub struct BcCamera {
 	// payload (see `logout.rs`). The Baichuan session encrypts the
 	// wire so the plaintext does not leave the host outside that case.
 	credentials: Credentials,
-	abilities: RwLock<HashMap<String, ReadKind>>,
+	/// By channel (`None`: an entry for the whole device) and name. nvrlink patch.
+	abilities: RwLock<HashMap<(Option<u8>, String), ReadKind>>,
 }
 
 /// Options used to construct a camera
@@ -557,11 +571,18 @@ impl BcCamera {
 
 	async fn has_ability<T: Into<String>>(&self, name: T) -> ReadKind {
 		let abilities = self.abilities.read().await;
-		if let Some(kind) = abilities.get(&name.into()).copied() {
-			kind
-		} else {
-			ReadKind::None
+		let name = name.into();
+		// nvrlink patch: this channel's own entry, else the device's. A device that lists
+		// it for other channels only gets the benefit of the doubt: it refuses by itself.
+		for channel in [Some(self.channel_id), None] {
+			if let Some(kind) = abilities.get(&(channel, name.clone())) {
+				return *kind;
+			}
 		}
+		abilities
+			.iter()
+			.filter(|((_, n), _)| *n == name)
+			.fold(ReadKind::None, |best, (_, kind)| best.stronger(*kind))
 	}
 	async fn has_ability_ro<T: Into<String>>(&self, name: T) -> Result<()> {
 		let s: String = name.into();
@@ -653,7 +674,7 @@ impl BcCamera {
 		} else {
 			ReadKind::ReadOnly
 		};
-		self.abilities.write().await.insert(name.into(), kind);
+		self.abilities.write().await.insert((None, name.into()), kind);
 	}
 }
 

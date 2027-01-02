@@ -1,5 +1,204 @@
 # Changelog
 
+## 0.7.0 (2027-01-02)
+
+**Experimental:** everything here that changes a camera or device is new and has been tried on
+few models so far. That is the camera settings, optical zoom and focus, guard point, patrols,
+auto-tracking and calibrating, the siren, setting the clock, restarting, and users. If
+something doesn't work on yours, please open an issue with its model and firmware.
+
+**On a Mac,** the first start needs one extra step, because nvrlink isn't notarised yet. After
+dragging it onto Applications, run this once in Terminal:
+`xattr -dr com.apple.quarantine /Applications/nvrlink.app`
+
+**On Windows,** nvrlink is built and tested automatically, but hasn't been tried on a real PC.
+
+### Playback: the right time and the right clip
+- **The time shown is the recording's own.** Some cameras stamp their footage in local
+  time where others use UTC, and the difference was added twice: a clip from 15:08 played
+  with the marker at 7:08. Each recording's first picture is now checked against the
+  recording's own start and end. Saved clips are cut by the corrected time too.
+- **A click plays the clip you meant.** Between recordings, playback always took the next
+  one, however close the click was to the one before. Now the nearest clip on the row you
+  clicked plays, from its start, and the marker goes there at once. Hovering outlines the
+  clip that would play and shows its time.
+- **Any moment inside an event can be picked.** A click on an event's mark always played it
+  from its start. On a mark wide enough to aim within, it now plays the time you clicked;
+  narrow marks and the left edge still play the event from its start.
+- **Zooming the timeline goes where you point.** Scrolling over it used to slide away from
+  the pointer. Pinching works too, and scrolling sideways (or Shift and the wheel) moves
+  along. The zoom buttons no longer jump to the playhead when you are looking elsewhere.
+- The marker follows the camera you clicked, and a camera that has to skip ahead no longer
+  takes the other tiles' clock with it.
+
+### Playback by events (#46)
+- **The event list covers the cameras on screen.** One camera: its events. A grid: those of
+  the cameras on that page. The marks, the list and ◀ Event / Event ▶ now always agree.
+- **Clicking an event keeps the grid** and selects its camera. Double-click it to watch that
+  camera alone.
+- **Cameras that record only events have one row per clip**, with its start, length and
+  everything seen in it, even when the recorder doesn't say why it recorded.
+- **When a clip ends, the next one starts at once.** The time between them used to pass in
+  real time, with the last picture standing still. In a grid, only a time none of the
+  cameras has footage for is skipped.
+- **A camera with nothing recorded at that time says so**, and when its footage goes on.
+  The recorder isn't asked for that footage until it is nearly time for it.
+- Short events have wider marks, and the timeline opens on the part of the day that has
+  footage.
+- Events from the day before show their date.
+
+### Moments
+- Events that overlap, or follow each other within 45 seconds, are one **Moment**: one row in
+  the event list. Click it to play them one after another, each on its own camera from just
+  before it starts, without the time between. Events at the same time on two cameras play in
+  turn, so you see both.
+- A bar above the timeline has a piece for each event, to jump to it. **◀ Event** / **Event ▶**
+  (**↓** / **↑**) go from event to event, then to the Moment before or after.
+- In a grid the cameras stay, and the one whose event plays is selected. Double-click a
+  Moment to watch each of its cameras alone in turn.
+- **Leave Moment**, Esc, or picking anything else goes on with ordinary playback.
+- The arrow on a Moment's row shows its events, each to be played on its own as before.
+
+### Event clips on this computer
+- **⚙ Settings → Video → Keep event clips on this computer** downloads the events of the day
+  you look at in playback, in the background, with 5 seconds before and after (of a long
+  event, its first two minutes). Off until you turn it on: the clips are footage that anyone
+  who can open your files on this computer can watch.
+- A small disk in the event list marks an event whose clip is here. Picking it plays it at
+  once, and playback goes on from the recorder where the clip ends.
+- It waits while anything else needs the recorder: a seek, a clip being saved, more than one
+  camera playing, or a speed above 1×.
+- Settings shows the folder and how much is used. Above the size you choose (5 GB at first)
+  the clips not watched for longest are deleted. **Clear…** deletes them all, after asking,
+  and removing a device deletes its clips.
+
+### Camera settings
+- **⚙ Settings → Cameras** changes what is kept in the camera itself, so it counts for every
+  app. Also in a tile's right-click menu: **Camera settings…**
+  - Detection: the sensitivity for motion, and for people, vehicles, animals, faces and
+    packages, with how long each has to be in view.
+  - Lights: infrared, the status light and the spotlight.
+  - Picture: brightness, contrast, saturation, sharpness, day and night, HDR.
+  - Stream: resolution, frame rate, bitrate and codec (H.264 or H.265) of the main and the
+    sub stream, from what the camera lists as possible. This changes what is recorded too. A
+    frame rate or bitrate that a new resolution can't have changes along with it.
+  - Recording: on or off, how long it goes on after an event, and the length of its files.
+- Only what the camera reports is shown. Every change is read back from the camera, and
+  nothing else in its settings is touched. If it refuses, the control says why and goes back
+  to what the camera has.
+- Settings the camera lists as view only for the user you are signed in as are shown greyed
+  out.
+- **⚙ Settings → Cameras → Events**: whether the camera sends an email, uploads to an FTP
+  server, notifies phones through Reolink's app, or sounds its siren when it detects
+  something. Switching the siren on asks first. On and off only: servers, addresses and
+  schedules stay as they are in Reolink's app. What the camera sends about email, FTP and
+  push can hold passwords, so it is never logged.
+- **Sound**: the volume of the speaker, of talking and of a doorbell, a doorbell's button
+  sound, the pre-alarm, and noise reduction on or off.
+- **Battery**: how full a camera's battery is and whether it is charging, and its motion
+  sensor (PIR): on or off, sensitivity, fewer false alarms. Read only while that page is open.
+- **Picture**: autofocus on or off.
+
+### Optical zoom and focus
+- **Lens ▾** in the toolbar, next to the pan/tilt presets, for a camera shown alone that has a
+  lens that moves. It moves the camera's own lens; scrolling still enlarges only the picture.
+- The **Presets ▾** menu stays open while you type a name for a new one.
+
+### What a pan/tilt camera does by itself
+- **Presets ▾** in the toolbar, for a pan/tilt camera shown alone, now also has:
+  - Guard point: whether the camera returns to it, and after how long. **Go there** turns the
+    camera to it; **Save here…** makes where it points now the guard point, after asking.
+  - Patrols: start and stop the ones set up in the camera, and see which one is running.
+  - **Auto-tracking** on or off.
+  - **Calibrate…**, after asking: the camera turns all the way round.
+- Only what the camera reports is shown, and what is switched or set is read back from it.
+  (Where its guard point is it doesn't tell: **Save here…** goes by its answer.) A user who
+  may only look sees it all greyed out.
+
+### Siren
+- **Siren…** in the toolbar, for a camera shown alone that has one. It asks first, then sounds
+  once and stops by itself.
+
+### Storage
+- **⚙ Settings → Devices** shows each device's hard disks or SD card: how big, how much is
+  free, and a warning for one it can't record on, or when there is none.
+
+### The devices' clocks
+- **⚙ Settings → Devices** shows each device's own clock, its zone, and how far it is off.
+  **Set to this computer's time** sets it, and asks first when it jumps by more than a minute.
+  Only the clock changes: a device in another zone keeps its zone and shows the time there.
+
+### Restarting a device
+- **⚙ Settings → Devices → Restart…** restarts a recorder or camera, after asking. Its cameras
+  connect again by themselves once it is back.
+
+### Users of a device
+- **⚙ Settings → Devices → Users…** lists who can sign in to a recorder or camera, and lets an
+  administrator add a user, give one a new password, or delete one, after asking.
+- The list is read from the device again after every change, and no other user is touched.
+- The user you are signed in as can't be changed here. To change someone's level, delete the
+  user and add them again.
+
+### Connection
+- **A device that loses power or its network is noticed** in about 30 seconds and
+  reconnected. Before, nothing said it was gone and every request waited.
+- One stream that stops being read no longer freezes the others from the same recorder.
+- A recording the recorder refuses to start is closed again, instead of using up one of its
+  few playback slots. The last moments of a recording are no longer lost.
+
+### Security
+- Linux: updated the desktop notification and portal libraries (`zbus`, `zvariant`), which
+  could be made to stop answering or use up memory by another program on the same computer.
+
+### Logs and settings
+- **Logs no longer contain what a message said when it can't be read**, which could include
+  user names and passwords: only its number, its size and the error.
+- One damaged AI labels tuning value no longer resets every setting, and a missing value
+  takes the camera's own preset.
+- **⚙ Settings → What's new** is now a short list in plain words, with a link to this
+  changelog for the details.
+
+### Fewer "too many open files" errors (#26)
+- macOS allows an app started from the Dock only 256 open files and connections. nvrlink
+  now raises its own limit when it starts, and logs how many are open if it still runs out.
+
+### Fixes
+- Holding pan/tilt or talk is no longer cut short when the window is slow to redraw.
+- Playback opened from a page without cameras shows a camera instead of an empty tile.
+- The event list scrolls to the time you clicked even if its events were still loading, and
+  ±30 s leaves it where you scrolled it.
+- A clip whose saving is cancelled is no longer sent to its end by the recorder, which kept the
+  next one waiting. Clips are downloaded one at a time from each device.
+- Talk: when the camera refuses the sound, nvrlink says so. It looked as if it had been played.
+- On a recorder, what you may do with one camera no longer depends on what you may do with the
+  last one it lists.
+- Connections over UDP (not used for a recorder on your network): a stray packet no longer ends
+  them, and a stream no longer gets stuck when many packets arrive out of order.
+- **Always watch** no longer takes a camera changing its stream for movement.
+- Checks look first at where something is, not where it was a moment ago, and leave out
+  pictures of another shape when a camera changes its stream during one.
+- The time in the Detection window, and in the name of a saved picture, is when the picture was
+  taken, not when the check was done.
+- A camera that refuses video for a moment, as it may after a change of resolution, is tried
+  again at once. Its tile waited a minute, saying that no camera was there.
+- One damaged piece of a live stream no longer takes the good pictures and sound next to it
+  along.
+- Stopping a stream waits for the device to confirm it, for at most a few seconds. Before, the
+  connection could close before the device had been told.
+- After days on one connection, when its message numbers start again, an answer is no longer
+  misread as video or given to another request.
+- Playback: a day picked in the calendar is no longer undone by an earlier click still waiting
+  or by ±30 s, and a camera whose next footage is a day later no longer moves the timeline
+  there while the others still load.
+- The event list stays where it is when you click a row that is on screen.
+- ↓ and ◀ Event no longer get stuck when a person and a vehicle, say, are seen by one camera in
+  the same second.
+- A saved password the device rejects is no longer listed as saved.
+- **⚙ Settings → AI labels** lists every camera set to Always watch, and says why one isn't
+  being watched now.
+- `--screenshot-after` and `--test-minimize` refuse a time that can't be waited for instead of
+  crashing, and `--screenshot` also works while the window is minimized.
+
 ## 0.6.1 (2026-12-25)
 
 ### What's new

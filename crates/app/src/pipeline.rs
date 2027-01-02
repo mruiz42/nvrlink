@@ -19,6 +19,9 @@ use bc::bcmedia::model::{BcMedia, VideoType};
 use video::{AudioCodec, Codec, Decoder, Frame, HwMode, sniff_codec};
 
 use crate::audio::Feed;
+use crate::event_clips::Pick;
+
+mod from_disk;
 
 /// One encoded access unit (a whole I- or P-frame).
 pub struct Au {
@@ -29,6 +32,8 @@ pub struct Au {
     /// Playback: device-local time of this frame in ms (see `clock`), reported when it
     /// is shown.
     pub pos: Option<i64>,
+    /// Playback: decoded for the frames after it, but not shown.
+    pub hidden: bool,
     /// Set for camera audio (playback sends it through the decode queue to keep it in
     /// step with the paced video); `key` and `codec` don't apply then.
     pub audio: Option<AudioCodec>,
@@ -51,6 +56,41 @@ pub struct TileStatus {
     pub encryption: Option<bc::bc_protocol::Encryption>,
     /// Waiting to try again after `error`.
     pub retry: Option<Retry>,
+    /// Playback: nothing to show at the time the other cameras play.
+    pub gap: Option<Gap>,
+    /// Playback: what plays comes from this computer's disk, not from the recorder.
+    pub from_disk: bool,
+}
+
+/// Why a playback tile has nothing to show right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// Its next footage starts then (display seconds).
+    Until(i64),
+    /// It has no later footage.
+    Over,
+}
+
+/// What a playback tile knows of its next picture (positions in display ms), so that the
+/// shared clock can skip a time none of the tiles has footage for.
+#[derive(Default)]
+struct Ahead {
+    /// The decoder holds this frame, waiting for its turn.
+    frame: Option<i64>,
+    /// The reader waits with the recording that starts at `.0`. The frames it read before
+    /// end at `.1`.
+    clip: Option<(i64, Option<i64>)>,
+    /// Nothing more will come (unless the user presses Retry).
+    over: bool,
+}
+
+/// A tile's next picture, as far as the clock is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// It may come any moment: playing, or still loading.
+    Soon,
+    At(i64),
+    Never,
 }
 
 /// A pipeline waiting before its next connection attempt.
@@ -100,6 +140,8 @@ pub struct Tile {
     /// Playback fell too far behind the shared clock: the reader should start again at
     /// the clock's position.
     behind: AtomicBool,
+    /// What the playback clock needs to know of the next picture.
+    ahead: Mutex<Ahead>,
     /// The AI-label capture's copy of the newest frame (see [`Tile::tap`]). Kept apart from
     /// `latest`, which the renderer empties.
     tap: Mutex<Option<(u64, Arc<Frame>)>>,
@@ -183,6 +225,7 @@ impl Tile {
             audio: Mutex::new(None),
             has_audio: AtomicBool::new(false),
             behind: AtomicBool::new(false),
+            ahead: Mutex::new(Ahead::default()),
             tap: Mutex::new(None),
             tap_wanted: AtomicUsize::new(0),
             tap_seq: AtomicU64::new(0),
@@ -320,6 +363,10 @@ impl Tile {
     pub(crate) fn stopped(&self) -> bool {
         *self.stop.borrow()
     }
+    #[cfg(test)]
+    pub fn set_bytes(&self, bytes: u64) {
+        self.bytes.store(bytes, Ordering::Relaxed);
+    }
     /// Resolves once the tile is stopped (at once if it already is).
     async fn until_stopped(&self) {
         let mut rx = self.stop.subscribe();
@@ -337,6 +384,33 @@ impl Tile {
     }
     fn set_error(&self, err: impl Into<String>) {
         lock(&self.status).error = Some(err.into());
+    }
+    fn set_gap(&self, gap: Option<Gap>) {
+        lock(&self.status).gap = gap;
+    }
+    /// Its next picture, with the playback clock at `clock_ms`.
+    fn next_picture(&self, clock_ms: i64) -> Next {
+        // The decoder may lag the clock this much, and keep the very last frames to itself.
+        const LAG_MS: i64 = BEHIND_MS;
+        const KEPT_MS: i64 = 1_500;
+        let shown = lock(&self.status).pos.map(|p| p * 1000);
+        let a = lock(&self.ahead);
+        match *a {
+            Ahead { frame: Some(p), .. } => Next::At(p),
+            Ahead {
+                clip: Some((start, read_to)),
+                ..
+            } => {
+                // What was read before must have been shown first.
+                let done = read_to.is_none_or(|end| {
+                    clock_ms >= end + LAG_MS || shown.is_some_and(|s| s + KEPT_MS >= end)
+                });
+                if done { Next::At(start) } else { Next::Soon }
+            }
+            // The decoder ends once it has shown what it was given.
+            Ahead { over: true, .. } if self.decoder_done() => Next::Never,
+            _ => Next::Soon,
+        }
     }
 }
 
@@ -408,8 +482,14 @@ pub struct LoginGuard {
     /// keeps that state per connection, so set-ups interleaved on the shared connection
     /// leave only one playback working.
     replay_turn: tokio::sync::Mutex<()>,
+    /// Held while downloading a recording: an NVR does one at a time, whatever the channel.
+    download_turn: tokio::sync::Mutex<()>,
     /// The device's UTC offset in seconds (read at sign-in; `i64::MIN` until then).
     offset: std::sync::atomic::AtomicI64,
+    /// Setting the device's clock changed `offset` (see [`clock_was_set`]).
+    offset_moved: AtomicBool,
+    /// The device's clock was set (see [`clock_was_set`]).
+    clock_set: AtomicBool,
     /// Accept a device that doesn't agree to AES (`--allow-unencrypted`, or the device's
     /// exception). Atomic so Remove exception can revoke it for a running session's later
     /// reconnects (see `require_aes`).
@@ -430,7 +510,10 @@ impl LoginGuard {
             closed: AtomicBool::new(false),
             suspect: AtomicBool::new(false),
             replay_turn: tokio::sync::Mutex::new(()),
+            download_turn: tokio::sync::Mutex::new(()),
             offset: std::sync::atomic::AtomicI64::new(i64::MIN),
+            offset_moved: AtomicBool::new(false),
+            clock_set: AtomicBool::new(false),
             allow_weak: AtomicBool::new(allow_weak),
             refused_encryption: AtomicBool::new(false),
             encryption: Mutex::new(None),
@@ -464,6 +547,34 @@ impl LoginGuard {
     /// The device's UTC offset in seconds, once read.
     pub fn offset(&self) -> Option<i64> {
         Some(self.offset.load(Ordering::Relaxed)).filter(|&o| o != i64::MIN)
+    }
+    #[cfg(test)]
+    pub fn set_offset(&self, offset: i64) {
+        self.offset.store(offset, Ordering::Relaxed);
+    }
+    /// Whether the offset moved because the clock was set, once per time: what was worked
+    /// out with the old one is wrong now.
+    pub fn take_offset_moved(&self) -> bool {
+        self.offset_moved.swap(false, Ordering::Relaxed)
+    }
+    /// Whether the clock was set, once per time: its recordings may carry times that older
+    /// footage has too.
+    pub fn take_clock_set(&self) -> bool {
+        self.clock_set.swap(false, Ordering::Relaxed)
+    }
+    /// Take the session's turn to download a recording (see `download_turn`).
+    pub async fn download_turn(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.download_turn.lock().await
+    }
+    /// Both turns a download needs, if nobody has or waits for either: for what may wait.
+    pub fn try_download_turns(
+        &self,
+    ) -> Option<(
+        tokio::sync::MutexGuard<'_, ()>,
+        tokio::sync::MutexGuard<'_, ()>,
+    )> {
+        let download = self.download_turn.try_lock().ok()?;
+        Some((download, self.replay_turn.try_lock().ok()?))
     }
     /// Take the session's turn to set up a playback or search recordings (see
     /// `replay_turn`).
@@ -564,6 +675,8 @@ pub struct ReplayOpts {
     pub speed: u32,
     /// Shared by every tile of this playback run, so they show the same moment.
     pub clock: Arc<PlayClock>,
+    /// The event that was picked, when its clip is on this computer: played from there first.
+    pub disk: Option<Pick>,
 }
 
 #[derive(Clone)]
@@ -678,23 +791,77 @@ pub fn spawn(
 /// same moment. Positions are device-local milliseconds. The first frame any tile shows
 /// starts it; from then on a frame is shown when the clock reaches its position, so a
 /// tile whose frames arrive late catches up instead of drifting behind the others.
+///
+/// Which frame is first matters: of several cameras, one without footage at the time asked
+/// for goes on to its next recording, and if its picture came first the clock started there
+/// and took the others along. So a frame well past the start waits a little for the others
+/// (see `may_start`).
+///
+/// A time that none of the tiles has footage for is skipped (see `skip_gap`): on cameras
+/// that record events only, one clip follows the other.
 pub struct PlayClock {
     speed: u32,
+    run: Mutex<Run>,
+    /// The tiles playing by this clock.
+    tiles: Mutex<Vec<std::sync::Weak<Tile>>>,
+}
+
+/// One uninterrupted stretch of a [`PlayClock`].
+struct Run {
+    /// Where it was asked to start, in ms, and when.
+    from_ms: i64,
+    created: Instant,
     /// (wall time, position in ms) the clock counts from, once started.
-    anchor: Mutex<Option<(Instant, i64)>>,
+    anchor: Option<(Instant, i64)>,
 }
 
 impl PlayClock {
-    pub fn new(speed: u32) -> Arc<Self> {
+    /// A clock for playback from `from` (display seconds).
+    pub fn new(speed: u32, from: i64) -> Arc<Self> {
         Arc::new(Self {
             speed: speed.max(1),
-            anchor: Mutex::new(None),
+            run: Mutex::new(Run {
+                from_ms: from * 1000,
+                created: Instant::now(),
+                anchor: None,
+            }),
+            tiles: Mutex::default(),
         })
+    }
+
+    /// `tile` plays by this clock from now on (until it stops).
+    fn join(&self, tile: &Arc<Tile>) {
+        lock(&self.tiles).push(Arc::downgrade(tile));
+    }
+
+    /// The tiles playing by this clock now.
+    fn tiles(&self) -> Vec<Arc<Tile>> {
+        let mut tiles = lock(&self.tiles);
+        tiles.retain(|t| t.upgrade().is_some_and(|t| !t.stopped()));
+        tiles.iter().filter_map(std::sync::Weak::upgrade).collect()
+    }
+
+    /// Whether a frame at `pos_ms` may be shown, and start the clock if it hasn't started.
+    /// Not yet when it is well past where playback was to start and another tile may still
+    /// have something nearer.
+    fn may_start(&self, pos_ms: i64, now: Instant) -> bool {
+        const NEAR_MS: i64 = 10_000;
+        const WAIT: Duration = Duration::from_secs(5);
+        {
+            let run = lock(&self.run);
+            if run.anchor.is_some()
+                || pos_ms <= run.from_ms + NEAR_MS
+                || now.saturating_duration_since(run.created) >= WAIT
+            {
+                return true;
+            }
+        }
+        self.tiles().len() < 2
     }
 
     /// When to show a frame at `pos_ms` (starting the clock if it hasn't started).
     fn due(&self, pos_ms: i64, now: Instant) -> Instant {
-        let (t0, p0) = *lock(&self.anchor).get_or_insert((now, pos_ms));
+        let (t0, p0) = *lock(&self.run).anchor.get_or_insert((now, pos_ms));
         let ahead = (pos_ms - p0) as f64 / f64::from(self.speed) / 1000.0;
         if ahead >= 0.0 {
             t0 + Duration::from_secs_f64(ahead)
@@ -718,10 +885,110 @@ impl PlayClock {
 
     /// The clock's position at `now`, once started.
     fn position_ms(&self, now: Instant) -> Option<i64> {
-        let (t0, p0) = (*lock(&self.anchor))?;
-        let played = now.saturating_duration_since(t0).as_secs_f64() * f64::from(self.speed);
+        lock(&self.run).position_ms(self.speed, now)
+    }
+
+    /// The clock's position now, or where it is about to start.
+    pub fn reached_ms(&self) -> i64 {
+        let run = lock(&self.run);
+        run.position_ms(self.speed, Instant::now())
+            .unwrap_or(run.from_ms)
+    }
+
+    /// Go straight to the next footage when no tile has any for a while: the clock starts
+    /// again there, with the first picture. Whether it did.
+    fn skip_gap(&self, now: Instant) -> bool {
+        let at = self.reached_ms();
+        let mut next: Option<i64> = None;
+        for t in self.tiles() {
+            match t.next_picture(at) {
+                Next::Soon => return false,
+                Next::At(p) => next = Some(next.map_or(p, |n| n.min(p))),
+                Next::Never => {}
+            }
+        }
+        let Some(next) = next else { return false };
+        let mut run = lock(&self.run);
+        // Measured again: another tile may have skipped it just now.
+        let at = run.position_ms(self.speed, now).unwrap_or(run.from_ms);
+        if next - at <= GAP_MS * i64::from(self.speed) {
+            return false;
+        }
+        log::debug!("playback: nothing for {} s, skipped", (next - at) / 1000);
+        *run = Run {
+            from_ms: next,
+            created: now,
+            anchor: None,
+        };
+        true
+    }
+}
+
+impl Run {
+    fn position_ms(&self, speed: u32, now: Instant) -> Option<i64> {
+        let (t0, p0) = self.anchor?;
+        let played = now.saturating_duration_since(t0).as_secs_f64() * f64::from(speed);
         Some(p0 + (played * 1000.0) as i64)
     }
+}
+
+/// A time without footage on any tile is skipped when it would take longer than this to
+/// pass, in real time.
+const GAP_MS: i64 = 1_500;
+
+/// A tile whose next recording is further off than this (in real time) doesn't open it
+/// until the clock is within [`OPEN_MS`] of it, when other tiles play meanwhile: the
+/// recorder has few playback slots, and would send it all long before its time.
+const HOLD_MS: i64 = 20_000;
+const OPEN_MS: i64 = 5_000;
+
+/// What to do with a decoded playback frame.
+enum Turn {
+    Show,
+    /// The tile is too far behind the clock.
+    Behind,
+    Stopped,
+}
+
+/// Wait until the frame at `pos` is due.
+fn wait_turn(tile: &Tile, c: &PlayClock, pos: i64) -> Turn {
+    lock(&tile.ahead).frame = Some(pos);
+    let turn = loop {
+        if tile.stopped() {
+            break Turn::Stopped;
+        }
+        let now = Instant::now();
+        let mut wait = Duration::from_millis(50);
+        if c.may_start(pos, now) {
+            if let Some(n) = c.position_ms(now)
+                && n - pos > c.behind_limit_ms()
+            {
+                log::debug!(
+                    "playback {}: {} s behind, starting again at the clock",
+                    tile.name,
+                    (n - pos) / 1000
+                );
+                break Turn::Behind;
+            }
+            let left = c.due(pos, now).saturating_duration_since(now);
+            if left.is_zero() {
+                break Turn::Show;
+            }
+            wait = wait.min(left);
+            if left <= Duration::from_millis(GAP_MS as u64) {
+                std::thread::sleep(wait);
+                continue;
+            }
+        }
+        // A while to go: everyone's gap, or only this camera's.
+        if c.skip_gap(now) {
+            continue;
+        }
+        tile.set_gap(Some(Gap::Until(pos.div_euclid(1000))));
+        std::thread::sleep(wait);
+    };
+    lock(&tile.ahead).frame = None;
+    turn
 }
 
 /// Longest wait for the recorder to answer a playback search or start.
@@ -794,20 +1061,6 @@ impl DeliveryRate {
     }
 }
 
-/// Sleep until `due`, waking early if the tile stops. False if it stopped.
-fn wait_until(tile: &Tile, due: Instant) -> bool {
-    loop {
-        if tile.stopped() {
-            return false;
-        }
-        let left = due.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return true;
-        }
-        std::thread::sleep(left.min(Duration::from_millis(50)));
-    }
-}
-
 fn decode_loop(
     tile: &Tile,
     rx: Receiver<Au>,
@@ -828,7 +1081,9 @@ fn decode_loop(
     let mut errors = 0u32;
     let (mut fps_frames, mut fps_t0) = (0u32, Instant::now());
     let mut decode_busy = Duration::ZERO;
-    // Playback position of frames not shown yet, by timestamp (see `Au::pos`).
+    // Playback position of frames not shown yet, by timestamp (see `Au::pos`); `HIDDEN` for
+    // those that won't be (see `Au::hidden`).
+    const HIDDEN: i64 = i64::MIN;
     let mut positions: HashMap<i64, i64> = HashMap::new();
     // Fell behind the clock: drop frames until a key frame near it (the reader starts
     // again there).
@@ -856,7 +1111,7 @@ fn decode_loop(
             if positions.len() > 4096 {
                 positions.clear(); // timestamps that never came out of the decoder
             }
-            positions.insert(pts, pos);
+            positions.insert(pts, if au.hidden { HIDDEN } else { pos });
         }
         if tile.stopped() {
             break;
@@ -911,34 +1166,24 @@ fn decode_loop(
                     });
                     drop(s);
                     let pos = f.pts_us.and_then(|p| positions.remove(&p));
+                    if pos == Some(HIDDEN) {
+                        continue;
+                    }
                     if let (Some(c), Some(pos)) = (&clock, pos) {
-                        let now = Instant::now();
-                        if c.position_ms(now)
-                            .is_some_and(|n| n - pos > c.behind_limit_ms())
-                        {
-                            log::debug!(
-                                "playback {}: {} s behind, starting again at the clock",
-                                tile.name,
-                                (c.position_ms(now).unwrap_or(pos) - pos) / 1000
-                            );
-                            tile.behind.store(true, Ordering::Relaxed);
-                            catching_up = true;
-                            break;
-                        }
-                        let due = c.due(pos, now);
-                        if due > now + Duration::from_secs(3) {
-                            log::debug!(
-                                "playback {}: frame {} s ahead of the clock, waiting",
-                                tile.name,
-                                (due - now).as_secs()
-                            );
-                        }
-                        if !wait_until(tile, due) {
-                            return;
+                        match wait_turn(tile, c, pos) {
+                            Turn::Show => {}
+                            Turn::Stopped => return,
+                            Turn::Behind => {
+                                tile.behind.store(true, Ordering::Relaxed);
+                                catching_up = true;
+                                break;
+                            }
                         }
                     }
                     if let Some(pos) = pos {
-                        lock(&tile.status).pos = Some(pos.div_euclid(1000));
+                        let mut s = lock(&tile.status);
+                        s.pos = Some(pos.div_euclid(1000));
+                        s.gap = None;
                     }
                     let f = Arc::new(f);
                     tile.offer_tap(&f);
@@ -1011,6 +1256,7 @@ fn file_loop(
                 codec: Some(codec),
                 pts_us: Some(us as i64),
                 pos: None,
+                hidden: false,
                 audio: None,
             };
             off += len;
@@ -1064,7 +1310,9 @@ pub(crate) async fn connect(o: &LiveOpts) -> Result<BcCamera> {
         return Ok(cam.for_channel(o.channel).await);
     }
     *conn = None;
-    let cam = sign_in(o).await?;
+    let cam = sign_in(o)
+        .await
+        .inspect_err(crate::open_files::note_if_exhausted)?;
     // A new sign-in reads the clock again (it may have changed, e.g. for DST), keeping
     // the last known one if that fails.
     if let Ok(Some(off)) = read_offset(&cam).await {
@@ -1122,6 +1370,31 @@ pub(crate) async fn device_offset(guard: &LoginGuard, cam: &BcCamera) -> Result<
     Ok(o)
 }
 
+/// The device's clock was set, or may have been: read its offset again. Until that works
+/// nobody gets the old one; the next to need it reads it (see [`device_offset`]).
+pub(crate) async fn clock_was_set(guard: &LoginGuard, cam: &BcCamera) {
+    guard.clock_set.store(true, Ordering::Relaxed);
+    // Without one, playback took the device to be at UTC.
+    let before = guard.offset.swap(i64::MIN, Ordering::Relaxed);
+    let before = Some(before).filter(|o| *o != i64::MIN);
+    // A few times: what runs all along, like the alerts, goes by what is found here.
+    for wait in [0, 2, 5] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        match read_offset(cam).await {
+            Ok(Some(o)) => guard.offset.store(o, Ordering::Relaxed),
+            Ok(None) => {}
+            Err(e) => {
+                log::info!("the device's clock after setting it: {e:#}");
+                continue;
+            }
+        }
+        break;
+    }
+    if guard.offset() != before {
+        guard.offset_moved.store(true, Ordering::Relaxed);
+    }
+}
+
 /// How far a device's local time is ahead of the display time, in seconds: device time =
 /// display time + shift. Learns the device's offset if it isn't known yet.
 pub(crate) async fn shift(guard: &LoginGuard, cam: &BcCamera) -> Result<i64> {
@@ -1159,7 +1432,7 @@ async fn read_offset(cam: &BcCamera) -> Result<Option<i64>> {
 }
 
 /// Most clock drift a device's shown time may have for it to count as a time zone.
-const CLOCK_SLACK: i64 = 120;
+pub(crate) const CLOCK_SLACK: i64 = 120;
 
 /// The device's UTC offset: the `reported` zone, unless the `shown` wall-clock time sits
 /// on another whole quarter hour from the real time `unix`, within `CLOCK_SLACK`. A
@@ -1244,6 +1517,8 @@ async fn live_loop(tile: Arc<Tile>, opts: LiveOpts, new_decoder: NewDecoder) {
     let mut dec = new_decoder();
     let mut backoff = Duration::from_secs(1);
     let mut failures = 0;
+    // When a stream last had a picture.
+    let mut had_video: Option<Instant> = None;
     while !tile.stopped() {
         tile.set_state(connecting(failures + 1));
         // Dropping the attempt is safe: the stream stops itself in the background, and
@@ -1251,7 +1526,7 @@ async fn live_loop(tile: Arc<Tile>, opts: LiveOpts, new_decoder: NewDecoder) {
         let attempt = tokio::select! {
             biased;
             _ = tile.until_stopped() => return,
-            r = run_live(&tile, &mut dec, &opts) => r,
+            r = run_live(&tile, &mut dec, &opts, &mut had_video) => r,
         };
         let mut decoder_gone = false;
         let wait = match attempt {
@@ -1278,8 +1553,7 @@ async fn live_loop(tile: Arc<Tile>, opts: LiveOpts, new_decoder: NewDecoder) {
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                // Empty NVR slots answer 400 and end the stream immediately.
-                if msg.contains("400") || msg.contains("End of Stream") {
+                if empty_slot(&msg, had_video.map(|t| t.elapsed())) {
                     tile.set_state("no camera on this channel");
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(60)) => {}
@@ -1316,15 +1590,30 @@ fn connecting(attempt: u32) -> String {
     }
 }
 
+/// How long a camera that had a picture may refuse one before it counts as gone.
+const SWITCHING: Duration = Duration::from_secs(60);
+
+/// Whether the error `msg` means that no camera is connected: empty NVR slots answer 400 and
+/// end the stream immediately. A camera that had a picture `ago` may do so too, while it
+/// switches to another resolution or codec.
+fn empty_slot(msg: &str, ago: Option<Duration>) -> bool {
+    (msg.contains("400") || msg.contains("End of Stream")) && ago.is_none_or(|a| a >= SWITCHING)
+}
+
 enum Ended {
     Stopped,
     DecoderGone,
     StreamClosed { got_frames: bool },
 }
 
-async fn run_live(tile: &Tile, dec: &mut DecoderLink, o: &LiveOpts) -> Result<Ended> {
+async fn run_live(
+    tile: &Tile,
+    dec: &mut DecoderLink,
+    o: &LiveOpts,
+    had_video: &mut Option<Instant>,
+) -> Result<Ended> {
     let cam = connect(o).await?;
-    stream_live(&cam, tile, dec, o).await
+    stream_live(&cam, tile, dec, o, had_video).await
 }
 
 async fn stream_live(
@@ -1332,6 +1621,7 @@ async fn stream_live(
     tile: &Tile,
     dec: &mut DecoderLink,
     o: &LiveOpts,
+    had_video: &mut Option<Instant>,
 ) -> Result<Ended> {
     tile.set_encryption(cam.encryption());
     tile.set_state("starting stream…");
@@ -1389,11 +1679,13 @@ async fn stream_live(
             codec,
             pts_us: Some(us as i64),
             pos: None,
+            hidden: false,
             audio: None,
         }) {
             Ok(()) => {
                 need_key = false;
                 got_frames = true;
+                *had_video = Some(Instant::now());
             }
             // Decoder is behind: drop until the next key frame so it never sees a broken GOP.
             Err(TrySendError::Full(_)) => need_key = true,
@@ -1404,13 +1696,21 @@ async fn stream_live(
 
 /// A playback tile. A stop ends it at once, even mid-wait (see `live_loop`).
 async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder) {
+    opts.clock.join(&tile);
+    play_recordings(&tile, &opts, new_decoder).await;
+    // Nothing more comes from this one: the others needn't wait for it.
+    lock(&tile.ahead).over = true;
+}
+
+async fn play_recordings(tile: &Arc<Tile>, opts: &ReplayOpts, new_decoder: NewDecoder) {
     // A busy recorder can refuse or drop a playback session; retry a few times, resuming
     // where the other tiles are by now so this one stays in step with the timeline.
     // After the last one, the tile waits for the user's Retry, then tries as many again.
     const ATTEMPTS: u32 = 5;
     let mut dec = new_decoder();
-    let started = Instant::now();
     let mut from = opts.from;
+    // Only to begin with: what comes after the clip, or after an error, is the recorder's.
+    let mut disk = opts.disk.clone();
     // Attempts so far, across rounds (shown on the tile), and within this round.
     let (mut total, mut attempt) = (0, 0);
     let mut backoff = Duration::from_secs(1);
@@ -1420,12 +1720,21 @@ async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder)
         let ended = tokio::select! {
             biased;
             _ = tile.until_stopped() => return,
-            r = run_replay(&tile, &mut dec, &opts, from) => r,
+            r = run_replay(tile, &mut dec, opts, from, disk.take()) => r,
         };
         match ended {
             Ok(ReplayEnd::Finished) if tile.stopped() => return,
             Ok(ReplayEnd::Finished) => {
                 log::debug!("playback {}: no more recordings", tile.name);
+                // Its last pictures first: the decoder ends when it has shown them.
+                drop(dec);
+                while !tile.decoder_done() {
+                    if tile.stopped() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                tile.set_gap(Some(Gap::Over));
                 return tile.set_state("no more recordings");
             }
             Ok(ReplayEnd::DecoderGone) => {
@@ -1456,7 +1765,16 @@ async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder)
                     at: (attempt < ATTEMPTS).then(|| Instant::now() + backoff),
                     attempt: total + 1,
                 };
-                if !tile.wait_retry(retry).await {
+                // (Kept waiting for the user, its decoder has nothing to show either.)
+                if retry.at.is_none() {
+                    drop(dec);
+                    lock(&tile.ahead).over = true;
+                    if !tile.wait_retry(retry).await {
+                        return;
+                    }
+                    lock(&tile.ahead).over = false;
+                    dec = new_decoder();
+                } else if !tile.wait_retry(retry).await {
                     return;
                 }
                 backoff = (backoff * 2).min(Duration::from_secs(8));
@@ -1466,8 +1784,9 @@ async fn replay_loop(tile: Arc<Tile>, opts: ReplayOpts, new_decoder: NewDecoder)
             }
         }
         tile.set_state(connecting(total + 1));
-        // Resume where the other tiles are by now.
-        from = opts.from + started.elapsed().as_secs() as i64 * i64::from(opts.speed);
+        // Resume where the other tiles are by now, or at the start if nothing has played
+        // yet: counting the time spent trying went past a short clip, on to the next one.
+        from = opts.clock.reached_ms().div_euclid(1000);
     }
 }
 
@@ -1551,8 +1870,36 @@ fn replay_audio(tile: &Tile, backlog: &mut Backlog, speed: u32, codec: AudioCode
         codec: None,
         pts_us: None,
         pos: None,
+        hidden: false,
         audio: Some(codec),
     });
+}
+
+/// Wait for `work` and keep the decoder fed meanwhile: what is queued for it is still to be
+/// shown (the end of a clip or recording, while the next one is set up).
+async fn feeding<T>(backlog: &mut Backlog, dec: &DecoderLink, work: impl Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            r = &mut work => return r,
+            _ = tokio::time::sleep(Duration::from_millis(20)), if !backlog.is_empty() => {
+                // (A decoder that has gone is noticed by what comes next.)
+                backlog.feed(&dec.tx);
+            }
+        }
+    }
+}
+
+/// Hand the decoder all that is queued for it; false when it has gone.
+async fn drain(tile: &Tile, backlog: &mut Backlog, dec: &DecoderLink) -> bool {
+    while !backlog.is_empty() && !tile.stopped() {
+        if !backlog.feed(&dec.tx) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    true
 }
 
 async fn run_replay(
@@ -1560,17 +1907,44 @@ async fn run_replay(
     dec: &mut DecoderLink,
     o: &ReplayOpts,
     from: i64,
+    disk: Option<Pick>,
 ) -> Result<ReplayEnd> {
+    let mut backlog = Backlog::default();
+    let mut after = None;
+    if let Some(pick) = disk
+        && let Some(clip) = pick.open(from).await
+    {
+        let alone = pick.no_recorder();
+        match from_disk::play(tile, dec, o, from, clip, &mut backlog).await {
+            from_disk::End::Over(_) if alone => {
+                drain(tile, &mut backlog, dec).await;
+                return Ok(ReplayEnd::Finished);
+            }
+            from_disk::End::Over(last) => after = last,
+            from_disk::End::Stopped => return Ok(ReplayEnd::Finished),
+            from_disk::End::DecoderGone => return Ok(ReplayEnd::DecoderGone),
+        }
+    }
     let t0 = Instant::now();
-    let cam = connect(&o.live).await?;
-    log::debug!(
-        "playback {}: signed in after {} ms",
-        tile.name,
-        t0.elapsed().as_millis()
-    );
-    stream_replay(&cam, tile, dec, o, from, t0).await
+    let played = async {
+        let cam = feeding(&mut backlog, dec, connect(&o.live)).await?;
+        log::debug!(
+            "playback {}: signed in after {} ms",
+            tile.name,
+            t0.elapsed().as_millis()
+        );
+        stream_replay(&cam, tile, dec, o, from, t0, &mut backlog, after).await
+    }
+    .await;
+    if played.is_err() && after.is_some() {
+        // The end of the clip is still shown before the error.
+        drain(tile, &mut backlog, dec).await;
+    }
+    played
 }
 
+/// `after`: the clip on disk was played up to there (display ms); go on from it.
+#[allow(clippy::too_many_arguments)]
 async fn stream_replay(
     cam: &BcCamera,
     tile: &Tile,
@@ -1578,8 +1952,12 @@ async fn stream_replay(
     o: &ReplayOpts,
     from: i64,
     t0: Instant,
+    // Kept across recordings: the next one starts while the decoder is still showing the
+    // end of this one.
+    backlog: &mut Backlog,
+    mut after: Option<i64>,
 ) -> Result<ReplayEnd> {
-    use crate::clock::{self, Day, from_xml, to_xml};
+    use crate::clock::{self, Day, FrameClock, from_xml, to_xml};
     // Where a seek's time goes (`RUST_LOG=nvrlink::pipeline=debug`).
     let lap = |what: &str| {
         log::debug!(
@@ -1599,34 +1977,34 @@ async fn stream_replay(
     // `from` and the positions handed on are display time; the device searches and plays
     // in its own.
     let shift = shift(&o.live.guard, cam).await?;
-    let mut at = from + shift;
+    let mut at = after.map_or(from, |ms| ms.div_euclid(1000)) + shift;
+    // The clip on disk can go up to the end of its recording: no need to ask for that again.
+    let mut slack = i64::from(after.is_some());
     let mut empty_days = 0;
-    // Kept across recordings: the next one starts while the decoder is still showing the
-    // end of this one.
-    let mut backlog = Backlog::default();
     // The day's recordings, kept: catching up with the clock or moving to the next
     // recording needs no new search unless the list has nothing further.
     let mut listed: Option<(Day, Vec<bc::bc_protocol::Recording>)> = None;
+    // Where the frames read so far end (display ms).
+    let mut read_to: Option<i64> = after;
     while !tile.stopped() {
         let day = Day::from_local(at);
-        let turn = o.live.guard.replay_turn().await;
-        let known = listed
-            .as_ref()
-            .is_some_and(|(d, recs)| *d == day && recs.iter().any(|r| from_xml(&r.end) > at));
+        let turn = feeding(backlog, dec, o.live.guard.replay_turn()).await;
+        let known = listed.as_ref().is_some_and(|(d, recs)| {
+            *d == day && recs.iter().any(|r| from_xml(&r.end) > at + slack)
+        });
         if !known {
             tile.set_state("searching…");
             // Limited: a reply that never comes would hold the turn and stop every tile.
-            let found = tokio::time::timeout(
-                REPLAY_REQUEST,
-                cam.search_recordings(
-                    o.live.stream,
-                    to_xml(day.start()),
-                    to_xml(day.start() + 86_399),
-                ),
-            )
-            .await
-            .context("searching recordings timed out")?
-            .context("searching recordings")?;
+            let search = cam.search_recordings(
+                o.live.stream,
+                to_xml(day.start()),
+                to_xml(day.start() + 86_399),
+            );
+            let search = tokio::time::timeout(REPLAY_REQUEST, search);
+            let found = feeding(backlog, dec, search)
+                .await
+                .context("searching recordings timed out")?
+                .context("searching recordings")?;
             lap("recordings found");
             listed = Some((day, found));
         }
@@ -1637,7 +2015,7 @@ async fn stream_replay(
         if tile.stopped() {
             return Ok(ReplayEnd::Finished);
         }
-        let Some(rec) = recs.iter().find(|r| from_xml(&r.end) > at).cloned() else {
+        let Some(rec) = recs.iter().find(|r| from_xml(&r.end) > at + slack).cloned() else {
             // Nothing later today: try the next day once, then stop.
             empty_days += 1;
             if empty_days > 1 {
@@ -1647,9 +2025,51 @@ async fn stream_replay(
             continue;
         };
         empty_days = 0;
+        slack = 0;
         let start = at.max(from_xml(&rec.start));
         let end = from_xml(&rec.end);
-        lock(&tile.status).pos = Some(start - shift);
+        let start_ms = (start - shift) * 1000;
+        let speed = i64::from(o.speed.max(1));
+        if start_ms - o.clock.reached_ms() > HOLD_MS * speed && o.clock.tiles().len() > 1 {
+            // Others can set up theirs meanwhile.
+            drop(turn);
+            log::debug!(
+                "playback {}: next recording at {}, waiting",
+                tile.name,
+                clock::hms(start)
+            );
+            tile.set_state("no footage at this time");
+            while start_ms - o.clock.reached_ms() > OPEN_MS * speed {
+                if tile.stopped() {
+                    return Ok(ReplayEnd::Finished);
+                }
+                if !backlog.feed(&dec.tx)
+                    || dec.exited.try_recv()
+                        == Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                {
+                    lock(&tile.ahead).clip = None;
+                    return Ok(ReplayEnd::DecoderGone);
+                }
+                if backlog.is_empty() {
+                    lock(&tile.ahead).clip = Some((start_ms, read_to));
+                    let at = o.clock.reached_ms();
+                    if tile.next_picture(at) == Next::At(start_ms)
+                        && !o.clock.skip_gap(Instant::now())
+                    {
+                        tile.set_gap(Some(Gap::Until(start - shift)));
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            lock(&tile.ahead).clip = None;
+            at = start;
+            continue;
+        }
+        // Until the first picture, the playhead shows where that will be. Later ones come
+        // while the end of the last recording still plays.
+        if read_to.is_none() {
+            lock(&tile.status).pos = Some(start - shift);
+        }
         tile.set_state("loading…");
         log::debug!(
             "playback {}: recording {}–{}, from {}",
@@ -1658,13 +2078,12 @@ async fn stream_replay(
             clock::hms(end),
             clock::hms(start)
         );
-        let mut stream = tokio::time::timeout(
-            REPLAY_REQUEST,
-            cam.start_replay(&rec, to_xml(start), o.speed, 0),
-        )
-        .await
-        .context("starting playback timed out")?
-        .context("starting playback")?;
+        let begin = cam.start_replay(&rec, to_xml(start), o.speed, 0);
+        let begin = tokio::time::timeout(REPLAY_REQUEST, begin);
+        let mut stream = feeding(backlog, dec, begin)
+            .await
+            .context("starting playback timed out")?
+            .context("starting playback")?;
         drop(turn);
         // "Behind" from frames of the stream before this one is out of date.
         tile.behind.store(false, Ordering::Relaxed);
@@ -1676,10 +2095,12 @@ async fn stream_replay(
         tile.set_state("waiting for video…");
         let mut got_video = false;
         let mut rate = DeliveryRate::new();
-        // (Unix seconds, µs counter) of the last key frame, to place P-frames in time.
-        let mut base: Option<(i64, u32)> = None;
+        let mut times = FrameClock::new(offset, (from_xml(&rec.start), end), start);
         // Set when this tile fell too far behind the shared clock: where to start again.
         let mut resync: Option<i64> = None;
+        // Going over what came from the disk already: it starts at a key frame before the end
+        // of that.
+        let mut again = after.is_some_and(|ms| ms >= start_ms);
         loop {
             if tile.stopped() {
                 let _ = stream.shutdown().await;
@@ -1690,7 +2111,9 @@ async fn stream_replay(
             {
                 // What is queued is out of date now. Start a little ahead: by the time the
                 // new stream's first frame arrives the clock has moved on.
-                backlog = Backlog::default();
+                *backlog = Backlog::default();
+                // (Not all of the clip from the disk was shown then.)
+                after = None;
                 resync = Some((ms + o.clock.startup_lead_ms()).div_euclid(1000) + shift);
                 break;
             }
@@ -1699,10 +2122,14 @@ async fn stream_replay(
                 return Ok(ReplayEnd::DecoderGone);
             }
             // With frames waiting for the decoder, look back often to hand them over.
-            let wait = if backlog.is_empty() {
-                Duration::from_secs(15)
-            } else {
+            let wait = if !backlog.is_empty() {
                 Duration::from_millis(10)
+            } else if read_to.is_some_and(|p| p + shift * 1000 >= end * 1000 - 1_500) {
+                // At its end. Not every device says so; waiting for more would hold up the
+                // next recording.
+                Duration::from_secs(3)
+            } else {
+                Duration::from_secs(15)
             };
             // A dead decoder must not read as "the device stopped sending" (the end).
             let got = tokio::select! {
@@ -1727,28 +2154,36 @@ async fn stream_replay(
             let (data, key, vt, us, time) = match media {
                 BcMedia::Iframe(f) => (f.data, true, f.video_type, f.microseconds, f.time),
                 BcMedia::Pframe(f) => (f.data, false, f.video_type, f.microseconds, None),
+                // (Sound that came from the disk already isn't played again.)
+                BcMedia::Aac(_) | BcMedia::Adpcm(_) if again => continue,
                 BcMedia::Aac(a) => {
-                    replay_audio(tile, &mut backlog, o.speed, AudioCodec::Aac, a.data);
+                    replay_audio(tile, backlog, o.speed, AudioCodec::Aac, a.data);
                     continue;
                 }
                 BcMedia::Adpcm(a) => {
-                    replay_audio(tile, &mut backlog, o.speed, AudioCodec::Adpcm, a.data);
+                    replay_audio(tile, backlog, o.speed, AudioCodec::Adpcm, a.data);
                     continue;
                 }
                 _ => continue,
             };
-            if let (true, Some(t)) = (key, time) {
-                base = Some((i64::from(t), us));
+            if let (true, Some(t)) = (key, time)
+                && let Some(c) = times.key_frame(i64::from(t), us)
+            {
+                log::info!(
+                    "playback {}: frame times are {c:+} s off their recording; corrected",
+                    tile.name
+                );
             }
             if let Some(line) = rate.frame(us, Instant::now()) {
                 log::debug!("playback {} ({}x): {line}", tile.name, o.speed);
             }
-            let pos =
-                base.map(|(t, us0)| (t + offset) * 1000 + i64::from(us.wrapping_sub(us0) / 1_000));
+            let pos = times.position_ms(us);
             if pos.is_some_and(|p| p > (end + 2) * 1000) {
                 break;
             }
             let pos = pos.map(|p| p - shift * 1000);
+            again = after.is_some_and(|ms| pos.is_some_and(|p| p <= ms));
+            read_to = pos.max(read_to);
             let codec = Some(match vt {
                 VideoType::H264 => Codec::H264,
                 VideoType::H265 => Codec::Hevc,
@@ -1759,6 +2194,7 @@ async fn stream_replay(
                 codec,
                 pts_us: Some(i64::from(us)),
                 pos,
+                hidden: again,
                 audio: None,
             };
             if !got_video {
@@ -1783,13 +2219,44 @@ async fn stream_replay(
     }
     // No more recordings: let the decoder show what is left (no stream is open now, so
     // waiting holds up nothing else).
-    while !backlog.is_empty() && !tile.stopped() {
-        if !backlog.feed(&dec.tx) {
-            return Ok(ReplayEnd::DecoderGone);
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    if !drain(tile, backlog, dec).await {
+        return Ok(ReplayEnd::DecoderGone);
     }
     Ok(ReplayEnd::Finished)
+}
+
+/// Options for playing a test clip from disk: there is no device, and it is never looked for.
+pub fn no_recorder() -> LiveOpts {
+    let guard = LoginGuard::new(false);
+    guard.rejected.store(true, Ordering::Relaxed);
+    LiveOpts {
+        host: std::net::Ipv4Addr::UNSPECIFIED.into(),
+        port: 0,
+        user: String::new(),
+        password: Arc::default(),
+        channel: 0,
+        stream: StreamKind::Main,
+        handle: None,
+        guard,
+    }
+}
+
+/// Options of a session already signed in over `cam` (a scripted connection).
+#[cfg(test)]
+pub(crate) async fn signed_in_over(cam: BcCamera) -> LiveOpts {
+    let guard = LoginGuard::new(false);
+    *guard.conn.lock().await = Some(Arc::new(cam));
+    LiveOpts {
+        // TEST-NET-1: nothing answers here.
+        host: "192.0.2.1".parse().unwrap(),
+        port: 9,
+        user: "admin".into(),
+        password: Arc::new("not-a-real-password".into()),
+        channel: 0,
+        stream: StreamKind::Sub,
+        handle: None,
+        guard,
+    }
 }
 
 #[cfg(test)]
@@ -1797,9 +2264,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_camera_that_switches_its_stream_is_not_an_empty_slot() {
+        let refused = "start stream: code 400";
+        assert!(empty_slot(refused, None));
+        assert!(!empty_slot(refused, Some(Duration::from_secs(5))));
+        assert!(empty_slot(refused, Some(SWITCHING)), "unplugged");
+        assert!(!empty_slot("timed out connecting", None));
+    }
+
+    #[test]
     fn the_clock_starts_with_the_first_frame_and_runs_at_its_speed() {
         let t0 = Instant::now();
-        let c = PlayClock::new(4);
+        let c = PlayClock::new(4, 10);
         assert_eq!(c.position_ms(t0), None, "not started");
         // The first frame anywhere starts it.
         assert_eq!(c.due(10_000, t0), t0);
@@ -1809,6 +2285,148 @@ mod tests {
         let later = t0 + Duration::from_secs(1);
         assert!(c.due(11_000, later) < later);
         assert_eq!(c.position_ms(later), Some(14_000));
+    }
+
+    #[test]
+    fn a_camera_that_skipped_ahead_does_not_start_the_clock_for_the_others() {
+        let c = PlayClock::new(1, 1_000);
+        let t0 = lock(&c.run).created;
+        let (near, far) = (1_004_000, 1_480_000);
+        // Alone, whatever comes is what there is to show.
+        let tiles = [1, 2].map(|n| Tile::new(n, "test".into()));
+        c.join(&tiles[0]);
+        assert!(c.may_start(far, t0));
+        // With another camera, it waits for that one's picture…
+        c.join(&tiles[1]);
+        assert!(!c.may_start(far, t0));
+        assert!(c.may_start(near, t0));
+        // …but not for good.
+        assert!(c.may_start(far, t0 + Duration::from_secs(5)));
+        // Once the clock runs, `due` keeps it in step.
+        c.due(near, t0);
+        assert!(c.may_start(far, t0));
+    }
+
+    /// A clock at 1× from `from` s with two tiles on it.
+    fn shared_clock(from: i64) -> (Arc<PlayClock>, [Arc<Tile>; 2]) {
+        let c = PlayClock::new(1, from);
+        let tiles = [1, 2].map(|n| Tile::new(n, "test".into()));
+        tiles.iter().for_each(|t| c.join(t));
+        (c, tiles)
+    }
+
+    #[test]
+    fn a_gap_is_skipped_only_when_no_tile_has_footage() {
+        let (c, [a, b]) = shared_clock(1_000);
+        let t0 = Instant::now();
+        c.due(1_000_000, t0);
+        // `a` waits with its next clip; `b` may show something any moment.
+        lock(&a.ahead).frame = Some(1_480_000);
+        assert!(!c.skip_gap(t0));
+        // `b` plays: its next frame is due now.
+        lock(&b.ahead).frame = Some(1_000_066);
+        assert!(!c.skip_gap(t0));
+        // `b` waits too, for an earlier clip: that is next.
+        lock(&b.ahead).frame = Some(1_300_000);
+        assert!(c.skip_gap(t0));
+        assert_eq!(c.reached_ms(), 1_300_000);
+        assert!(!c.skip_gap(t0), "once");
+        // The clock starts again with that clip's first picture, whenever it comes.
+        let later = t0 + Duration::from_secs(2);
+        assert!(c.may_start(1_300_000, later));
+        assert_eq!(c.due(1_300_000, later), later);
+        // `b` has nothing left, its decoder has finished: `a` is next.
+        *lock(&b.ahead) = Ahead {
+            over: true,
+            ..Default::default()
+        };
+        assert!(c.skip_gap(later));
+        assert_eq!(c.reached_ms(), 1_480_000);
+        // A tile that has been stopped doesn't count.
+        let (c, [a, b]) = shared_clock(1_000);
+        lock(&a.ahead).frame = Some(1_480_000);
+        assert!(!c.skip_gap(t0));
+        b.stop();
+        assert!(c.skip_gap(t0));
+    }
+
+    #[test]
+    fn a_held_recording_counts_once_what_came_before_was_shown() {
+        let tile = Tile::new(1, "test".into());
+        lock(&tile.ahead).clip = Some((500_000, None));
+        assert_eq!(tile.next_picture(0), Next::At(500_000), "nothing before it");
+        lock(&tile.ahead).clip = Some((500_000, Some(100_000)));
+        assert_eq!(tile.next_picture(98_000), Next::Soon);
+        lock(&tile.status).pos = Some(99);
+        assert_eq!(tile.next_picture(98_000), Next::At(500_000), "shown");
+        lock(&tile.status).pos = None;
+        assert_eq!(tile.next_picture(106_000), Next::At(500_000), "never came");
+    }
+
+    #[test]
+    fn a_frame_after_a_gap_is_shown_at_once_when_alone_and_waits_when_not() {
+        // Alone: the next clip follows straight on.
+        let c = PlayClock::new(1, 1_000);
+        let tile = Tile::new(1, "test".into());
+        c.join(&tile);
+        c.due(1_000_000, Instant::now());
+        let t0 = Instant::now();
+        assert!(matches!(wait_turn(&tile, &c, 1_480_000), Turn::Show));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert_eq!(tile.status().gap, None);
+
+        // With another camera playing: it waits, and says for what.
+        let (c, [a, _b]) = shared_clock(1_000);
+        c.due(1_000_000, Instant::now());
+        let waiting = {
+            let (c, a) = (c.clone(), a.clone());
+            std::thread::spawn(move || matches!(wait_turn(&a, &c, 1_480_000), Turn::Stopped))
+        };
+        let t0 = Instant::now();
+        while a.status().gap.is_none() && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(a.status().gap, Some(Gap::Until(1_480)));
+        a.stop();
+        assert!(waiting.join().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_recording_far_ahead_is_not_opened_while_another_camera_plays() {
+        let midnight = 1_000 * 86_400;
+        let clip = (midnight + 50_000, midnight + 50_020);
+        let rec = recorder_with_a_recording(clip, clip.0).await;
+        let shift = crate::clock::display_offset();
+        let from = clip.0 - 600 + shift;
+        let clock = PlayClock::new(1, from);
+        // Another camera is playing.
+        let other = Tile::new(2, "other".into());
+        clock.join(&other);
+        clock.due(from * 1000, Instant::now());
+        let tile = Tile::new(1, "test".into());
+        let (decoder, given) = noting_decoder(&tile);
+        let o = ReplayOpts {
+            live: opts(rec.guard.clone()),
+            from,
+            speed: 1,
+            clock: clock.clone(),
+            disk: None,
+        };
+        let task = tokio::spawn(replay_loop(tile.clone(), o, decoder));
+        let until = Some(Gap::Until(clip.0 + shift));
+        assert!(eventually(Duration::from_secs(5), || tile.status().gap == until).await);
+        assert!(rec.seeks.lock().unwrap().is_empty(), "opened too early");
+        assert_eq!(tile.status().pos, None, "the playhead isn't there yet");
+        // The other camera runs out of footage: now its clip is next, and is opened.
+        other.stop();
+        let got = || given.lock().unwrap().len() >= 2;
+        assert!(eventually(Duration::from_secs(5), got).await);
+        assert_eq!(*rec.seeks.lock().unwrap(), [clip.0]);
+        tile.stop();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("stops")
+            .unwrap();
     }
 
     fn opts(guard: Arc<LoginGuard>) -> LiveOpts {
@@ -1845,6 +2463,7 @@ mod tests {
             codec: None,
             pts_us: None,
             pos: None,
+            hidden: false,
             audio: None,
         }
     }
@@ -1886,6 +2505,35 @@ mod tests {
         assert!(!b.push(au(1, false)), "still waiting for a key frame");
         assert!(b.push(au(1, true)));
         assert!(b.push(au(1, false)));
+    }
+
+    /// Every retry opens a socket: one left behind each time ends in "too many open
+    /// files" (#26).
+    #[tokio::test]
+    async fn a_failed_sign_in_closes_its_socket() {
+        use tokio::io::AsyncReadExt;
+        let device = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = device.local_addr().unwrap();
+        for hangs_up in [false, true] {
+            let mut o = opts(LoginGuard::new(false));
+            (o.host, o.port) = (addr.ip(), addr.port());
+            let attempt = tokio::spawn(async move {
+                // A device that says nothing: give up, as the app does.
+                let _ = tokio::time::timeout(Duration::from_millis(300), connect(&o)).await;
+            });
+            let (mut socket, _) = device.accept().await.unwrap();
+            if hangs_up {
+                use tokio::io::AsyncWriteExt;
+                socket.shutdown().await.unwrap();
+            }
+            // Reads the sign-in, then the end: the app closed its side.
+            let mut sent = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut sent))
+                .await
+                .expect("the socket was left open")
+                .ok();
+            attempt.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2095,7 +2743,8 @@ mod tests {
             live: opts(guard.clone()),
             from: 0,
             speed: 1,
-            clock: PlayClock::new(1),
+            clock: PlayClock::new(1, 0),
+            disk: None,
         };
         let task = tokio::spawn(replay_loop(tile.clone(), o, draining_decoder(&tile)));
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2121,6 +2770,11 @@ mod tests {
     ///
     /// The script is strict about order: search, then seek, open, play, and the stop.
     async fn recorder_with_a_day_long_recording(midnight: i64, began: i64) -> Scripted {
+        recorder_with_a_recording((midnight, midnight + 86_399), began).await
+    }
+
+    /// The same with a recording from `start` to `end` (device-local seconds).
+    async fn recorder_with_a_recording((start, end): (i64, i64), began: i64) -> Scripted {
         use crate::clock::{from_xml, to_xml};
         use bc::bc::model::*;
         use bc::bc::xml::{BcXml, FileInfo, FileInfoList, xml_ver};
@@ -2137,8 +2791,8 @@ mod tests {
         let recording = FileInfo {
             name: Some("rec".into()),
             stream_type: Some("subStream".into()),
-            start_time: Some(to_xml(midnight)),
-            end_time: Some(to_xml(midnight + 86_399)),
+            start_time: Some(to_xml(start)),
+            end_time: Some(to_xml(end)),
             ..Default::default()
         };
         // The search: a handle, the recording, nothing new, the end.
@@ -2240,7 +2894,8 @@ mod tests {
             live: opts(rec.guard.clone()),
             from,
             speed: 1,
-            clock: PlayClock::new(1),
+            clock: PlayClock::new(1, from),
+            disk: None,
         };
         let task = tokio::spawn(replay_loop(tile.clone(), o, decoder));
         let arrived = eventually(Duration::from_secs(5), || {
@@ -2276,6 +2931,150 @@ mod tests {
         );
         // The playhead shows the time asked for while the picture loads.
         assert_eq!(tile.status().pos, Some(asked));
+    }
+
+    /// A folder that is removed again.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A clip on disk, and what is given to the decoder: a picture every 500 ms from
+    /// `first` to `last` (Unix s), then one more 30 ms after that.
+    fn on_disk(name: &str, (first, last): (i64, i64), sample: bool) -> (Pick, Vec<i64>, Folder) {
+        let dir = std::env::temp_dir().join(format!("nvrlink-disk-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = crate::cache::Cache::open_at(Some(dir.clone()), 1 << 30).expect("opens");
+        let key = crate::cache::ClipKey {
+            camera: "192.0.2.1:9/0@0".into(),
+            stream: StreamKind::Main,
+        };
+        let mut w = cache.writer(key.clone()).unwrap();
+        let mut times: Vec<i64> = (first * 2..=last * 2).map(|half| half * 500).collect();
+        times.push(last * 1000 + 30);
+        for (i, ms) in times.iter().enumerate() {
+            w.video(Codec::H264, i % 4 == 0, *ms, &[1; 32]).unwrap();
+        }
+        w.finish().unwrap();
+        let shown = crate::clock::display_offset() * 1000;
+        times.iter_mut().for_each(|t| *t += shown);
+        let pick = Pick::of(cache, key, (first, last), sample);
+        (pick, times, Folder(dir))
+    }
+
+    /// The video frames a decoder was given: (position in ms, not to be shown).
+    type Shown = Arc<Mutex<Vec<(i64, bool)>>>;
+
+    fn noting_what_is_shown(tile: &Arc<Tile>) -> (NewDecoder, Shown) {
+        let given = Shown::default();
+        let (tile, out) = (tile.clone(), given.clone());
+        let new: NewDecoder = Box::new(move || {
+            let out = out.clone();
+            start_decoder(&tile, 8, move |_, rx| {
+                while let Ok(au) = rx.recv() {
+                    out.lock().unwrap().push((au.pos.unwrap(), au.hidden));
+                }
+            })
+        });
+        (new, given)
+    }
+
+    fn from_disk_opts(live: LiveOpts, from: i64, disk: Pick) -> ReplayOpts {
+        ReplayOpts {
+            live,
+            from,
+            speed: 1,
+            clock: PlayClock::new(1, from),
+            disk: Some(disk),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_event_on_disk_plays_at_once_and_goes_on_from_the_recorder_where_it_ends() {
+        let midnight = 1_000 * 86_400;
+        let t = midnight + 14 * 3600;
+        let zone = crate::clock::display_offset();
+        // The recorder starts at a key frame that the clip has too.
+        let rec = recorder_with_a_day_long_recording(midnight, t + 4).await;
+        let (pick, on_disk, _folder) = on_disk("goes-on", (t, t + 4), false);
+        let tile = Tile::new(1, "test".into());
+        let (decoder, given) = noting_what_is_shown(&tile);
+        // The recorder is busy with something else: the clip doesn't wait for it.
+        let busy = rec.guard.replay_turn().await;
+        let o = from_disk_opts(opts(rec.guard.clone()), t + 1 + zone, pick);
+        let task = tokio::spawn(replay_loop(tile.clone(), o, decoder));
+        let have = |n: usize| given.lock().unwrap().len() >= n;
+        assert!(eventually(Duration::from_secs(5), || have(on_disk.len())).await);
+        assert_eq!(tile.status().state, "playing");
+        assert!(rec.seeks.lock().unwrap().is_empty());
+        drop(busy);
+        assert!(eventually(Duration::from_secs(5), || have(on_disk.len() + 2)).await);
+        assert_eq!(*rec.seeks.lock().unwrap(), [t + 4], "from its last second");
+        let mut all: Vec<_> = on_disk.iter().map(|ms| (*ms, false)).collect();
+        // Seen already (the clip ends 30 ms later), then new.
+        let again = (t + 4 + zone) * 1000;
+        all.extend([(again, true), (again + 66, false)]);
+        assert_eq!(*given.lock().unwrap(), all);
+        assert!(!tile.status().from_disk);
+        tile.stop();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_event_no_longer_on_disk_plays_from_the_recorder() {
+        let midnight = 1_000 * 86_400;
+        let t = midnight + 14 * 3600;
+        let from = t + crate::clock::display_offset();
+        let rec = recorder_with_a_day_long_recording(midnight, t).await;
+        let (pick, _, _folder) = on_disk("gone", (t, t + 4), false);
+        pick.delete();
+        let tile = Tile::new(1, "test".into());
+        let (decoder, given) = noting_what_is_shown(&tile);
+        let o = from_disk_opts(opts(rec.guard.clone()), from, pick);
+        let task = tokio::spawn(replay_loop(tile.clone(), o, decoder));
+        assert!(eventually(Duration::from_secs(5), || given.lock().unwrap().len() >= 2).await);
+        assert_eq!(*rec.seeks.lock().unwrap(), [t]);
+        assert_eq!(given.lock().unwrap()[0], (from * 1000, false));
+        tile.stop();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_clip_plays_to_its_end_when_the_recorder_cant_be_reached() {
+        let t = 1_000 * 86_400;
+        for sample in [false, true] {
+            let (pick, on_disk, _folder) = on_disk(&format!("alone-{sample}"), (t, t + 4), sample);
+            let tile = Tile::new(1, "test".into());
+            let (decoder, given) = noting_what_is_shown(&tile);
+            let from = t + crate::clock::display_offset();
+            // (The password was rejected: nothing is sent.)
+            let o = from_disk_opts(no_recorder(), from, pick);
+            replay_loop(tile.clone(), o, decoder).await;
+            let all: Vec<_> = on_disk.iter().map(|ms| (*ms, false)).collect();
+            assert!(eventually(Duration::from_secs(2), || *given.lock().unwrap() == all).await);
+            assert_eq!(tile.status().error.is_some(), !sample);
+        }
+    }
+
+    #[tokio::test]
+    async fn frames_stamped_in_local_time_show_the_recordings_time() {
+        let midnight = 1_000 * 86_400;
+        let clip = (midnight + 15 * 3600 + 480, midnight + 15 * 3600 + 504);
+        // A camera behind a recorder at UTC-8 that stamps its frames in local time.
+        let rec = recorder_with_a_recording(clip, clip.0).await;
+        rec.guard.offset.store(-8 * 3600, Ordering::Relaxed);
+        let shown = crate::clock::display_offset() + 8 * 3600;
+        let (_, given) = play_scripted(&rec, clip.0 + shown, 2).await;
+        assert_eq!(*rec.seeks.lock().unwrap(), [clip.0]);
+        assert_eq!(
+            given,
+            [
+                (true, Some((clip.0 + shown) * 1000)),
+                (false, Some((clip.0 + shown) * 1000 + 66))
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2434,6 +3233,62 @@ mod tests {
         assert_eq!(choose_offset(unix + 3 * 86_400, unix, pst), pst);
     }
 
+    /// Setting a clock that was days off, in summer: the zone without daylight saving was
+    /// all there was to go by before.
+    #[tokio::test]
+    async fn a_set_clock_replaces_the_offset_everyone_uses() {
+        use bc::bc::model::MSG_ID_GET_GENERAL;
+        use bc::bc::xml::{BcXml, SystemGeneral};
+        use bc::bc_protocol::connection::mock::{MockConnection, reply_200_xml, reply_err_code};
+        let shows = |offset: i64| {
+            move |req: &bc::bc::model::Bc| {
+                let t = crate::clock::to_xml(crate::clock::now_local(offset));
+                let general = SystemGeneral {
+                    time_zone: Some(-3600),
+                    year: Some(t.year),
+                    month: Some(t.month),
+                    day: Some(t.day),
+                    hour: Some(t.hour),
+                    minute: Some(t.minute),
+                    second: Some(t.second),
+                    ..Default::default()
+                };
+                let system_general = Some(general);
+                reply_200_xml(
+                    req,
+                    BcXml {
+                        system_general,
+                        ..Default::default()
+                    },
+                )
+            }
+        };
+        let script = MockConnection::new()
+            .expect_msg(MSG_ID_GET_GENERAL)
+            .reply_with(shows(3600 - 3 * 86_400))
+            // Busy right after: asked again.
+            .expect_msg(MSG_ID_GET_GENERAL)
+            .reply_with(|req| reply_err_code(req, 400))
+            .expect_msg(MSG_ID_GET_GENERAL)
+            .reply_with(shows(7200))
+            .expect_msg(MSG_ID_GET_GENERAL)
+            .reply_with(shows(7200));
+        let cam = BcCamera::from_mock_connection(script.build().await).await;
+        cam.test_set_ability("general", false).await;
+        let guard = LoginGuard::new(false);
+        assert_eq!(device_offset(&guard, &cam).await.unwrap(), Some(3600));
+        clock_was_set(&guard, &cam).await;
+        assert_eq!(guard.offset(), Some(7200));
+        assert!(guard.take_offset_moved());
+        assert!(guard.take_clock_set());
+        assert!(!guard.take_offset_moved(), "told once");
+        // The same offset as before: nothing is out of date.
+        clock_was_set(&guard, &cam).await;
+        assert_eq!(guard.offset(), Some(7200));
+        assert!(!guard.take_offset_moved());
+        assert!(guard.take_clock_set(), "but its clock was set");
+    }
+
     #[test]
     fn fatal_errors() {
         let weak = anyhow::Error::new(bc::Error::WeakEncryption(
@@ -2466,5 +3321,126 @@ mod tests {
         assert!(guard.refused_encryption());
         assert!(!guard.rejected());
         assert_eq!(guard.encryption(), None);
+    }
+
+    /// A clip made with the `ffmpeg` CLI, as the packets a camera would send.
+    fn clip(encoder: &str, codec: Codec, size: &str) -> Option<Vec<Au>> {
+        let kind = if codec == Codec::H264 { "h264" } else { "hevc" };
+        let name = format!("nvrlink-switch-{}-{size}.{kind}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let made = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc=size={size}:rate=10"))
+            .args(["-frames:v", "10", "-pix_fmt", "yuv420p", "-bf", "0"])
+            .args(["-c:v", encoder, "-f", kind])
+            .stderr(std::process::Stdio::null())
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !made {
+            return None;
+        }
+        let mut input = video::ff::format::input(&path).unwrap();
+        let aus = input
+            .packets()
+            .map(|(_, p)| Au {
+                data: p.data().unwrap().to_vec(),
+                key: p.is_key(),
+                codec: Some(codec),
+                pts_us: None,
+                pos: None,
+                hidden: false,
+                audio: None,
+            })
+            .collect();
+        let _ = std::fs::remove_file(&path);
+        Some(aus)
+    }
+
+    #[test]
+    fn pictures_seen_already_are_decoded_but_not_shown() {
+        let Some(mut aus) = clip("libx264", Codec::H264, "320x240") else {
+            if std::env::var_os("NVRLINK_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+                panic!("no ffmpeg CLI with libx264");
+            }
+            eprintln!("SKIPPED: no ffmpeg CLI with libx264");
+            return;
+        };
+        let tile = Tile::new(1, "test".into());
+        let clock = PlayClock::new(1, 1_000);
+        clock.join(&tile);
+        let (tx, rx) = sync_channel(1000);
+        for (i, au) in aus.iter_mut().enumerate() {
+            let ms = i as i64 * 20;
+            au.pts_us = Some(ms * 1000);
+            au.pos = Some(1_000_000 + ms);
+            au.hidden = i < 6;
+        }
+        let total = aus.len();
+        aus.into_iter().for_each(|a| tx.send(a).unwrap());
+        drop(tx);
+        let shown = Arc::new(AtomicUsize::new(0));
+        let repaint: Repaint = {
+            let shown = shown.clone();
+            Arc::new(move || {
+                shown.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        decode_loop(&tile, rx, HwMode::Off, &repaint, Some(clock.clone()));
+        assert_eq!(shown.load(Ordering::SeqCst), total - 6);
+        assert_eq!(tile.status().error, None);
+        assert!(
+            clock.reached_ms() >= 1_000_120,
+            "it starts with the first one shown"
+        );
+    }
+
+    /// What a camera's new resolution or codec looks like from here, when its stream goes on.
+    #[test]
+    fn the_picture_goes_on_when_the_stream_changes_size_or_codec() {
+        let clips = [
+            ("libx264", Codec::H264, "640x360"),
+            ("libx264", Codec::H264, "1280x720"),
+            ("libx265", Codec::Hevc, "1280x720"),
+            ("libx265", Codec::Hevc, "640x480"),
+            ("libx264", Codec::H264, "640x360"),
+        ];
+        for hw in [HwMode::Off, HwMode::Auto] {
+            let tile = Tile::new(1, "test".into());
+            let (tx, rx) = std::sync::mpsc::sync_channel(1000);
+            for (encoder, codec, size) in clips {
+                let Some(aus) = clip(encoder, codec, size) else {
+                    if std::env::var_os("NVRLINK_REQUIRE_FFMPEG").is_some_and(|v| v == "1") {
+                        panic!("no ffmpeg CLI with {encoder}");
+                    }
+                    eprintln!("SKIPPED: no ffmpeg CLI with {encoder}");
+                    return;
+                };
+                aus.into_iter().for_each(|a| tx.send(a).unwrap());
+            }
+            drop(tx);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let repaint: Repaint = {
+                let (tile, seen) = (tile.clone(), seen.clone());
+                Arc::new(move || {
+                    let f = lock(&tile.latest).clone().unwrap();
+                    let codec = tile.status().codec.unwrap();
+                    lock(&seen).push((codec, f.width, f.height));
+                })
+            };
+            decode_loop(&tile, rx, hw, &repaint, None);
+            let mut seen = lock(&seen).clone();
+            assert_eq!(seen.len(), 50, "{hw:?}: no picture is lost");
+            seen.dedup();
+            let want = [
+                ("H.264", 640, 360),
+                ("H.264", 1280, 720),
+                ("HEVC", 1280, 720),
+                ("HEVC", 640, 480),
+                ("H.264", 640, 360),
+            ];
+            assert_eq!(seen, want, "{hw:?}");
+            assert_eq!(tile.status().error, None);
+        }
     }
 }

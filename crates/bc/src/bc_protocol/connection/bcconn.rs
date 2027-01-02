@@ -7,7 +7,9 @@ use log::*;
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use tokio::sync::mpsc::{channel, Sender};
+use std::time::Duration;
+use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
@@ -96,8 +98,9 @@ impl BcConnection {
 		});
 
 		let thread_cancel = cancel.clone();
+		let thread_closed = closed.clone();
 		rx_thread.spawn(async move {
-			tokio::select! {
+			let r = tokio::select! {
 				_ = thread_cancel.cancelled() => Result::Ok(()),
 				v = async {
 					loop {
@@ -107,7 +110,11 @@ impl BcConnection {
 						}
 					}
 				}=> v
-			}
+			};
+			// nvrlink patch: nothing is delivered any more, so the connection is done
+			// even if the socket is not.
+			thread_closed.store(true, std::sync::atomic::Ordering::Relaxed);
+			r
 		});
 
 		Ok(BcConnection {
@@ -130,24 +137,65 @@ impl BcConnection {
 	}
 
 	pub async fn subscribe(&self, msg_id: u32, msg_num: u16) -> Result<BcSubscription<'_>> {
-		let (tx, rx) = channel(100);
-		self.poll_commander
-			.send(PollCommand::AddSubscriber(msg_id, Some(msg_num), tx))
-			.await?;
+		let rx = self.add_subscriber(msg_id, Some(msg_num)).await?;
 		Ok(BcSubscription::new(rx, Some(msg_num as u32), self))
+	}
+
+	/// Fails when `msg_num` is taken. (nvrlink patch: this returned Ok, the request was
+	/// sent, and the refusal came in place of its answer, which went to the other one.)
+	///
+	/// This waits for the poller, so a subscription that is no longer read must be dropped
+	/// before: a full one holds the poller up.
+	async fn add_subscriber(&self, msg_id: u32, msg_num: Option<u16>) -> Result<Receiver<Result<Bc>>> {
+		let (tx, rx) = channel(100);
+		let (added_tx, added_rx) = oneshot::channel();
+		self.poll_commander
+			.send(PollCommand::AddSubscriber(msg_id, msg_num, tx, added_tx))
+			.await?;
+		added_rx.await.map_err(|_| Error::DroppedConnection)??;
+		Ok(rx)
+	}
+
+	/// Tell the device to end a stream, and wait a moment for its answer (nvrlink patch).
+	///
+	/// `stop` is sent even when the poller is too busy to take a subscription in time: a
+	/// stream that isn't stopped goes on, and keeps one of the device's few places.
+	pub(crate) async fn send_stop(&self, stop: Bc) -> Result<()> {
+		const WAIT: Duration = Duration::from_secs(2);
+		let subscribed = self.subscribe(stop.meta.msg_id, stop.meta.msg_num);
+		let Ok(Ok(mut sub)) = tokio::time::timeout(WAIT, subscribed).await else {
+			return tokio::time::timeout(WAIT, self.send(stop)).await.unwrap_or(Ok(()));
+		};
+		sub.send(stop).await?;
+		let Ok(reply) = tokio::time::timeout(WAIT, sub.recv()).await else {
+			return Ok(());
+		};
+		match reply?.meta {
+			BcMeta {
+				response_code: 200, ..
+			} => Ok(()),
+			meta => Err(Error::CameraServiceUnavailable {
+				id: meta.msg_id,
+				code: meta.response_code,
+			}),
+		}
 	}
 
 	/// Some messages are initiated by the camera. This creates a handler for them
 	/// It requires a closure that will be used to handle the message
 	/// and return either None or Some(Bc) reply
+	///
+	/// Fails when the message already has a handler. (nvrlink patch: that used to end the
+	/// whole connection, and this returned Ok.)
 	pub async fn handle_msg<T>(&self, msg_id: u32, handler: T) -> Result<()>
 	where
 		T: 'static + Send + Sync + for<'a> Fn(&'a Bc) -> BoxFuture<'a, Option<Bc>>,
 	{
+		let (added_tx, added_rx) = oneshot::channel();
 		self.poll_commander
-			.send(PollCommand::AddHandler(msg_id, Arc::new(handler)))
+			.send(PollCommand::AddHandler(msg_id, Arc::new(handler), added_tx))
 			.await?;
-		Ok(())
+		added_rx.await.map_err(|_| Error::DroppedConnection)?
 	}
 
 	/// Stop a message handler created using [`handle_msg`]
@@ -167,10 +215,7 @@ impl BcConnection {
 	///
 	/// This function creates a temporary handle to grab this single message
 	pub async fn subscribe_to_id(&self, msg_id: u32) -> Result<BcSubscription<'_>> {
-		let (tx, rx) = channel(100);
-		self.poll_commander
-			.send(PollCommand::AddSubscriber(msg_id, None, tx))
-			.await?;
+		let rx = self.add_subscriber(msg_id, None).await?;
 		Ok(BcSubscription::new(rx, None, self))
 	}
 
@@ -193,7 +238,8 @@ impl BcConnection {
 	}
 
 	pub async fn shutdown(&self) -> Result<()> {
-		let _ = self.poll_commander.send(PollCommand::Disconnect).await;
+		// nvrlink patch: cancel first. Waiting for room in the poller's queue could take
+		// forever when the poller itself was stuck.
 		self.cancel.cancel();
 		let mut locked_threads = self.rx_thread.write().await;
 		while locked_threads.join_next().await.is_some() {}
@@ -239,9 +285,14 @@ impl Drop for BcConnection {
 
 enum PollCommand {
 	Bc(Box<Result<Bc>>),
-	AddHandler(u32, Arc<MsgHandler>),
+	AddHandler(u32, Arc<MsgHandler>, oneshot::Sender<Result<()>>),
 	RemoveHandler(u32),
-	AddSubscriber(u32, Option<u16>, Sender<Result<Bc>>),
+	AddSubscriber(
+		u32,
+		Option<u16>,
+		Sender<Result<Bc>>,
+		oneshot::Sender<Result<()>>,
+	),
 	Disconnect,
 }
 
@@ -249,12 +300,27 @@ impl std::fmt::Debug for PollCommand {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			PollCommand::Bc(_) => f.write_str("PollCommand::Bc"),
-			PollCommand::AddHandler(_, _) => f.write_str("PollCommand::AddHandler"),
+			PollCommand::AddHandler(_, _, _) => f.write_str("PollCommand::AddHandler"),
 			PollCommand::RemoveHandler(_) => f.write_str("PollCommand::RemoveHandler"),
-			PollCommand::AddSubscriber(_, _, _) => f.write_str("PollCommand::AddSubscriber"),
+			PollCommand::AddSubscriber(_, _, _, _) => f.write_str("PollCommand::AddSubscriber"),
 			PollCommand::Disconnect => f.write_str("PollCommand::Disconnect"),
 		}
 	}
+}
+
+/// How long the poller waits for a subscriber whose queue is full.
+///
+/// nvrlink patch: it waited for good, and with it every other stream on the connection.
+/// Waiting a while is deliberate: a download arrives faster than it can be written, and this
+/// is what slows the device down.
+const STUCK: Duration = Duration::from_secs(5);
+
+/// Hand `message` to a subscriber. False when it has not taken anything for [`STUCK`]. A
+/// subscriber that is gone is fine: the next command cleans it up.
+async fn deliver(subscriber: &Sender<Result<Bc>>, message: Result<Bc>) -> bool {
+	tokio::time::timeout(STUCK, subscriber.send(message))
+		.await
+		.is_ok()
 }
 
 struct Poller {
@@ -375,7 +441,12 @@ impl Poller {
 												&msg_id
 											);
 										}
-										let _ = sender.send(Ok(response)).await;
+										if !deliver(&sender, Ok(response)).await {
+											warn!(
+												"Message {msg_id} (number {msg_num}): nobody has read it for {STUCK:?}; dropping the subscription"
+											);
+											occ.remove(&Some(msg_num));
+										}
 									} else {
 										trace!(
 											"Ignoring uninteresting message id {} (number: {})",
@@ -398,7 +469,7 @@ impl Poller {
 						Err(e) => {
 							for sub in self.subscribers.num.values() {
 								for sender in sub.values() {
-									let _ = sender.send(Err(e.clone())).await;
+									deliver(sender, Err(e.clone())).await;
 								}
 							}
 							self.subscribers.num.clear();
@@ -407,41 +478,28 @@ impl Poller {
 						}
 					}
 				}
-				PollCommand::AddHandler(msg_id, handler) => {
-					match self.subscribers.id.entry(msg_id) {
+				PollCommand::AddHandler(msg_id, handler, added) => {
+					let _ = added.send(match self.subscribers.id.entry(msg_id) {
 						Entry::Vacant(vac_entry) => {
 							vac_entry.insert(handler);
+							Ok(())
 						}
-						Entry::Occupied(_) => {
-							return Err(Error::SimultaneousSubscriptionId { msg_id });
-						}
-					};
+						Entry::Occupied(_) => Err(Error::SimultaneousSubscriptionId { msg_id }),
+					});
 				}
 				PollCommand::RemoveHandler(msg_id) => {
 					self.subscribers.id.remove(&msg_id);
 				}
-				PollCommand::AddSubscriber(msg_id, msg_num, tx) => {
-					match self
-						.subscribers
-						.num
-						.entry(msg_id)
-						.or_default()
-						.entry(msg_num)
-					{
+				PollCommand::AddSubscriber(msg_id, msg_num, tx, added) => {
+					let numbers = self.subscribers.num.entry(msg_id).or_default();
+					// (One whose reader is gone was cleaned up above.)
+					let _ = added.send(match numbers.entry(msg_num) {
 						Entry::Vacant(vac_entry) => {
 							vac_entry.insert(tx);
+							Ok(())
 						}
-						Entry::Occupied(mut occ_entry) => {
-							if occ_entry.get().is_closed() {
-								occ_entry.insert(tx);
-							} else {
-								// log::error!("Failed to subscribe in bcconn to {:?} for {:?}", msg_num, msg_id);
-								let _ = tx
-									.send(Err(Error::SimultaneousSubscription { msg_num }))
-									.await;
-							}
-						}
-					};
+						Entry::Occupied(_) => Err(Error::SimultaneousSubscription { msg_num }),
+					});
 				}
 				PollCommand::Disconnect => {
 					return Err(Error::ConnectionShutdown);
@@ -449,5 +507,157 @@ impl Poller {
 			}
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use tokio::time::timeout;
+
+	/// A connection whose incoming messages the test sends, and which swallows what is sent.
+	async fn connection() -> (BcConnection, Sender<Result<Bc>>) {
+		let (tx, rx) = channel(1000);
+		let sink = futures::sink::drain::<Bc>().sink_map_err(|e| match e {});
+		let conn = BcConnection::new(Box::new(sink), Box::new(ReceiverStream::new(rx)))
+			.await
+			.unwrap();
+		(conn, tx)
+	}
+
+	fn message(msg_id: u32, msg_num: u16) -> Result<Bc> {
+		Ok(Bc {
+			meta: BcMeta {
+				msg_id,
+				channel_id: 0,
+				msg_num,
+				stream_type: 0,
+				response_code: 200,
+				class: 0x6414,
+			},
+			body: BcBody::ModernMsg(ModernMsg {
+				extension: None,
+				payload: None,
+			}),
+		})
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_subscriber_that_stops_reading_does_not_stop_the_others() {
+		let (conn, device) = connection().await;
+		let mut stuck = conn.subscribe(3, 1).await.unwrap();
+		let mut other = conn.subscribe(3, 2).await.unwrap();
+		// More than the stuck one's queue holds, then one for the other.
+		for _ in 0..120 {
+			device.send(message(3, 1)).await.unwrap();
+		}
+		device.send(message(3, 2)).await.unwrap();
+		let got = timeout(Duration::from_secs(30), other.recv()).await;
+		got.expect("must not wait for the stuck one").unwrap();
+		// The stuck one gets what was queued, then the end, not a stream with a hole.
+		for _ in 0..100 {
+			stuck.recv().await.unwrap();
+		}
+		assert!(stuck.recv().await.is_err());
+		assert!(!conn.is_closed());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_subscriber_loses_nothing() {
+		let (conn, device) = connection().await;
+		let mut slow = conn.subscribe(3, 1).await.unwrap();
+		for _ in 0..300 {
+			device.send(message(3, 1)).await.unwrap();
+		}
+		for _ in 0..300 {
+			tokio::time::sleep(Duration::from_millis(50)).await;
+			slow.recv().await.unwrap();
+		}
+	}
+
+	#[tokio::test]
+	async fn a_second_handler_is_refused_and_the_connection_goes_on() {
+		let (conn, device) = connection().await;
+		conn.handle_msg(42, |_| Box::pin(async { None })).await.unwrap();
+		let second = conn.handle_msg(42, |_| Box::pin(async { None })).await;
+		assert!(matches!(
+			second,
+			Err(Error::SimultaneousSubscriptionId { msg_id: 42 })
+		));
+		let mut sub = conn.subscribe(3, 1).await.unwrap();
+		device.send(message(3, 1)).await.unwrap();
+		sub.recv().await.unwrap();
+		assert!(!conn.is_closed());
+	}
+
+	#[tokio::test]
+	async fn a_taken_number_is_refused_at_once() {
+		let (conn, device) = connection().await;
+		let mut first = conn.subscribe(3, 1).await.unwrap();
+		assert!(matches!(
+			conn.subscribe(3, 1).await,
+			Err(Error::SimultaneousSubscription { msg_num: Some(1) })
+		));
+		let wildcard = conn.subscribe_to_id(3).await.unwrap();
+		assert!(matches!(
+			conn.subscribe_to_id(3).await,
+			Err(Error::SimultaneousSubscription { msg_num: None })
+		));
+		device.send(message(3, 1)).await.unwrap();
+		first.recv().await.unwrap();
+		// Free again once its holder is gone.
+		drop((first, wildcard));
+		conn.subscribe(3, 1).await.unwrap();
+		conn.subscribe_to_id(3).await.unwrap();
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stop_is_sent_even_when_the_poller_is_held_up() {
+		let (sent_tx, mut sent) = channel::<Bc>(10);
+		let (device, rx) = channel(1000);
+		let sink = tokio_util::sync::PollSender::new(sent_tx).sink_map_err(|_| Error::DroppedConnection);
+		let conn = BcConnection::new(Box::new(sink), Box::new(ReceiverStream::new(rx)))
+			.await
+			.unwrap();
+		// Nobody reads this one, so its queue (100) fills and the poller waits.
+		let _stuck = conn.subscribe(3, 1).await.unwrap();
+		for _ in 0..150 {
+			device.send(message(3, 1)).await.unwrap();
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		let _ = conn.send_stop(message(4, 2).unwrap()).await;
+		let got = timeout(Duration::from_millis(100), sent.recv()).await;
+		assert_eq!(got.expect("sent").unwrap().meta.msg_id, 4);
+	}
+
+	#[tokio::test]
+	async fn a_connection_whose_poller_ended_is_closed() {
+		// The source is still open, so only the poller can tell.
+		let (conn, _device) = connection().await;
+		assert!(!conn.is_closed());
+		conn.poll_commander.send(PollCommand::Disconnect).await.unwrap();
+		timeout(Duration::from_secs(1), async {
+			while !conn.is_closed() {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("closed");
+		assert!(conn.handle_msg(42, |_| Box::pin(async { None })).await.is_err());
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn shutdown_does_not_wait_for_a_stuck_poller() {
+		let (conn, device) = connection().await;
+		let _stuck = conn.subscribe(3, 1).await.unwrap();
+		// Fills the subscriber's queue (100), then the poller's own (200).
+		for _ in 0..600 {
+			device.send(message(3, 1)).await.unwrap();
+		}
+		tokio::time::sleep(Duration::from_millis(100)).await;
+		timeout(Duration::from_secs(1), conn.shutdown())
+			.await
+			.expect("must not hang")
+			.unwrap();
 	}
 }

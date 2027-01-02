@@ -26,7 +26,7 @@ use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bc::bc::xml::{AbilityInfo, AudioConfig, TalkAbility, TalkConfig};
+use bc::bc::xml::{AbilityInfo, AbilityInfoToken, AudioConfig, TalkAbility, TalkConfig};
 use eframe::egui::{self, Align2, Color32, CursorIcon, FontId, Id, Rect, Sense, Stroke, vec2};
 use rodio::cpal::{
     self, FromSample, Sample, SampleFormat, SizedSample,
@@ -542,28 +542,44 @@ enum Listing {
     Absent,
 }
 
+/// What `groups` of the ability info list for `channel` (`name_rw`, `name_ro`). A single
+/// camera may send its entry without a channel; on a `recorder` such an entry says nothing
+/// about this channel, so it doesn't count.
+pub(crate) fn abilities<'a>(
+    groups: &[&'a Option<AbilityInfoToken>],
+    channel: u8,
+    recorder: bool,
+) -> Vec<&'a str> {
+    groups
+        .iter()
+        .flat_map(|t| t.iter())
+        .flat_map(|t| &t.sub_module)
+        .filter(|m| m.channel_id == Some(channel) || (!recorder && m.channel_id.is_none()))
+        .flat_map(|m| m.ability_value.split(','))
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+        .collect()
+}
+
 /// Two-way audio for `channel` in the ability info. A single camera may send its entry
 /// without a channel; on a `recorder` only an entry naming the channel counts.
 fn talk_listing(info: &AbilityInfo, channel: u8, recorder: bool) -> Listing {
-    let values: Vec<&str> = [
-        &info.system,
-        &info.network,
-        &info.alarm,
-        &info.image,
-        &info.video,
-        &info.security,
-        &info.replay,
-        &info.ptz,
-        &info.io,
-        &info.streaming,
-    ]
-    .into_iter()
-    .flatten()
-    .flat_map(|t| &t.sub_module)
-    .filter(|m| m.channel_id == Some(channel) || (!recorder && m.channel_id.is_none()))
-    .flat_map(|m| m.ability_value.split(','))
-    .map(str::trim)
-    .collect();
+    let values = abilities(
+        &[
+            &info.system,
+            &info.network,
+            &info.alarm,
+            &info.image,
+            &info.video,
+            &info.security,
+            &info.replay,
+            &info.ptz,
+            &info.io,
+            &info.streaming,
+        ],
+        channel,
+        recorder,
+    );
     if values.contains(&"two_way_audio_rw") {
         Listing::ReadWrite
     } else if values.contains(&"two_way_audio_ro") {

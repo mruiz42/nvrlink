@@ -1,6 +1,7 @@
-//! What's new: CHANGELOG.md, built into the app and shown under ⚙ Settings → What's new.
+//! What's new: whats-new.md, built into the app and shown under ⚙ Settings → What's new.
+//! It is the short version, in plain words; the details are in CHANGELOG.md.
 //!
-//! Reads the part of Markdown the changelog uses: `##` versions, `###` sections, paragraphs,
+//! Reads the part of Markdown these files use: `##` versions, `###` sections, paragraphs,
 //! `-` bullets (one level of nesting) whose lines wrap with an indent, `**bold**`,
 //! `` `code` `` and `*italic*`. Anything else shows as plain text.
 
@@ -8,10 +9,10 @@ use std::sync::LazyLock;
 
 use eframe::egui::{self, FontId, TextFormat, text::LayoutJob};
 
-/// The changelog as it was when this build was made.
-const TEXT: &str = include_str!("../../../CHANGELOG.md");
+/// What's new as it was when this build was made.
+const TEXT: &str = include_str!("../whats-new.md");
 
-/// Every version in the changelog, newest first.
+/// Every version, newest first.
 pub static RELEASES: LazyLock<Vec<Release>> = LazyLock::new(|| parse(TEXT));
 
 #[derive(Debug, PartialEq)]
@@ -187,11 +188,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_built_in_changelog_has_this_version() {
+    fn the_built_in_notes_have_this_version() {
         let version = env!("CARGO_PKG_VERSION");
         assert!(
             RELEASES.iter().any(|r| r.version == version),
-            "CHANGELOG.md has no section for {version}"
+            "whats-new.md has no section for {version}"
         );
         for r in RELEASES.iter() {
             assert!(!r.blocks.is_empty(), "{} is empty", r.version);
@@ -203,6 +204,28 @@ mod tests {
         }
         let versions: std::collections::HashSet<_> = RELEASES.iter().map(|r| &r.version).collect();
         assert_eq!(versions.len(), RELEASES.len(), "a version is listed twice");
+    }
+
+    #[test]
+    fn the_notes_list_the_same_versions_as_the_changelog() {
+        let heads = |r: &[Release]| -> Vec<_> {
+            r.iter()
+                .map(|r| (r.version.clone(), r.when.clone()))
+                .collect()
+        };
+        let full = parse(include_str!("../../../CHANGELOG.md"));
+        assert_eq!(heads(&RELEASES), heads(&full));
+    }
+
+    #[test]
+    fn the_notes_stay_short() {
+        for r in RELEASES.iter() {
+            for block in &r.blocks {
+                let (Block::Heading(t) | Block::Para(t) | Block::Bullet { text: t, .. }) = block;
+                let n = t.chars().count();
+                assert!(n <= 100, "{}: {n} characters, at most 100: {t}", r.version);
+            }
+        }
     }
 
     fn bullet(depth: u8, text: &str) -> Block {

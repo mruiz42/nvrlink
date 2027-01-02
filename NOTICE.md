@@ -16,6 +16,12 @@ describe compatibility.
 `crates/bc/UPSTREAM_VCS_INFO.json`). It is a modernised vendor of **neolink_core** by
 George Hilliard (thirtythreeforty) and Andrew King (QuantumEntangledAndy),
 <https://github.com/QuantumEntangledAndy/neolink>. It is licensed AGPL-3.0-or-later.
+Changes made here are marked "nvrlink patch" in its source.
+
+The message numbers, value names and ranges of the camera settings, and the limits of a
+password, were checked against
+**reolink_aio** by starkillerOG (<https://github.com/starkillerOG/reolink_aio>, MIT), used as
+a reference; none of its code is included.
 
 ### FFmpeg (shipped as shared libraries in release builds)
 

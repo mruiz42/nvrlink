@@ -7,8 +7,6 @@ use crate::{Error, Result};
 use bytes::BytesMut;
 use tokio_util::codec::{Decoder, Encoder};
 
-use super::xml::UdpXml;
-
 pub(crate) struct BcUdpCodex {}
 
 impl BcUdpCodex {
@@ -34,26 +32,27 @@ impl Decoder for BcUdpCodex {
 	type Item = BcUdp;
 	type Error = Error;
 
+	/// What `UdpFramed` calls, with one datagram in `src`.
+	///
+	/// nvrlink patch: anyone can send us a datagram, so one that makes no sense is dropped.
+	/// As an error it ended the discovery or the connection, and stayed in the buffer.
+	fn decode_eof(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
+		let got = self.decode(src).unwrap_or_else(|e| {
+			log::debug!("Dropping a datagram that makes no sense: {e}");
+			None
+		});
+		if got.is_none() {
+			src.clear();
+		}
+		Ok(got)
+	}
+
 	fn decode(&mut self, src: &mut BytesMut) -> Result<Option<Self::Item>> {
 		log::trace!("Decoding:");
 		if src.is_empty() {
 			return Ok(None);
 		}
 		match BcUdp::deserialize(src) {
-			Ok(BcUdp::Discovery(UdpDiscovery {
-				payload: UdpXml::R2cDisc(_),
-				..
-			})) => {
-				log::trace!("   Decoding: Relay terminate");
-				Err(Error::RelayTerminate)
-			}
-			Ok(BcUdp::Discovery(UdpDiscovery {
-				payload: UdpXml::D2cDisc(_),
-				..
-			})) => {
-				log::trace!("   Decoding:Camera terminate");
-				Err(Error::CameraTerminate)
-			}
 			Ok(bc) => {
 				log::trace!("   Decoding: Ok");
 				Ok(Some(bc))
@@ -152,29 +151,25 @@ mod tests {
 	}
 
 	#[test]
-	fn decode_r2c_disc_raises_relay_terminate() {
+	fn decode_r2c_disc_is_a_goodbye_from_the_relay() {
 		let mut codec = BcUdpCodex::new();
 		let mut buf = BytesMut::new();
 		codec
 			.encode(disc(UdpXml::R2cDisc(R2cDisc { sid: 12 })), &mut buf)
 			.expect("encode");
-		match codec.decode(&mut buf) {
-			Err(Error::RelayTerminate) => {}
-			other => panic!("expected RelayTerminate, got {other:?}"),
-		}
+		let got = codec.decode(&mut buf).expect("decode ok").expect("some");
+		assert!(matches!(got.goodbye(), Some(Error::RelayTerminate)));
 	}
 
 	#[test]
-	fn decode_d2c_disc_raises_camera_terminate() {
+	fn decode_d2c_disc_is_a_goodbye_from_the_camera() {
 		let mut codec = BcUdpCodex::new();
 		let mut buf = BytesMut::new();
 		codec
 			.encode(disc(UdpXml::D2cDisc(D2cDisc { cid: 1, did: 2 })), &mut buf)
 			.expect("encode");
-		match codec.decode(&mut buf) {
-			Err(Error::CameraTerminate) => {}
-			other => panic!("expected CameraTerminate, got {other:?}"),
-		}
+		let got = codec.decode(&mut buf).expect("decode ok").expect("some");
+		assert!(matches!(got.goodbye(), Some(Error::CameraTerminate)));
 	}
 
 	#[test]
@@ -210,5 +205,36 @@ mod tests {
 			.expect("encode");
 		let out = codec.decode(&mut buf).expect("decode ok").expect("some");
 		assert!(matches!(out, BcUdp::Discovery(_)));
+	}
+
+	/// nvrlink patch: what `UdpFramed` calls for every datagram.
+	#[test]
+	fn an_unreadable_datagram_is_dropped_whole() {
+		let mut codec = BcUdpCodex::new();
+		let mut ack = BytesMut::new();
+		codec
+			.encode(BcUdp::Ack(UdpAck::empty(7)), &mut ack)
+			.expect("encode");
+		let mut bad_crc = BytesMut::new();
+		codec
+			.encode(disc(UdpXml::C2dDisc(C2dDisc { cid: 1, did: 2 })), &mut bad_crc)
+			.expect("encode");
+		let last = bad_crc.len() - 1;
+		bad_crc[last] ^= 0xff;
+		let mut behind = ack.clone();
+		behind.extend_from_slice(b"junk");
+		for (name, junk) in [
+			("magic", BytesMut::from(&b"not a Reolink packet"[..])),
+			("crc", bad_crc),
+			("cut short", BytesMut::from(&ack[..8])),
+		] {
+			let mut buf = junk;
+			let got = codec.decode_eof(&mut buf);
+			assert!(matches!(got, Ok(None)), "{name}: {got:?}");
+			assert!(buf.is_empty(), "{name}: nothing is left for the next one");
+		}
+		// A good packet still comes out, also with junk behind it.
+		assert!(matches!(codec.decode_eof(&mut behind), Ok(Some(BcUdp::Ack(_)))));
+		assert!(matches!(codec.decode_eof(&mut behind), Ok(None)));
 	}
 }

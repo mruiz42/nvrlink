@@ -141,6 +141,8 @@ pub const MSG_ID_REPLAY_SEEK: u32 = 123;
 pub const MSG_ID_RECORD_DAYS: u32 = 142;
 /// Download a time range cut by the device (reply streams BcMedia)
 pub const MSG_ID_REPLAY_DOWNLOAD: u32 = 143;
+/// Stop a download that isn't finished (nvrlink patch; from reolink_aio)
+pub const MSG_ID_REPLAY_DOWNLOAD_STOP: u32 = 144;
 /// Begin a search for alarm (motion / AI) video intervals (returns a handle)
 pub const MSG_ID_ALARM_SEARCH_START: u32 = 272;
 /// Fetch the next batch of alarm intervals
@@ -149,6 +151,126 @@ pub const MSG_ID_ALARM_SEARCH_NEXT: u32 = 273;
 pub const MSG_ID_ALARM_SEARCH_END: u32 = 274;
 /// nvrlink: an NVR channel's camera info (`VersionInfo`: name, model, firmware).
 pub const MSG_ID_CHANNEL_INFO: u32 = 318;
+
+// Camera settings (nvrlink patch), read and written as text: see `bc_protocol/settings.rs`.
+/// Picture (brightness, day and night): write
+pub const MSG_ID_SET_PICTURE: u32 = 25;
+/// Picture (brightness, day and night): read
+pub const MSG_ID_GET_PICTURE: u32 = 26;
+/// Name and time shown in the picture: read
+pub const MSG_ID_GET_OSD: u32 = 44;
+/// Name and time shown in the picture: write
+pub const MSG_ID_SET_OSD: u32 = 45;
+/// Motion detection: read
+pub const MSG_ID_GET_MOTION_ALARM: u32 = 46;
+/// Motion detection: write
+pub const MSG_ID_SET_MOTION_ALARM: u32 = 47;
+/// Recording: read
+pub const MSG_ID_GET_RECORD: u32 = 54;
+/// Recording: write
+pub const MSG_ID_SET_RECORD: u32 = 55;
+/// Resolution, frame rate, bitrate: read
+pub const MSG_ID_GET_COMPRESSION: u32 = 56;
+/// Resolution, frame rate, bitrate: write
+pub const MSG_ID_SET_COMPRESSION: u32 = 57;
+/// Recording schedule: read
+pub const MSG_ID_GET_RECORD_SCHEDULE: u32 = 81;
+/// Recording schedule: write
+pub const MSG_ID_SET_RECORD_SCHEDULE: u32 = 82;
+/// Disks: read only
+pub const MSG_ID_GET_DISKS: u32 = 102;
+/// Spotlight, on devices without [`MSG_ID_FLOODLIGHT_TASKS_READ`]: read
+pub const MSG_ID_GET_FLOODLIGHT: u32 = 289;
+/// Object detection per type: read
+pub const MSG_ID_GET_AI_ALARM: u32 = 342;
+/// Object detection per type: write
+pub const MSG_ID_SET_AI_ALARM: u32 = 343;
+/// The patrols of a pan/tilt camera: read only
+pub const MSG_ID_GET_PTZ_PATROL: u32 = 64;
+/// The guard point of a pan/tilt camera: write, and go there
+pub const MSG_ID_SET_PTZ_GUARD: u32 = 331;
+/// The guard point of a pan/tilt camera: read
+pub const MSG_ID_GET_PTZ_GUARD: u32 = 332;
+/// Calibrate the motors of a pan/tilt camera
+pub const MSG_ID_PTZ_CALIBRATE: u32 = 341;
+/// Auto-tracking, and crying detection: read
+pub const MSG_ID_GET_AI_CFG: u32 = 299;
+/// Auto-tracking, and crying detection: write
+pub const MSG_ID_SET_AI_CFG: u32 = 300;
+
+// nvrlink: what a camera does on an event, its sound and its sensors. Numbers from reolink_aio.
+/// Get whether events are uploaded to an FTP server
+pub const MSG_ID_GET_FTP_TASK: u32 = 70;
+/// Set whether events are uploaded to an FTP server
+pub const MSG_ID_SET_FTP_TASK: u32 = 71;
+/// Set whether events are pushed to Reolink's app
+pub const MSG_ID_SET_PUSH_TASK: u32 = 218;
+/// Get whether events are pushed to Reolink's app
+pub const MSG_ID_GET_PUSH_TASK: u32 = 219;
+/// Get whether autofocus is switched off
+pub const MSG_ID_GET_AUTO_FOCUS: u32 = 224;
+/// Set whether autofocus is switched off
+pub const MSG_ID_SET_AUTO_FOCUS: u32 = 225;
+/// Set whether events sound the siren
+pub const MSG_ID_SET_AUDIO_TASK: u32 = 231;
+/// Get whether events sound the siren
+pub const MSG_ID_GET_AUDIO_TASK: u32 = 232;
+/// Get the volumes
+pub const MSG_ID_GET_AUDIO_CFG: u32 = 264;
+/// Set the volumes
+pub const MSG_ID_SET_AUDIO_CFG: u32 = 265;
+/// Get the noise reduction of the microphone
+pub const MSG_ID_GET_AUDIO_NOISE: u32 = 439;
+/// Set the noise reduction of the microphone
+pub const MSG_ID_SET_AUDIO_NOISE: u32 = 440;
+
+/// Whether `msg_id` carries a setting whose section can hold the address and password of a
+/// server, or tokens. Its text is kept for writing it back, in
+/// [`super::xml::BcXml::private`], and never logged or printed.
+pub fn is_private_setting(msg_id: u32) -> bool {
+	matches!(
+		msg_id,
+		MSG_ID_GET_EMAIL_TASK
+			| MSG_ID_SET_EMAIL_TASK
+			| MSG_ID_GET_FTP_TASK
+			| MSG_ID_SET_FTP_TASK
+			| MSG_ID_GET_PUSH_TASK
+			| MSG_ID_SET_PUSH_TASK
+	)
+}
+
+/// Whether the reply to `msg_id` is a camera setting, whose text is kept as it came. Never
+/// one that carries accounts or passwords (sign-in, users, email, services); see also
+/// [`is_private_setting`].
+pub fn is_setting(msg_id: u32) -> bool {
+	matches!(
+		msg_id,
+		MSG_ID_GET_PICTURE
+			| MSG_ID_GET_OSD
+			| MSG_ID_GET_MOTION_ALARM
+			| MSG_ID_GET_RECORD
+			| MSG_ID_GET_COMPRESSION
+			| MSG_ID_GET_RECORD_SCHEDULE
+			| MSG_ID_GET_DISKS
+			| MSG_ID_GET_PIR_ALARM
+			| MSG_ID_BATTERY_INFO
+			| MSG_ID_GET_AUTO_FOCUS
+			| MSG_ID_GET_AUDIO_TASK
+			| MSG_ID_GET_AUDIO_CFG
+			| MSG_ID_GET_AUDIO_NOISE
+			| MSG_ID_GET_GENERAL
+			| MSG_ID_STREAM_INFO_LIST
+			| MSG_ID_GET_PTZ_PATROL
+			| MSG_ID_GET_PTZ_GUARD
+			| MSG_ID_GET_AI_CFG
+			| MSG_ID_GET_SUPPORT
+			| MSG_ID_GET_LED_STATUS
+			| MSG_ID_GET_FLOODLIGHT
+			| MSG_ID_FLOODLIGHT_TASKS_READ
+			| MSG_ID_GET_ZOOM_FOCUS
+			| MSG_ID_GET_AI_ALARM
+	)
+}
 
 /// An empty password in legacy format
 pub const EMPTY_LEGACY_PASSWORD: &str =
@@ -268,7 +390,10 @@ pub struct BcMeta {
 #[derive(Debug)]
 pub(crate) struct BcContext {
 	pub(crate) credentials: Credentials,
-	pub(crate) in_bin_mode: HashSet<u16>,
+	/// Messages whose payload is binary until the device says otherwise, by id and number.
+	/// nvrlink patch: it was the number alone. That comes round again after 65536 messages,
+	/// and the answer to another command then arrived as raw bytes.
+	pub(crate) in_bin_mode: HashSet<(u32, u16)>,
 	pub(crate) encryption_protocol: EncryptionProtocol,
 	pub(crate) debug: bool,
 }
@@ -336,13 +461,12 @@ impl BcContext {
 		&self.encryption_protocol
 	}
 
-	pub(crate) fn binary_on(&mut self, msg_id: u16) {
-		self.in_bin_mode.insert(msg_id);
+	pub(crate) fn binary_on(&mut self, msg_id: u32, msg_num: u16) {
+		self.in_bin_mode.insert((msg_id, msg_num));
 	}
 
-	#[allow(unused)] // Used in tests
-	pub(crate) fn binary_off(&mut self, msg_id: u16) {
-		self.in_bin_mode.remove(&msg_id);
+	pub(crate) fn binary_off(&mut self, msg_id: u32, msg_num: u16) {
+		self.in_bin_mode.remove(&(msg_id, msg_num));
 	}
 
 	pub(crate) fn debug_on(&mut self) {

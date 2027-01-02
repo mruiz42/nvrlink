@@ -85,9 +85,14 @@ impl std::error::Error for DetectError {}
 ///
 /// Half, because the app decodes video and draws at the same time; at most 4, because tract's
 /// speed-up flattens there (measured: Standard 120 ms on 1 thread, 55 ms on 4, 46 ms on 6).
+///
+/// Asked once: on Linux it reads files, and the app wants to know in every frame.
 pub fn auto_threads() -> usize {
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    (cores / 2).clamp(1, 4)
+    static AUTO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AUTO.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        (cores / 2).clamp(1, 4)
+    })
 }
 
 /// Runs `f` with tract's matrix kernels spread over `n` threads, for this thread only.

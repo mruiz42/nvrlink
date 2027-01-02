@@ -55,7 +55,12 @@ fn bc_body<'a>(context: &BcContext, header: &BcHeader, buf: &'a [u8]) -> IResult
 		// request) login with an empty body; reading a fixed 64 bytes regardless
 		// swallowed the start of the next message.
 		let (buf, body) = match header.msg_id {
-			MSG_ID_LOGIN if header.body_len >= 64 => bc_legacy_login_msg(buf)?,
+			MSG_ID_LOGIN if header.body_len >= 64 => {
+				let (buf, body) = bc_legacy_login_msg(buf)?;
+				// Whatever follows the two hashes still belongs to this message.
+				let (buf, _) = take(header.body_len - 64)(buf)?;
+				(buf, body)
+			}
 			_ => {
 				let (buf, _) = take(header.body_len)(buf)?;
 				(buf, LegacyMsg::UnknownMsg)
@@ -76,6 +81,31 @@ fn bc_legacy_login_msg(buf: &'_ [u8]) -> IResult<&'_ [u8], LegacyMsg> {
 	let (buf, password) = hex32()(buf)?;
 
 	Ok((buf, LegacyMsg::LoginMsg { username, password }))
+}
+
+/// Say that a message's XML could not be parsed, without saying what was in it: messages
+/// can hold user names, passwords and tokens, and users attach their logs to bug reports
+/// (nvrlink patch). The contents are there at trace level only, and never those that can
+/// hold passwords in plain text.
+fn log_unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Display) {
+	error!("{}", unparsed(part, msg_id, contents, why));
+	if !has_passwords(msg_id) {
+		trace!("It was: {:?}", String::from_utf8_lossy(contents));
+	}
+}
+
+/// The list of users, which devices send with their passwords, and settings that can hold
+/// those of a server.
+fn has_passwords(msg_id: u32) -> bool {
+	matches!(msg_id, MSG_ID_GET_ABILITY_SUPPORT | MSG_ID_UPDATE_USER_LIST)
+		|| is_private_setting(msg_id)
+}
+
+fn unparsed(part: &str, msg_id: u32, contents: &[u8], why: &dyn std::fmt::Display) -> String {
+	format!(
+		"{part} of message {msg_id} ({} bytes) could not be parsed: {why}",
+		contents.len()
+	)
 }
 
 fn bc_modern_msg<'a>(
@@ -119,8 +149,37 @@ fn bc_modern_msg<'a>(
 	let payload_len = header.body_len - ext_len;
 	let (buf, payload_buf) = take(payload_len)(buf)?;
 
+	// nvrlink patch: chosen once, for the extension and the payload alike.
+	const UNENCRYPTED: EncryptionProtocol = EncryptionProtocol::Unencrypted;
+	const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
+	let encryption_protocol = match header {
+		BcHeader {
+			msg_id: 1,
+			response_code,
+			..
+		} if (response_code >> 8) & 0xff == 0xdd => {
+			// 0xdd means we are setting the encryption method
+			// Durig login, the max encryption is BcEncrypt since
+			// the nonce has not been exchanged yet
+			match response_code & 0xff {
+				0x00 => &UNENCRYPTED,
+				_ => &BC_ENCRYPTED,
+			}
+		}
+		BcHeader { msg_id: 1, .. } => {
+			match &context.get_encrypted() {
+				EncryptionProtocol::Aes { .. } | EncryptionProtocol::FullAes { .. } => {
+					// During login max is BcEncrypt
+					&BC_ENCRYPTED
+				}
+				n => *n,
+			}
+		}
+		_ => context.get_encrypted(),
+	};
+
 	let decrypted;
-	let processed_ext_buf = match context.get_encrypted() {
+	let processed_ext_buf = match encryption_protocol {
 		EncryptionProtocol::Unencrypted => ext_buf,
 		encryption_protocol => {
 			decrypted = encryption_protocol.decrypt(header.channel_id as u32, ext_buf);
@@ -147,16 +206,17 @@ fn bc_modern_msg<'a>(
 		}
 		// Apply the XML parse function, but throw away the reference to decrypted in the Ok and
 		// Err case. This error-error-error thing is the same idiom Nom uses internally.
-		let parsed = Extension::try_parse(processed_ext_buf).map_err(|_| {
-			log::error!("Extension buffer: {:?}", processed_ext_buf);
+		let parsed = Extension::try_parse(processed_ext_buf).map_err(|e| {
+			log_unparsed("Extension", header.msg_id, processed_ext_buf, &e);
 			Err::Error(make_error(
 				buf,
 				"Unable to parse Extension XML",
 				ErrorKind::MapRes,
 			))
 		})?;
+		// nvrlink patch: any value but 0, as the codec has it.
 		if let Extension {
-			binary_data: Some(1),
+			binary_data: Some(1..),
 			encrypt_len,
 			..
 		} = parsed
@@ -176,38 +236,12 @@ fn bc_modern_msg<'a>(
 	// As binary
 	let payload;
 	if payload_len > 0 {
-		// Extract remainder of message as binary, if it exists
-		const UNENCRYPTED: EncryptionProtocol = EncryptionProtocol::Unencrypted;
-		const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
-		let encryption_protocol = match header {
-			BcHeader {
-				msg_id: 1,
-				response_code,
-				..
-			} if (response_code >> 8) & 0xff == 0xdd => {
-				// 0xdd means we are setting the encryption method
-				// Durig login, the max encryption is BcEncrypt since
-				// the nonce has not been exchanged yet
-				match response_code & 0xff {
-					0x00 => &UNENCRYPTED,
-					_ => &BC_ENCRYPTED,
-				}
-			}
-			BcHeader { msg_id: 1, .. } => {
-				match &context.get_encrypted() {
-					EncryptionProtocol::Aes { .. } | EncryptionProtocol::FullAes { .. } => {
-						// During login max is BcEncrypt
-						&BC_ENCRYPTED
-					}
-					n => *n,
-				}
-			}
-			_ => context.get_encrypted(),
-		};
-
 		let processed_payload_buf =
 			encryption_protocol.decrypt(header.channel_id as u32, payload_buf);
-		if context.in_bin_mode.contains(&(header.msg_num)) || in_binary {
+		if context
+			.in_bin_mode
+			.contains(&(header.msg_id, header.msg_num))
+			|| in_binary {
 			payload = match (context.get_encrypted(), encrypted_len) {
 				(EncryptionProtocol::FullAes { .. }, Some(encrypted_len)) => {
 					// `encrypted_len` is parsed from the camera's
@@ -233,27 +267,38 @@ fn bc_modern_msg<'a>(
 			// Same credential-leak concern as the Extension dump
 			// above: login replies + every authenticated control
 			// message flow through here. Demoted to `log::trace!`.
-			if context.debug {
+			if context.debug && !has_passwords(header.msg_id) {
 				log::trace!(
 					"Payload Txt: {:?}",
 					String::from_utf8(processed_payload_buf.to_vec())
 						.unwrap_or("Not Text".to_string())
 				);
 			}
-			let xml = BcXml::try_parse(processed_payload_buf.as_slice()).map_err(|e| {
-				error!("header.msg_id: {}", header.msg_id);
-				error!(
-					"processed_payload_buf: {:X?}::{:?}",
-					processed_payload_buf,
-					std::str::from_utf8(&processed_payload_buf)
-				);
-				log::error!("e: {:?}", e);
-				Err::Error(make_error(
-					buf,
-					"Unable to parse Payload XML",
-					ErrorKind::MapRes,
-				))
-			})?;
+			let parsed = BcXml::try_parse(processed_payload_buf.as_slice());
+			let xml = if is_setting(header.msg_id) {
+				// nvrlink patch: kept as text, whether or not the structs understand it.
+				let mut xml = parsed.unwrap_or_default();
+				xml.raw = Some(String::from_utf8_lossy(&processed_payload_buf).into_owned());
+				xml
+			} else if is_private_setting(header.msg_id) {
+				// The only struct that is used of these. It has no passwords.
+				BcXml {
+					email_task: parsed.ok().and_then(|xml| xml.email_task),
+					private: Some(super::xml::PrivateXml(
+						String::from_utf8_lossy(&processed_payload_buf).into_owned(),
+					)),
+					..Default::default()
+				}
+			} else {
+				parsed.map_err(|e| {
+					log_unparsed("Payload", header.msg_id, &processed_payload_buf, &e);
+					Err::Error(make_error(
+						buf,
+						"Unable to parse Payload XML",
+						ErrorKind::MapRes,
+					))
+				})?
+			};
 			payload = Some(BcPayloads::BcXml(xml));
 		}
 	} else {
@@ -261,6 +306,25 @@ fn bc_modern_msg<'a>(
 	}
 
 	Ok((buf, ModernMsg { extension, payload }))
+}
+
+/// How much of `buf` to drop after [`Bc::deserialize`] failed on it: the message, when its
+/// header makes sense, else everything up to the next thing that looks like a header.
+/// nvrlink patch, for reading captures.
+#[cfg(any(test, feature = "pcap-decode-api"))]
+pub(crate) fn bad_message_len(buf: &[u8]) -> usize {
+	if let Ok((body, header)) = bc_header(buf) {
+		return buf.len().min(buf.len() - body.len() + header.body_len as usize);
+	}
+	let magic = |w: &[u8]| {
+		let m = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+		m == MAGIC_HEADER || m == MAGIC_HEADER_REV
+	};
+	buf.windows(4)
+		.skip(1)
+		.position(magic)
+		// Nothing yet: keep the last bytes, a header may have begun in them.
+		.map_or(buf.len().saturating_sub(3).max(1).min(buf.len()), |i| i + 1)
 }
 
 /// Upper bound on a single Baichuan TCP message body. Real-world
@@ -320,6 +384,106 @@ mod tests {
 		let _ = env_logger::Builder::from_env(Env::default().default_filter_or("info"))
 			.is_test(true)
 			.try_init();
+	}
+
+	#[test]
+	fn a_setting_goes_out_as_it_came_in_and_nothing_else_keeps_its_text() {
+		use bytes::BytesMut;
+		let sent = "<?xml version=\"1.0\" ?>\n<body>\n<LedState>\n<state>auto</state>\n\
+			<unknown a='1'> 7 </unknown>\n</LedState>\n</body>\n";
+		for (msg_id, kept) in [(MSG_ID_GET_LED_STATUS, true), (MSG_ID_GET_EMAIL, false)] {
+			let msg = Bc::new_from_xml(
+				BcMeta {
+					msg_id,
+					channel_id: 0,
+					msg_num: 1,
+					stream_type: 0,
+					response_code: 200,
+					class: 0x6414,
+				},
+				BcXml {
+					raw: Some(sent.to_owned()),
+					..Default::default()
+				},
+			);
+			let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
+			let wire = msg
+				.serialize(vec![], context.get_encrypted())
+				.expect("serialize");
+			let back = Bc::deserialize(&context, &mut BytesMut::from(&wire[..])).expect("parse");
+			let BcBody::ModernMsg(ModernMsg {
+				payload: Some(BcPayloads::BcXml(xml)),
+				..
+			}) = back.body
+			else {
+				panic!("expected XML");
+			};
+			assert_eq!(xml.raw.as_deref(), kept.then_some(sent), "{msg_id}");
+			// The structs still work.
+			assert_eq!(xml.led_state.unwrap().state, "auto");
+		}
+	}
+
+	#[test]
+	fn a_section_that_can_hold_passwords_is_kept_and_never_printed() {
+		use bytes::BytesMut;
+		for msg_id in [
+			MSG_ID_GET_EMAIL_TASK,
+			MSG_ID_GET_FTP_TASK,
+			MSG_ID_GET_PUSH_TASK,
+		] {
+			// Also when a struct with passwords in it understands it.
+			let sent = "<?xml version=\"1.0\" ?>\n<body>\n<Email>\n<smtpServer>192.0.2.9\
+				</smtpServer>\n<password>hunter2</password>\n</Email>\n<EmailTask>\n\
+				<enable>1</enable>\n</EmailTask>\n</body>\n";
+			let meta = BcMeta {
+				msg_id,
+				channel_id: 0,
+				msg_num: 1,
+				stream_type: 0,
+				response_code: 200,
+				class: 0x6414,
+			};
+			let msg = Bc::new_from_xml(
+				meta,
+				BcXml {
+					private: Some(PrivateXml(sent.to_owned())),
+					..Default::default()
+				},
+			);
+			let context = BcContext::new_with_encryption(EncryptionProtocol::BCEncrypt);
+			let wire = msg
+				.serialize(vec![], context.get_encrypted())
+				.expect("serialize");
+			let back = Bc::deserialize(&context, &mut BytesMut::from(&wire[..])).expect("parse");
+			for m in [&msg, &back] {
+				let shown = format!("{m:?} {m:#?}");
+				assert!(
+					!shown.contains("hunter2") && !shown.contains("192.0.2.9"),
+					"{shown}"
+				);
+			}
+			let BcBody::ModernMsg(ModernMsg {
+				payload: Some(BcPayloads::BcXml(xml)),
+				..
+			}) = back.body
+			else {
+				panic!("expected XML");
+			};
+			assert_eq!(xml.private, Some(PrivateXml(sent.to_owned())));
+			assert!(xml.raw.is_none() && xml.email.is_none());
+			assert_eq!(xml.email_task.unwrap().enable, 1);
+			assert!(has_passwords(msg_id) && !is_setting(msg_id));
+		}
+	}
+
+	#[test]
+	fn an_unreadable_message_is_reported_without_its_contents() {
+		let xml = b"<body><LoginUser><userName>ann</userName><password>hunter2</pass";
+		let why = BcXml::try_parse(&xml[..]).expect_err("cut short");
+		let line = unparsed("Payload", 58, xml, &why);
+		assert!(line.starts_with("Payload of message 58 (64 bytes)"), "{line}");
+		assert!(!line.contains("hunter2") && !line.contains("ann"), "{line}");
 	}
 
 	#[test]
@@ -487,7 +651,7 @@ mod tests {
 			_ => panic!(),
 		}
 
-		context.in_bin_mode.insert(msg1.meta.msg_num);
+		context.binary_on(msg1.meta.msg_id, msg1.meta.msg_num);
 		let msg2 = Bc::deserialize(&context, &mut BytesMut::from(&sample2[..])).unwrap();
 		match msg2.body {
 			BcBody::ModernMsg(ModernMsg {
@@ -840,5 +1004,124 @@ mod tests {
 			let mut buf = BytesMut::from(&bytes[..]);
 			let _ = Bc::deserialize(&context, &mut buf);
 		}
+	}
+
+	/// nvrlink patch: a longer legacy login is read to its end, so the next message is found.
+	#[test]
+	fn a_long_legacy_login_leaves_the_next_message_intact() {
+		let header = |msg_id: u32, body_len: u32| {
+			let mut h = Vec::new();
+			h.extend_from_slice(&MAGIC_HEADER.to_le_bytes());
+			h.extend_from_slice(&msg_id.to_le_bytes());
+			h.extend_from_slice(&body_len.to_le_bytes());
+			h.extend_from_slice(&[0, 0, 1, 0]);
+			h.extend_from_slice(&0u16.to_le_bytes());
+			h.extend_from_slice(&0x6514u16.to_le_bytes());
+			h
+		};
+		let mut wire = header(MSG_ID_LOGIN, 100);
+		wire.extend_from_slice(&[b'a'; 32]);
+		wire.extend_from_slice(&[b'b'; 32]);
+		wire.extend_from_slice(&[0; 36]);
+		wire.extend_from_slice(&header(93, 0));
+		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
+		let mut buf = BytesMut::from(&wire[..]);
+		let login = Bc::deserialize(&context, &mut buf).expect("login");
+		assert!(matches!(login.body, BcBody::LegacyMsg(LegacyMsg::LoginMsg { .. })));
+		let next = Bc::deserialize(&context, &mut buf).expect("the next message");
+		assert_eq!(next.meta.msg_id, 93);
+		assert!(buf.is_empty());
+	}
+
+	/// nvrlink patch: the parser and the codec agree that any value but 0 means binary.
+	#[test]
+	fn any_binary_data_value_but_zero_means_binary() {
+		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
+		let msg = Bc::new(
+			BcMeta {
+				msg_id: MSG_ID_VIDEO,
+				channel_id: 0,
+				msg_num: 1,
+				stream_type: 0,
+				response_code: 200,
+				class: 0x6414,
+			},
+			Some(Extension {
+				binary_data: Some(2),
+				..Default::default()
+			}),
+			Some(BcPayloads::Binary(vec![1, 2, 3])),
+		);
+		let wire = msg.serialize(vec![], context.get_encrypted()).expect("wire");
+		let back = Bc::deserialize(&context, &mut BytesMut::from(&wire[..])).expect("parse");
+		assert_eq!(back, msg);
+	}
+
+	/// nvrlink patch: while logging in, both halves of a message use the login's encryption.
+	#[test]
+	fn a_login_message_uses_one_encryption_for_both_halves() {
+		let key = *b"0123456789abcdef";
+		let context = BcContext::new_with_encryption(EncryptionProtocol::aes(key));
+		let msg = Bc::new_from_ext_xml(
+			BcMeta {
+				msg_id: MSG_ID_LOGIN,
+				channel_id: 0,
+				msg_num: 1,
+				stream_type: 0,
+				response_code: 200,
+				class: 0x6414,
+			},
+			Extension {
+				user_name: Some("ann".into()),
+				..Default::default()
+			},
+			BcXml {
+				encryption: Some(Encryption {
+					version: "1.1".into(),
+					type_: "md5".into(),
+					nonce: "AB".into(),
+				}),
+				..Default::default()
+			},
+		);
+		let wire = msg
+			.serialize(vec![], &EncryptionProtocol::BCEncrypt)
+			.expect("wire");
+		let back = Bc::deserialize(&context, &mut BytesMut::from(&wire[..])).expect("parse");
+		assert_eq!(back, msg);
+	}
+
+	/// nvrlink patch: reading a capture goes on behind a message that makes no sense.
+	#[test]
+	fn a_bad_message_is_stepped_over() {
+		let context = BcContext::new_with_encryption(EncryptionProtocol::Unencrypted);
+		let meta = |msg_id| BcMeta {
+			msg_id,
+			channel_id: 0,
+			msg_num: 1,
+			stream_type: 0,
+			response_code: 200,
+			class: 0x6414,
+		};
+		let good = Bc::new_from_meta(meta(93))
+			.serialize(vec![], context.get_encrypted())
+			.expect("wire");
+		let bad = Bc::new(
+			meta(MSG_ID_GET_EMAIL),
+			None,
+			Some(BcPayloads::Binary(b"<not xml".to_vec())),
+		)
+		.serialize(vec![], context.get_encrypted())
+		.expect("wire");
+		for junk in [bad, vec![7; 5]] {
+			let mut buf = BytesMut::from(&[&junk[..], &good[..]].concat()[..]);
+			Bc::deserialize(&context, &mut buf).expect_err("bad");
+			let skip = bad_message_len(&buf);
+			assert_eq!(skip, junk.len());
+			buf.advance(skip);
+			assert_eq!(Bc::deserialize(&context, &mut buf).expect("good").meta.msg_id, 93);
+		}
+		assert_eq!(bad_message_len(&[7]), 1);
+		assert_eq!(bad_message_len(&[7; 10]), 7);
 	}
 }

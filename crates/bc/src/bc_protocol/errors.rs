@@ -249,6 +249,25 @@ pub enum Error {
 	#[error("Thread panicked")]
 	JoinError(#[from] std::sync::Arc<tokio::task::JoinError>),
 
+	/// A setting could not be found in, or put into, the camera's XML (nvrlink patch)
+	#[error(transparent)]
+	Setting(#[from] crate::bc::xml_edit::EditError),
+
+	/// The camera took a settings change but still reports another value (nvrlink patch)
+	#[error("the camera did not take the change: {path} is {got}, not {wanted}")]
+	SettingNotApplied {
+		/// Which setting
+		path: String,
+		/// What was asked for
+		wanted: String,
+		/// What the camera reports
+		got: String,
+	},
+
+	/// A change to the device's users that isn't made, or went wrong (nvrlink patch)
+	#[error("{0}")]
+	Users(&'static str),
+
 	/// A generic catch all error
 	#[error("Other error: {0}")]
 	Other(&'static str),
@@ -303,11 +322,21 @@ impl From<tokio::time::error::Elapsed> for Error {
 	}
 }
 
+/// What failed to parse and with how many bytes left, but not the bytes (nvrlink patch):
+/// this text ends up in logs and on screen, and a message can hold names and passwords.
+fn nom_reason(e: &NomErrorType<'_>) -> String {
+	let steps: Vec<String> = e
+		.errors
+		.iter()
+		.map(|(rest, kind)| format!("{kind:?} at {} bytes from the end", rest.len()))
+		.collect();
+	format!("Nom Error: {}", steps.join("; "))
+}
+
 impl<'a> From<nom::Err<NomErrorType<'a>>> for Error {
 	fn from(k: nom::Err<NomErrorType<'a>>) -> Self {
 		match k {
-			nom::Err::Error(e) => Error::NomError(format!("Nom Error: {:X?}", e)),
-			nom::Err::Failure(e) => Error::NomError(format!("Nom Error: {:X?}", e)),
+			nom::Err::Error(e) | nom::Err::Failure(e) => Error::NomError(nom_reason(&e)),
 			nom::Err::Incomplete(nom::Needed::Size(amount)) => Error::NomIncomplete(amount.get()),
 			nom::Err::Incomplete(nom::Needed::Unknown) => Error::NomIncomplete(1),
 		}
@@ -570,6 +599,23 @@ mod tests {
 		let _ = err;
 		let converted: Error = send_err.into();
 		assert!(matches!(converted, Error::TokioBcSendError));
+	}
+
+	#[test]
+	fn nom_errors_do_not_repeat_the_message() {
+		let secret = b"<password>hunter2</password>";
+		let e: Error = nom::Err::Error::<NomErrorType>(nom::error::VerboseError {
+			errors: vec![(
+				&secret[..],
+				nom::error::VerboseErrorKind::Context("Unable to parse Payload XML"),
+			)],
+		})
+		.into();
+		let text = format!("{e} {e:?}");
+		assert!(text.contains("Unable to parse Payload XML"), "{text}");
+		assert!(text.contains("28 bytes"), "{text}");
+		// Neither as text nor as a list of byte values (68 75 6E … is "hun").
+		assert!(!text.contains("hunter2") && !text.contains("68, 75"), "{text}");
 	}
 
 	#[test]

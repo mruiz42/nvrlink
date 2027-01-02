@@ -7,23 +7,72 @@
 //! ability for its channel) or, on a single camera, already has presets. An NVR answers
 //! the preset query for its fixed cameras too, and a dead pad would take the arrow keys
 //! away from paging, so on a recorder only an ability entry naming the channel counts.
+//!
+//! What else turns the camera (its guard point, a patrol, calibrating) goes through the same
+//! queue; the rest of what it does by itself is in [`crate::guard`].
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bc::bc_protocol::{BcCamera, Direction};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
+use crate::guard::{Auto, Change, Source};
 use crate::layout::ChannelKey;
 use crate::pipeline::{self, LiveOpts, Repaint};
 
 /// Default speed, on the camera's scale (1–64).
 pub const DEFAULT_SPEED: f32 = 32.0;
 
-enum Cmd {
+/// How long the camera may take to answer. Commands wait for the ones before them, and a
+/// Stop must get its turn soon.
+const REPLY: Duration = Duration::from_secs(8);
+const MOVE_REPLY: Duration = Duration::from_secs(3);
+
+/// A command that turns the camera.
+#[derive(Clone, Copy, Debug)]
+pub enum Turn {
     Move(Direction, f32),
     Stop,
     Goto(u8),
+    /// To the guard point.
+    Guard,
+    /// Start or stop a patrol set up in the camera.
+    Patrol {
+        id: u32,
+        start: bool,
+    },
+    Calibrate,
+}
+
+impl Turn {
+    /// One of those in [`crate::guard`], which shows how it went.
+    pub fn asked_here(&self) -> bool {
+        matches!(self, Turn::Guard | Turn::Patrol { .. } | Turn::Calibrate)
+    }
+
+    pub fn what(&self) -> &'static str {
+        match self {
+            Turn::Move(..) | Turn::Stop | Turn::Goto(_) => "Moving",
+            Turn::Guard => "Going to the guard point",
+            Turn::Patrol { start: true, .. } => "Starting the patrol",
+            Turn::Patrol { start: false, .. } => "Stopping the patrol",
+            Turn::Calibrate => "Calibrating",
+        }
+    }
+}
+
+enum Cmd {
+    /// With its number (see [`Auto::turning`]).
+    Turn(Turn, u64),
     Save(String),
+}
+
+/// What is asked about first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Question {
+    SaveGuard,
+    Calibrate,
 }
 
 #[derive(Default)]
@@ -45,6 +94,11 @@ pub struct Ptz {
     moving: Option<(Direction, f32)>,
     /// `hold` was called since the last `release_if_unseen`: the pad is still drawn.
     seen: bool,
+    /// What the camera does by itself.
+    pub auto: Auto,
+    asking: Option<Question>,
+    /// The seconds until it returns to its guard point, while they are being picked.
+    pub wait: Option<u32>,
 }
 
 impl Ptz {
@@ -55,59 +109,44 @@ impl Ptz {
         rt: &tokio::runtime::Handle,
         repaint: Repaint,
         key: ChannelKey,
-        opts: LiveOpts,
+        source: Source,
         recorder: bool,
     ) -> Self {
         let (tx, mut rx) = unbounded_channel::<Cmd>();
         let state: Arc<Mutex<State>> = Arc::default();
         let st = state.clone();
+        let auto = Auto::start(rt, repaint.clone(), source.clone());
+        let by_itself = auto.clone();
         rt.spawn(async move {
             let mut cam: Option<BcCamera> = None;
-            match camera(&mut cam, &opts).await {
-                Ok(c) => {
-                    let ability = match c.get_abilityinfo().await {
-                        Ok(info) => pans_and_tilts(&info, opts.channel, recorder),
-                        Err(e) => {
-                            log::debug!("ptz ability on {}: {e}", opts.channel);
-                            false
-                        }
-                    };
-                    let list = match c.get_ptz_preset().await {
-                        Ok(p) => presets(&p),
-                        Err(e) => {
-                            log::debug!("ptz presets on {}: {e}", opts.channel);
-                            Vec::new()
-                        }
-                    };
-                    let mut s = st.lock().unwrap();
-                    s.available = Some(ability || (!recorder && !list.is_empty()));
-                    s.presets = list;
+            let (available, list) = match &source {
+                Source::Camera(opts) => ask(&mut cam, opts, recorder).await,
+                Source::Sample(s) => {
+                    let s = s.lock().unwrap();
+                    (!s.viewer, s.presets.clone())
                 }
-                Err(e) => {
-                    log::debug!("ptz on {}: {e:#}", opts.channel);
-                    st.lock().unwrap().available = Some(false);
-                }
+            };
+            {
+                let mut s = st.lock().unwrap();
+                s.available = Some(available);
+                s.presets = list;
             }
             repaint();
             while let Some(cmd) = rx.recv().await {
-                let c = match camera(&mut cam, &opts).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        st.lock().unwrap().error = Some(format!("{e:#}"));
-                        repaint();
-                        continue;
+                let error = match cmd {
+                    Cmd::Turn(t, number) => {
+                        let r = turn(&mut cam, &source, t).await;
+                        by_itself.turned(&t, number, &r);
+                        if t.asked_here() {
+                            // Shown there, where the next Stop doesn't clear it.
+                            repaint();
+                            continue;
+                        }
+                        r.err()
                     }
+                    Cmd::Save(name) => save(&mut cam, &source, name, &st).await.err(),
                 };
-                let r = match cmd {
-                    Cmd::Move(d, speed) => c.send_ptz(d, speed).await.map_err(|e| e.to_string()),
-                    Cmd::Stop => c
-                        .send_ptz(Direction::Stop, 0.0)
-                        .await
-                        .map_err(|e| e.to_string()),
-                    Cmd::Goto(id) => c.moveto_ptz_preset(id).await.map_err(|e| e.to_string()),
-                    Cmd::Save(name) => save_preset(c, name, &st).await,
-                };
-                st.lock().unwrap().error = r.err();
+                st.lock().unwrap().error = error;
                 repaint();
             }
         });
@@ -118,6 +157,9 @@ impl Ptz {
             state,
             moving: None,
             seen: false,
+            auto,
+            asking: None,
+            wait: None,
         }
     }
 
@@ -147,9 +189,9 @@ impl Ptz {
         if want == self.moving {
             return;
         }
-        let _ = self.tx.send(match want {
-            Some((d, s)) => Cmd::Move(d, s),
-            None => Cmd::Stop,
+        self.turn(match want {
+            Some((d, s)) => Turn::Move(d, s),
+            None => Turn::Stop,
         });
         self.moving = want;
     }
@@ -157,16 +199,52 @@ impl Ptz {
     /// Call once per frame before drawing: stops a move when the pad wasn't drawn last
     /// frame (Settings opened over it, say), so nothing is left holding the camera.
     pub fn release_if_unseen(&mut self) {
-        if !self.seen && self.moving.is_some() {
-            let _ = self.tx.send(Cmd::Stop);
-            self.moving = None;
+        if !self.seen {
+            self.stop();
         }
         self.seen = false;
     }
 
     pub fn goto(&mut self, id: u8) {
         self.stop();
-        let _ = self.tx.send(Cmd::Goto(id));
+        self.turn(Turn::Goto(id));
+    }
+
+    pub fn goto_guard(&mut self) {
+        self.stop();
+        self.turn(Turn::Guard);
+    }
+
+    /// Start or stop the patrol `id`.
+    pub fn patrol(&mut self, id: u32, start: bool) {
+        self.stop();
+        self.turn(Turn::Patrol { id, start });
+    }
+
+    /// Ask the user first: nothing is sent before [`Self::answer`].
+    pub fn ask(&mut self, question: Question) {
+        self.asking = Some(question);
+    }
+
+    pub fn asking(&self) -> Option<Question> {
+        self.asking
+    }
+
+    /// The user answered the question.
+    pub fn answer(&mut self, yes: bool) {
+        let Some(question) = self.asking.take().filter(|_| yes) else {
+            return;
+        };
+        self.stop();
+        match question {
+            Question::SaveGuard => self.auto.change(Change::SaveGuard),
+            Question::Calibrate => self.turn(Turn::Calibrate),
+        }
+    }
+
+    fn turn(&self, turn: Turn) {
+        let number = self.auto.turning(&turn);
+        let _ = self.tx.send(Cmd::Turn(turn, number));
     }
 
     /// Save the current position as a new preset called `name`. The free number is
@@ -178,7 +256,7 @@ impl Ptz {
 
     fn stop(&mut self) {
         if self.moving.take().is_some() {
-            let _ = self.tx.send(Cmd::Stop);
+            self.turn(Turn::Stop);
         }
     }
 }
@@ -198,6 +276,92 @@ async fn camera<'a>(
         *cam = Some(pipeline::connect(opts).await?);
     }
     Ok(cam.as_ref().expect("just set"))
+}
+
+/// Whether the camera pans and tilts, and its presets.
+async fn ask(
+    cam: &mut Option<BcCamera>,
+    opts: &LiveOpts,
+    recorder: bool,
+) -> (bool, Vec<(u8, String)>) {
+    let c = match camera(cam, opts).await {
+        Ok(c) => c,
+        Err(e) => {
+            log::debug!("ptz on {}: {e:#}", opts.channel);
+            return (false, Vec::new());
+        }
+    };
+    let ability = match c.get_abilityinfo().await {
+        Ok(info) => pans_and_tilts(&info, opts.channel, recorder),
+        Err(e) => {
+            log::debug!("ptz ability on {}: {e}", opts.channel);
+            false
+        }
+    };
+    let list = match c.get_ptz_preset().await {
+        Ok(p) => presets(&p),
+        Err(e) => {
+            log::debug!("ptz presets on {}: {e}", opts.channel);
+            Vec::new()
+        }
+    };
+    (ability || (!recorder && !list.is_empty()), list)
+}
+
+/// Send one command that turns the camera. `Err` is a message for the user.
+async fn turn(cam: &mut Option<BcCamera>, source: &Source, turn: Turn) -> Result<(), String> {
+    let send = async {
+        let opts = match source {
+            Source::Camera(opts) => opts,
+            Source::Sample(s) => return s.lock().unwrap().turn(&turn),
+        };
+        let c = camera(cam, opts).await?;
+        let reply = match turn {
+            Turn::Move(..) => MOVE_REPLY,
+            _ => REPLY,
+        };
+        let sent = async {
+            match turn {
+                Turn::Move(d, speed) => c.send_ptz(d, speed).await,
+                Turn::Stop => c.send_ptz(Direction::Stop, 0.0).await,
+                Turn::Goto(id) => c.moveto_ptz_preset(id).await,
+                Turn::Guard => c.goto_ptz_guard().await,
+                Turn::Patrol { id, start } => c.run_ptz_patrol(id, start).await,
+                Turn::Calibrate => c.calibrate_ptz().await,
+            }
+        };
+        match tokio::time::timeout(reply, sent).await {
+            Ok(r) => Ok(r?),
+            Err(e) => Err(bc::bc_protocol::Error::from(e).into()),
+        }
+    };
+    send.await.map_err(|e: anyhow::Error| {
+        log::warn!("{}: {e:#}", turn.what());
+        crate::guard::why(&e)
+    })
+}
+
+/// Save the position as a new preset. `Err` is a message for the user.
+async fn save(
+    cam: &mut Option<BcCamera>,
+    source: &Source,
+    name: String,
+    st: &Mutex<State>,
+) -> Result<(), String> {
+    match source {
+        Source::Camera(opts) => {
+            let c = camera(cam, opts).await.map_err(|e| format!("{e:#}"))?;
+            save_preset(c, name, st).await
+        }
+        Source::Sample(s) => {
+            let mut s = s.lock().unwrap();
+            s.allow().map_err(|e| e.to_string())?;
+            let id = free_id(&s.presets).ok_or("No free preset slot")?;
+            s.presets.push((id, name));
+            st.lock().unwrap().presets = s.presets.clone();
+            Ok(())
+        }
+    }
 }
 
 /// Save the position under the lowest number the camera doesn't use right now.
@@ -321,5 +485,88 @@ mod tests {
             3,
             true
         ));
+    }
+
+    async fn until(p: &Ptz, what: impl Fn(&Ptz) -> bool) {
+        for _ in 0..4000 {
+            if what(p) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("it never came to that");
+    }
+
+    async fn start(refuses: bool) -> Ptz {
+        let sample = crate::guard::Sample::new(false, refuses);
+        let source = Source::Sample(Arc::new(Mutex::new(sample)));
+        let rt = tokio::runtime::Handle::current();
+        let p = Ptz::start(&rt, Arc::new(|| {}), "cam".into(), source, false);
+        until(&p, |p| p.available() && !p.auto.seen().patrols.is_empty()).await;
+        p
+    }
+
+    fn running(p: &Ptz) -> Vec<u32> {
+        let all = p.auto.seen().patrols;
+        let on = all.iter().filter(|p| p.running == Some(true));
+        on.map(|p| p.id).collect()
+    }
+
+    #[tokio::test]
+    async fn a_patrol_runs_until_it_is_stopped_or_the_camera_is_moved() {
+        let mut p = start(false).await;
+        p.patrol(2, true);
+        assert!(p.auto.busy());
+        until(&p, |p| !p.auto.busy()).await;
+        assert_eq!(running(&p), [2]);
+        p.patrol(2, false);
+        until(&p, |p| !p.auto.busy()).await;
+        assert_eq!(running(&p), [0u32; 0]);
+        // A move by hand: no patrol command is sent, and what the camera made of it shows.
+        p.patrol(1, true);
+        until(&p, |p| !p.auto.busy()).await;
+        p.hold(Some(Direction::Left), 10.0);
+        p.hold(None, 10.0);
+        until(&p, |p| running(p).is_empty()).await;
+        assert_eq!((p.auto.error(), p.error()), (None, None));
+    }
+
+    #[tokio::test]
+    async fn saving_the_guard_point_and_calibrating_need_a_yes() {
+        let mut p = start(false).await;
+        for q in [Question::SaveGuard, Question::Calibrate] {
+            p.answer(true);
+            p.ask(q);
+            assert_eq!(p.asking(), Some(q));
+            p.answer(false);
+            assert!(p.asking().is_none() && !p.auto.busy());
+            p.ask(q);
+            p.answer(true);
+            assert!(p.asking().is_none() && p.auto.busy());
+            until(&p, |p| p.auto.done().is_some() && !p.auto.busy()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refused_command_stays_shown_after_the_next_stop() {
+        let mut p = start(true).await;
+        p.patrol(1, true);
+        until(&p, |p| !p.auto.busy()).await;
+        p.hold(Some(Direction::Up), 10.0);
+        p.hold(None, 10.0);
+        until(&p, |p| p.error().is_some()).await;
+        assert!(p.auto.error().unwrap().starts_with("Starting the patrol"));
+    }
+
+    #[tokio::test]
+    async fn commands_end_a_held_move_first() {
+        let mut p = start(false).await;
+        p.hold(Some(Direction::Up), 10.0);
+        p.goto_guard();
+        assert!(p.moving.is_none());
+        p.hold(Some(Direction::Up), 10.0);
+        p.ask(Question::Calibrate);
+        p.answer(true);
+        assert!(p.moving.is_none());
     }
 }

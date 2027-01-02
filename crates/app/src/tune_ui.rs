@@ -85,11 +85,10 @@ impl TuneUi {
         });
         ui.add_space(6.0);
         preset_row(ui, labels, key);
-        if let Some(t) = labels.custom.get(key).copied() {
-            let mut t = t;
-            if custom_sliders(ui, &mut t) {
-                labels.set_custom(key, Some(t));
-            }
+        if let Some(mut t) = labels.tuning_for(key)
+            && custom_sliders(ui, &mut t)
+        {
+            labels.set_custom(key, Some(t));
         }
         ui.add_space(6.0);
         ui.label(RichText::new("Labels that count").size(13.0));
@@ -294,7 +293,10 @@ fn stream_row(ui: &mut Ui, labels: &mut Labels, key: &str) {
             });
     })
     .response
-    .on_hover_text("The stream a check reads when the camera isn't on screen");
+    .on_hover_text(
+        "The stream a check reads when the camera isn't on screen. With \"Always watch\" on, \
+         checks read the sub stream that is already running.",
+    );
 }
 
 /// Switch one kind of the camera's own alert kinds (it gets its own, starting from the

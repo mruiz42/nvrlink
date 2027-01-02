@@ -33,6 +33,9 @@ impl Encoder<Bc> for BcCodex {
 
 	fn encode(&mut self, item: Bc, dst: &mut BytesMut) -> Result<()> {
 		// let context = self.context.read().unwrap();
+		// nvrlink patch: a new request. What an earlier one with its number switched to
+		// binary is over; the device says so again if this one's answer is binary too.
+		self.context.binary_off(item.meta.msg_id, item.meta.msg_num);
 		const BC_ENCRYPTED: EncryptionProtocol = EncryptionProtocol::BCEncrypt;
 		let buf: Vec<u8> = Default::default();
 		let enc_protocol: &EncryptionProtocol = match self.context.get_encrypted() {
@@ -128,9 +131,9 @@ impl Decoder for BcCodex {
 		}) = bc.body
 		{
 			if on_off == 0 {
-				self.context.binary_off(bc.meta.msg_num);
+				self.context.binary_off(bc.meta.msg_id, bc.meta.msg_num);
 			} else {
-				self.context.binary_on(bc.meta.msg_num);
+				self.context.binary_on(bc.meta.msg_id, bc.meta.msg_num);
 			}
 		}
 
@@ -401,6 +404,54 @@ mod tests {
 		let mut buf = BytesMut::from(bytes.as_slice());
 		let got = codex.decode_eof(&mut buf).expect("decode_eof ok");
 		assert!(got.is_some());
+	}
+
+	/// The body of a 200 reply with XML in it, decoded after `msg_id`/7 was made binary by a
+	/// video stream with the number 7 and `sent` was sent.
+	fn reply_after_a_stream(msg_id: u32, sent: &[u32]) -> Option<BcPayloads> {
+		let meta = |msg_id, response_code| BcMeta {
+			msg_id,
+			channel_id: 0,
+			stream_type: 0,
+			response_code,
+			msg_num: 7,
+			class: 0x6414,
+		};
+		let mut codex = BcCodex::new(empty_creds());
+		let on = Extension {
+			binary_data: Some(1),
+			..Default::default()
+		};
+		let plain = &EncryptionProtocol::Unencrypted;
+		let on = Bc::new_from_ext(meta(MSG_ID_VIDEO, 200), on);
+		let mut buf = BytesMut::from(on.serialize(vec![], plain).unwrap().as_slice());
+		codex.decode(&mut buf).unwrap().unwrap();
+		for id in sent {
+			let request = Bc::new_from_meta(meta(*id, 0));
+			codex.encode(request, &mut BytesMut::new()).unwrap();
+		}
+		let reply = Bc::new_from_xml(meta(msg_id, 200), BcXml::default());
+		let mut buf = BytesMut::from(reply.serialize(vec![], plain).unwrap().as_slice());
+		match codex.decode(&mut buf).unwrap().unwrap().body {
+			BcBody::ModernMsg(m) => m.payload,
+			_ => None,
+		}
+	}
+
+	#[test]
+	fn a_reused_message_number_does_not_stay_binary() {
+		// The numbers wrapped round: another command, or the next stream, has the old one's.
+		let other = reply_after_a_stream(MSG_ID_PING, &[MSG_ID_PING]);
+		assert!(matches!(other, Some(BcPayloads::BcXml(_))), "{other:?}");
+		let next = reply_after_a_stream(MSG_ID_VIDEO, &[MSG_ID_VIDEO]);
+		assert!(matches!(next, Some(BcPayloads::BcXml(_))), "{next:?}");
+	}
+
+	#[test]
+	fn a_stream_stays_binary_while_it_is_being_stopped() {
+		// The stop has the stream's number, and video goes on arriving until it is heard.
+		let video = reply_after_a_stream(MSG_ID_VIDEO, &[MSG_ID_VIDEO_STOP]);
+		assert!(matches!(video, Some(BcPayloads::Binary(_))), "{video:?}");
 	}
 
 	#[test]

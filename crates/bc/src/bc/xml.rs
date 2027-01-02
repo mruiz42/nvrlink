@@ -251,6 +251,26 @@ pub struct BcXml {
 	/// Read and write users
 	#[serde(default, rename = "UserList", skip_serializing_if = "Option::is_none")]
 	pub user_list: Option<UserList>,
+	/// nvrlink patch: the whole text as the device sent it. Kept for camera settings only
+	/// (see [`crate::bc::model::is_setting`]); when set, it is what gets sent, so the
+	/// fields the structs above don't know survive.
+	#[serde(skip)]
+	pub raw: Option<String>,
+	/// nvrlink patch: the same for a section that can hold passwords (see
+	/// [`crate::bc::model::is_private_setting`]).
+	#[serde(skip)]
+	pub private: Option<PrivateXml>,
+}
+
+/// The text of a section that can hold passwords (nvrlink patch). Printing it shows only how
+/// long it is.
+#[derive(PartialEq, Eq, Clone)]
+pub struct PrivateXml(pub String);
+
+impl std::fmt::Debug for PrivateXml {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		write!(f, "PrivateXml({} bytes)", self.0.len())
+	}
 }
 
 impl BcXml {
@@ -268,6 +288,10 @@ impl BcXml {
 		quick_xml::de::from_reader(s)
 	}
 	pub(crate) fn serialize<W: Write>(&self, mut w: W) -> Result<W, quick_xml::de::DeError> {
+		if let Some(raw) = self.raw.as_ref().or(self.private.as_ref().map(|p| &p.0)) {
+			w.write_all(raw.as_bytes()).map_err(xml_err)?;
+			return Ok(w);
+		}
 		let mut writer = quick_xml::writer::Writer::new(&mut w);
 		// Bubble the (in practice unreachable, since the inputs are
 		// fixed string literals) error rather than `expect`ing —
@@ -342,6 +366,13 @@ pub struct LoginUser {
 	/// Unknown always `1`
 	#[serde(default, rename = "userVer")]
 	pub user_ver: u32,
+}
+
+/// nvrlink patch: the password (in plain text at logout) doesn't stay in freed memory.
+impl Drop for LoginUser {
+	fn drop(&mut self) {
+		zeroize::Zeroize::zeroize(&mut self.password);
+	}
 }
 
 impl std::fmt::Debug for LoginUser {
@@ -2174,6 +2205,13 @@ pub struct SupportItem {
 		skip_serializing_if = "Option::is_none"
 	)]
 	pub audio_version: Option<u32>,
+	/// Lets the user pick the codec of its streams (nvrlink patch)
+	#[serde(
+		default,
+		rename = "supportEncoderSelect",
+		skip_serializing_if = "Option::is_none"
+	)]
+	pub encoder_select: Option<u32>,
 	/// Supports LED control
 	#[serde(default, rename = "ledCtrl", skip_serializing_if = "Option::is_none")]
 	pub led_ctrl: Option<u32>,
@@ -2491,7 +2529,7 @@ pub struct UserList {
 }
 
 /// A struct for reading and writing camera user records
-#[derive(PartialEq, Eq, Default, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Eq, Default, Clone, Deserialize, Serialize)]
 pub struct User {
 	/// The user_name is used to identify the user in the API
 	#[serde(default, rename = "userName")]
@@ -2527,6 +2565,20 @@ pub struct User {
 	/// | modify | Indicates that the user should be modified. It seems like only the password can be changed.                        |
 	#[serde(default, rename = "userSetState")]
 	pub user_set_state: String,
+}
+
+/// Without the password (nvrlink patch): a message may be printed with an error.
+impl std::fmt::Debug for User {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("User")
+			.field("user_name", &self.user_name)
+			.field("password", &self.password.as_ref().map(|_| "******"))
+			.field("user_id", &self.user_id)
+			.field("user_level", &self.user_level)
+			.field("login_state", &self.login_state)
+			.field("user_set_state", &self.user_set_state)
+			.finish()
+	}
 }
 
 /// Convience function to return the xml version used throughout the library
