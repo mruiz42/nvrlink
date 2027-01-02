@@ -23,7 +23,8 @@ Live view, playback and alerts for your Reolink NVR, on your computer.
 
 ## Get started
 
-1. [Download nvrlink](#download) for your computer.
+1. [Download nvrlink](#download) for your computer. **On a Mac,** the first start needs
+   [one extra step](#first-start-on-a-mac).
 2. Enter your NVR's (or camera's) **address**, **user** and **password**.
 3. Your cameras appear. That's it.
 
@@ -171,16 +172,9 @@ Get the latest from the [releases page](https://github.com/mruiz42/nvrlink/relea
 
 - **Windows (64-bit):** unzip and run `nvrlink.exe`. If Windows warns about an unsigned app:
   **More info → Run anyway**.
-- **macOS (Apple Silicon):** open the `.dmg` and drag nvrlink onto Applications. The app
-  isn't notarised yet, so the first time, right-click nvrlink in Applications and choose
-  **Open**. You can also run this once in Terminal, then open it as usual:
-
-  ```bash
-  xattr -dr com.apple.quarantine /Applications/nvrlink.app
-  ```
-
-  A `.zip` of the same app is on the release if you prefer to unzip it.
-
+- **macOS (Apple Silicon):** open the `.dmg` and drag nvrlink onto Applications, then see
+  [First start on a Mac](#first-start-on-a-mac). A `.zip` of the same app is on the release
+  if you prefer to unzip it.
 - **Arch Linux:** `nvrlink-bin` (or `nvrlink-git`) from the AUR.
 - **Other Linux (x86-64):** unpack the `.tar.gz` and run `./nvrlink`. For hardware video
   decoding, install your VA-API driver (Debian/Ubuntu: `intel-media-va-driver`,
@@ -188,6 +182,19 @@ Get the latest from the [releases page](https://github.com/mruiz42/nvrlink/relea
 
 Each download has a `.sha256` checksum and signed build provenance:
 `gh attestation verify <file> --repo mruiz42/nvrlink`.
+
+### First start on a Mac
+
+nvrlink isn't notarised by Apple yet, so macOS blocks it the first time. Run this once in
+Terminal, then open it as usual:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/nvrlink.app
+```
+
+Or without Terminal: open nvrlink once, let macOS block it, then go to **System Settings →
+Privacy & Security** and click **Open Anyway**. On macOS 14 and older you can also
+right-click nvrlink in Applications and choose **Open**.
 
 ## Privacy
 

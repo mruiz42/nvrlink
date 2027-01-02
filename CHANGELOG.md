@@ -7,6 +7,12 @@ few models so far. That is the camera settings, optical zoom and focus, guard po
 auto-tracking and calibrating, the siren, setting the clock, restarting, and users. If
 something doesn't work on yours, please open an issue with its model and firmware.
 
+**On a Mac,** the first start needs one extra step, because nvrlink isn't notarised yet. After
+dragging it onto Applications, run this once in Terminal:
+`xattr -dr com.apple.quarantine /Applications/nvrlink.app`
+
+**On Windows,** nvrlink is built and tested automatically, but hasn't been tried on a real PC.
+
 ### Playback: the right time and the right clip
 - **The time shown is the recording's own.** Some cameras stamp their footage in local
   time where others use UTC, and the difference was added twice: a clip from 15:08 played
