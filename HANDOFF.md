@@ -71,7 +71,8 @@ Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events re
 - Each of these needs the owner's yes at the time: merging to `main`, tagging or publishing 0.6.2 and 0.7.0, and on a device the siren, reboot, users and switching recording off.
 - On the owner's recorder, reading is fine. Changes only on a camera they name, and put back afterwards.
 - Push notifications outside the local network are out of scope.
-- The v0.5.2 draft release stays until the owner says to delete it.
+- The v0.5.2 draft release was deleted on 2027-01-02 at the owner's request; its tag stays.
+- **A v0.7.0 test draft release exists** (built from `staging` 68cb0c3, no tag) for the owner to try on their Mac. Delete it before tagging `v0.7.0`, or CI's final draft clashes with it. Merging and tagging wait for the owner's yes.
 - Commit messages and PR texts don't mention AI tools.
 
 Still needed from the owner for device testing: how to reach the recorder (password in a private file, never in chat or the repo), which camera showed 7:00, and which camera may be changed.
