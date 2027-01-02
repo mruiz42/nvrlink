@@ -42,7 +42,6 @@ Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events re
 
 ## Not tested yet
 
-- **#44 is not confirmed on the owner's recorder.** The fix is tested with made-up streams only.
 - **#54:** going from clip to clip has been tried only with a scripted recorder.
 - **#55 and #56: nothing has been tried on a real camera.** Message numbers, names and ranges come from reolink_aio. The spotlight modes are the least certain.
 - **#55:** "View only" is known for motion and the lights by name, and for AI detection and picture by group. The ability names for the spotlight and recording aren't known, so the camera's refusal is shown there.
@@ -61,10 +60,10 @@ Goal: parity with the official Reolink app. 0.6.2 = bug fixes, 0.7.0 = events re
 
 ## Next
 
-1. **The owner confirms #44:** a clip from the camera that showed 7:00 for a 15:08 clip plays with the marker matching the clock in the picture. On 2027-01-02 they said the app "seems to work everywhere", but not this clip by name.
-2. **Try what changes a device** on a camera the owner names: `nvrlink-probe settings` (read-only, private values masked), then a round trip, e.g. `nvrlink-probe settings --host <IP> --channels N --roundtrip 208/209:LedState/lightState=open` (it restores the value), then the same in the app.
-3. **Once the owner agrees to merge:** put the date in `CHANGELOG.md` and `whats-new.md` (a test keeps them the same), merge #71, close #47 to #70, tick off the issues. Then, with their yes, tag `v0.7.0`: CI makes a draft release, which the owner publishes.
-4. **After 0.7.0:** zones, the name and time overlay, the schedule's hours. All three need the dump from step 2. Rewrite #38 to match the roadmap below.
+1. **#44 is confirmed** by the owner on 2027-01-02: the timeline matches the clock in the picture.
+2. **What changes a camera or device ships as experimental** (the owner's decision). They tried it and it worked, but it needs more testing. Marked in `CHANGELOG.md`, `whats-new.md` and the README.
+3. **Once the owner agrees to merge:** check that the date in `CHANGELOG.md` and `whats-new.md` is the release day (a test keeps them the same), merge #71, close #47 to #70, tick off the issues. Then, with their yes, tag `v0.7.0`: CI makes a draft release, which the owner publishes.
+4. **After 0.7.0:** zones, the name and time overlay, the schedule's hours. All three need a dump from `nvrlink-probe settings` (read-only) on the owner's recorder. Rewrite #38 to match the roadmap below.
 
 ## Decisions
 
