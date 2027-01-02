@@ -1015,7 +1015,7 @@ fn alerts(ui: &mut egui::Ui, s: &mut Settings, cx: &Context) {
     });
 }
 
-/// The changelog built into the app: this version open, the others folded.
+/// The short notes built into the app: this version open, the others folded.
 fn whats_new(ui: &mut egui::Ui) {
     title(ui, "What's new");
     help(ui, "What changed in each version of nvrlink, newest first.");
@@ -1050,6 +1050,10 @@ fn whats_new(ui: &mut egui::Ui) {
         ui.add_space(4.0);
     }
     ui.add_space(6.0);
+    ui.hyperlink_to(
+        "Full changelog",
+        "https://github.com/mruiz42/nvrlink/blob/main/CHANGELOG.md",
+    );
     ui.hyperlink_to(
         "All releases and downloads",
         "https://github.com/mruiz42/nvrlink/releases",

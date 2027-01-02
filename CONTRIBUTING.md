@@ -29,7 +29,9 @@ Security problems go through a private report instead. See [SECURITY.md](SECURIT
    ```
 
 4. If you change what users see, update the README and add a line to `CHANGELOG.md`
-   under **Unreleased**.
+   under the version marked **unreleased**. If it's something most people would notice,
+   also add one short, plain line to `crates/app/whats-new.md`, which the app shows under
+   **⚙ Settings → What's new**.
 
 [DEVELOPMENT.md](DEVELOPMENT.md) covers building, the command-line options, and working on
 the interface without a recorder.

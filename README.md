@@ -199,8 +199,8 @@ How it handles passwords, encryption and logs, and how to report a security prob
 ## What's next
 
 The aim: for everyday tasks, you shouldn't need the official app. Next up is
-the rest of the camera settings (motion zones, resolution and bitrate, the name in the
-picture, and the siren), then device setup.
+the rest of the camera settings (detection zones, the name and time in the picture, and
+recording schedules), then device setup.
 
 Questions, ideas and bugs: [open an issue](https://github.com/mruiz42/nvrlink/issues).
 To build it yourself or help out: [DEVELOPMENT.md](DEVELOPMENT.md) and
